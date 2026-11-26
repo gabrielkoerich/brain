@@ -1,0 +1,1 @@
+ALTER TABLE idempotency ADD COLUMN claim TEXT NOT NULL DEFAULT '';

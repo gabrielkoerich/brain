@@ -1,0 +1,10 @@
+# One client with every grant. `brain token add owner` prints its token
+[client.owner]
+grants = [{ scope = "*", perm = "admin" }]
+
+# A client for coding agents: reads global notes, writes project notes
+[client.agents]
+grants = [
+  { scope = "global", perm = "read" },
+  { scope = "project", project = "*", perm = "write" },
+]

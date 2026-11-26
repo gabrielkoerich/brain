@@ -1,0 +1,10 @@
+Source: xiaowu0162/LongMemEval, src/evaluation/evaluate_qa.py, line 36, commit 9e0b455f4ef0e2ab8f2e582289761153549043fc, https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py#L36. Licence: MIT. The prompt starts on the next line.
+I will give you a question, a rubric for desired personalized response, and a response from a model. Please answer yes if the response satisfies the desired response. Otherwise, answer no. The model does not need to reflect all the points in the rubric. The response is correct as long as it recalls and utilizes the user's personal information correctly.
+
+Question: {}
+
+Rubric: {}
+
+Model Response: {}
+
+Is the model response correct? Answer yes or no only.

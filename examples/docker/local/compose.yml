@@ -1,0 +1,38 @@
+# brain on the CPU, on this machine only. The README's quickstart walks through it.
+# For a GPU host add compose.gpu.yml, see that file
+name: brain
+services:
+  brain:
+    build:
+      context: ../../..
+      args:
+        VARIANT: cpu
+    image: brain:cpu
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    # Creates the vault and fetches the search models on first start, a no-op once they are in the volume.
+    # Without the models search falls back to keywords, so a failed fetch still starts the server
+    entrypoint:
+      - sh
+      - -c
+      - |
+        mkdir -p /srv/data/brain/vault
+        echo "brain: checking the search models, the first start downloads about 1.2 GB" >&2
+        brain models fetch || echo "brain: models fetch failed, search uses keywords only" >&2
+        exec brain --config /etc/brain/brain.toml serve --listen 0.0.0.0:8787
+    ports: ["127.0.0.1:8787:8787"]
+    environment:
+      FASTEMBED_CACHE_DIR: /srv/data/brain/models
+    volumes:
+      - brain-data:/srv/data/brain
+      # brain.toml, and acl.toml once you create one. With no acl.toml every token has full access
+      - ./:/etc/brain:ro
+
+# Index, vault, models and tokens. `docker compose down -v` deletes it
+volumes:
+  brain-data:

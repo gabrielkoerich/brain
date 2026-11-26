@@ -1,0 +1,16 @@
+# For a host with an NVIDIA GPU and the NVIDIA Container Toolkit, amd64 only:
+#   docker compose -f compose.yml -f compose.gpu.yml up -d --build
+# The image is about 3.5 GB larger, and brain uses the CPU when the GPU is busy or missing
+services:
+  brain:
+    build:
+      args:
+        VARIANT: gpu
+    image: brain:gpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

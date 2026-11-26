@@ -1,0 +1,10 @@
+Source: xiaowu0162/LongMemEval, src/evaluation/evaluate_qa.py, line 33, commit 9e0b455f4ef0e2ab8f2e582289761153549043fc, https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py#L33. Licence: MIT. The prompt starts on the next line.
+I will give you a question, a correct answer, and a response from a model. Please answer yes if the response contains the correct answer. Otherwise, answer no. If the response contains some previous information along with an updated answer, the response should be considered as correct as long as the updated answer is the required answer.
+
+Question: {}
+
+Correct Answer: {}
+
+Model Response: {}
+
+Is the model response correct? Answer yes or no only.

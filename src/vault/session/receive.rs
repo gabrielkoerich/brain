@@ -1,0 +1,956 @@
+use std::collections::HashSet;
+use std::fs;
+
+use anyhow::{Context, Result};
+use rusqlite::OptionalExtension;
+
+use super::tail::TailJob;
+use super::{
+    BadPush, CHECKPOINT_SOURCE, Push, PushConflict, PushResult, SKIPPED_HASH, Seen, archive_path,
+    external_id, find_in_raw, valid_agent, valid_id,
+};
+use crate::config::{Config, SESSIONS};
+use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
+use crate::store::index::Tail;
+use crate::store::sqlite::{Db, open_reader};
+use crate::text::fsio::atomic_write;
+use crate::{store::db, text::redact};
+
+/// The sessions the index holds an archive file for, read from the index rather than the disk
+fn archived_ids(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT path FROM docs WHERE path LIKE ?1")?;
+    let rows = stmt.query_map([format!("{SESSIONS}/%")], |row| row.get::<_, String>(0))?;
+    let mut out = HashSet::new();
+    for path in rows {
+        let path = path?;
+        let mut parts = path.split('/').skip(1);
+        let (Some(agent), Some(_month), Some(file), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let Some(id) = file.strip_suffix(".md") {
+            out.insert(external_id(agent, id));
+        }
+    }
+    Ok(out)
+}
+
+/// What the server holds for each session. Reads its own snapshot, so it never waits on the writer
+pub fn list_state(config: &Config) -> Result<Vec<Seen>> {
+    let conn = open_reader(&config.index_db())?;
+    let present = archived_ids(&conn)?;
+    let rows = db::list_checkpoints(&conn, CHECKPOINT_SOURCE)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, cp)| Seen {
+            present: present.contains(&id),
+            id,
+            hash: cp.hash,
+            mtime: cp.mtime,
+        })
+        .collect())
+}
+
+/// The state of one session, `agent:id`, read the way `list_state` reads every session
+pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
+    let Some((agent, id)) = external.split_once(':') else {
+        return Err(BadPush.into());
+    };
+    if !valid_agent(agent) || !valid_id(id) {
+        return Err(BadPush.into());
+    }
+
+    let conn = open_reader(&config.index_db())?;
+    let Some(cp) = db::read_checkpoint(&conn, CHECKPOINT_SOURCE, external)? else {
+        return Ok(Vec::new());
+    };
+    let present = conn
+        .query_row(
+            "SELECT 1 FROM docs WHERE path GLOB ?1",
+            [format!("{SESSIONS}/{agent}/*/{id}.md")],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(vec![Seen {
+        id: external.to_string(),
+        hash: cp.hash,
+        mtime: cp.mtime,
+        present,
+    }])
+}
+
+pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
+    if !valid_agent(&req.agent) || !valid_id(&req.id) {
+        return Err(BadPush.into());
+    }
+    if req.ignore {
+        writer.queue_checkpoint(
+            CHECKPOINT_SOURCE,
+            &external_id(&req.agent, &req.id),
+            SKIPPED_HASH.to_string(),
+            req.mtime,
+        )?;
+        return Ok(PushResult {
+            written: false,
+            ignored: true,
+        });
+    }
+
+    if req.append {
+        return receive_append(config, writer, req);
+    }
+
+    let text = req.text.as_deref().ok_or(BadPush)?;
+    let scanned = redact::redact(text);
+    let path = archive_path(config, &req.agent, &req.id, req.started.as_deref());
+    let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
+    if !same {
+        atomic_write(&path, scanned.text.as_bytes())?;
+        // A new head can keep the old end bytes at the old length, so the watcher must not take it as grown
+        writer.apply_nowait(Box::new(Rewritten {
+            path: format!("{}/{}", SESSIONS, config.sessions_source().rel(&path)),
+        }))?;
+        let rules = if scanned.rules.is_empty() {
+            &req.rules
+        } else {
+            &scanned.rules
+        };
+        if !rules.is_empty() {
+            writer.queue_event(
+                Db::Index,
+                "redact",
+                &redact::event_payload(&path.display().to_string(), rules),
+            )?;
+        }
+    }
+    writer.queue_checkpoint(
+        CHECKPOINT_SOURCE,
+        &external_id(&req.agent, &req.id),
+        req.hash,
+        req.mtime,
+    )?;
+    Ok(PushResult {
+        written: !same,
+        ignored: false,
+    })
+}
+
+/// Clears the doc hash of a replaced archive, so the next ingest parses it whole
+struct Rewritten {
+    path: String,
+}
+
+impl Apply for Rewritten {
+    fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
+        let result = [cx.index, cx.personal]
+            .into_iter()
+            .try_for_each(|conn| {
+                conn.execute("UPDATE docs SET hash = '' WHERE path = ?1", [&self.path])
+                    .map(drop)
+            })
+            .map(|()| Written {
+                id: String::new(),
+                path: String::new(),
+                rev: 0,
+                status: String::new(),
+                scope: String::new(),
+                project: None,
+                superseded: Vec::new(),
+            })
+            .map_err(Into::into);
+        ApplyOut {
+            result,
+            embeds: Vec::new(),
+            changed: false,
+        }
+    }
+}
+
+/// Appends the new turns to the stored transcript and indexes only them, in one writer job
+fn receive_append(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
+    let text = req.text.as_deref().ok_or(BadPush)?;
+    let prev = req
+        .prev_hash
+        .as_deref()
+        .and_then(Tail::parse)
+        .ok_or(BadPush)?;
+    let source = config
+        .source_named(SESSIONS)
+        .context("no sessions source")?;
+    let Some(path) = find_in_raw(config, &req.agent, &req.id) else {
+        return Err(PushConflict.into());
+    };
+
+    let scanned = redact::redact(text);
+    let written = !scanned.text.is_empty();
+    writer.apply(Box::new(TailJob {
+        source,
+        file: path.clone(),
+        from: prev.len,
+        append: Some((prev, scanned.text)),
+        handoff: true,
+    }))?;
+    let rules = if scanned.rules.is_empty() {
+        &req.rules
+    } else {
+        &scanned.rules
+    };
+    if written && !rules.is_empty() {
+        writer.queue_event(
+            Db::Index,
+            "redact",
+            &redact::event_payload(&path.display().to_string(), rules),
+        )?;
+    }
+    writer.queue_checkpoint(
+        CHECKPOINT_SOURCE,
+        &external_id(&req.agent, &req.id),
+        req.hash,
+        req.mtime,
+    )?;
+    Ok(PushResult {
+        written,
+        ignored: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+    use std::{fs, slice};
+
+    use anyhow::Result;
+
+    use super::{list_state, receive};
+    use crate::config::{Config, SESSIONS};
+    use crate::store::acl::Access;
+    use crate::store::db::Writer;
+    use crate::store::index::Tail;
+    use crate::store::sqlite::open_reader;
+    use crate::text::marks::CLAUDE;
+    use crate::upkeep::ingest::Missing;
+    use crate::vault::session::render::month_of;
+    use crate::vault::session::tests::{
+        Recording, Tree, big_session, claude_line, doc_chunks, touch, turn,
+    };
+    use crate::vault::session::{
+        CHECKPOINT_SOURCE, Local, Options, Push, PushConflict, collect_into, find_in_raw,
+    };
+    use crate::{
+        read::{context, since},
+        store::index,
+        upkeep::ingest,
+    };
+
+    #[test]
+    fn receive_writes_once_until_the_text_changes() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let req = Push {
+            agent: CLAUDE.to_string(),
+            id: "abc-123".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some("hello\n".into()),
+            started: Some("2026-10-01T00:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        let first = receive(&tree.config, &writer, req.clone()).unwrap();
+        assert!(first.written);
+        let again = receive(&tree.config, &writer, req.clone()).unwrap();
+        assert!(!again.written);
+        let mut changed = req;
+        changed.hash = "h2".into();
+        changed.mtime = 2;
+        changed.text = Some("hello again\n".into());
+        let third = receive(&tree.config, &writer, changed).unwrap();
+        assert!(third.written);
+        // A synchronous read queues behind the checkpoint, so it has landed once this returns
+        writer
+            .get_checkpoint(CHECKPOINT_SOURCE, "claude:abc-123")
+            .unwrap();
+        let listed = list_state(&tree.config).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].present, "the index has not read the archive yet");
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let listed = list_state(&tree.config).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "claude:abc-123");
+        assert_eq!(listed[0].hash, "h2");
+        assert!(listed[0].present);
+    }
+
+    #[test]
+    fn a_grown_session_sends_stores_and_indexes_only_its_new_turn() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let home = &tree.opts.home;
+        let jsonl = home.join(".claude/projects/-home-alice-Projects-webapp/big-50mb.jsonl");
+        fs::write(&jsonl, big_session(home, 50, 1_000_000)).unwrap();
+        assert!(fs::metadata(&jsonl).unwrap().len() > 50_000_000);
+        let opts = Options {
+            claude: tree.opts.claude.clone(),
+            home: home.clone(),
+            ..Options::default()
+        };
+        let sink = Recording {
+            local: Local {
+                config: &tree.config,
+                writer: &writer,
+            },
+            pushes: Mutex::new(Vec::new()),
+        };
+
+        collect_into(&opts, &sink, None).unwrap();
+        let first = sink.take("big-50mb");
+        assert_eq!(first.len(), 1);
+        assert!(!first[0].append);
+        let raw = find_in_raw(&tree.config, CLAUDE, "big-50mb").unwrap();
+        ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+        let doc = format!(
+            "sessions/claude/{}/big-50mb.md",
+            month_of(first[0].started.as_deref())
+        );
+        let before = doc_chunks(&tree.config, &doc);
+        let stored = fs::read(&raw).unwrap();
+        let inode = fs::metadata(&raw).unwrap().ino();
+
+        let mut file = fs::File::options().append(true).open(&jsonl).unwrap();
+        Write::write_all(
+            &mut file,
+            turn(home, "and the zebra?", "the quokka").as_bytes(),
+        )
+        .unwrap();
+        drop(file);
+        touch(&jsonl, 10);
+        let prepared = index::tests::prepared(&tree.config.raw_dir());
+        collect_into(&opts, &sink, None).unwrap();
+
+        let pushes = sink.take("big-50mb");
+        assert_eq!(pushes.len(), 1);
+        let text = pushes[0].text.clone().unwrap();
+        assert!(pushes[0].append);
+        assert_eq!(
+            text,
+            "\n## user\n\nand the zebra?\n\n## assistant\n\nthe quokka\n\n<!-- brain-updated: 2026-10-28T10:00:00Z -->\n"
+        );
+
+        let grown = fs::read(&raw).unwrap();
+        assert_eq!(
+            fs::metadata(&raw).unwrap().ino(),
+            inode,
+            "the file was replaced"
+        );
+        assert_eq!(grown, [stored.as_slice(), text.as_bytes()].concat());
+
+        let after = doc_chunks(&tree.config, &doc);
+        assert_eq!(after[..before.len()], before[..], "an old chunk changed");
+        let new: Vec<_> = after[before.len()..].iter().map(|row| &row.3).collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert!(
+            new[0].contains("zebra") && new[0].contains("quokka"),
+            "{new:?}"
+        );
+        assert!(!new[0].contains("brain-updated"), "{new:?}");
+        assert_eq!(
+            index::tests::prepared(&tree.config.raw_dir()),
+            prepared,
+            "the append parsed the whole transcript"
+        );
+
+        // The watcher's event for the server's own append finds the index current
+        let stats = ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+        assert_eq!((stats.upserted, stats.skipped), (0, 1));
+        assert_eq!(index::tests::prepared(&tree.config.raw_dir()), prepared);
+
+        // A file that grew past what the index holds gets only its tail parsed
+        let mut file = fs::File::options().append(true).open(&raw).unwrap();
+        Write::write_all(&mut file, b"\n## user\n\nthe okapi\n").unwrap();
+        drop(file);
+        let stats = ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+        assert_eq!(stats.upserted, 1);
+        assert_eq!(index::tests::prepared(&tree.config.raw_dir()), prepared);
+        let last = doc_chunks(&tree.config, &doc);
+        assert!(last.last().unwrap().3.contains("okapi"), "{last:?}");
+    }
+
+    #[test]
+    fn an_appended_session_moves_its_updated_and_a_reindex_agrees() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let home = &tree.opts.home;
+        let line = |kind: &str, text: &str, ts: &str| {
+            let record = serde_json::json!({
+                "type": kind,
+                "cwd": format!("{}/Projects/webapp", home.display()),
+                "timestamp": ts,
+                "message": { "role": kind, "content": [{ "type": "text", "text": text }] },
+            });
+            format!("{record}\n")
+        };
+        let jsonl = home.join(".claude/projects/-home-alice-Projects-webapp/long-1.jsonl");
+        let mut first = line("user", "first question", "2026-11-18T09:00:00Z");
+        first.push_str(&line("assistant", "first answer", "2026-11-18T09:01:00Z"));
+        fs::write(&jsonl, first).unwrap();
+        let opts = Options {
+            claude: tree.opts.claude.clone(),
+            home: home.clone(),
+            ..Options::default()
+        };
+        let sink = Recording {
+            local: Local {
+                config: &tree.config,
+                writer: &writer,
+            },
+            pushes: Mutex::new(Vec::new()),
+        };
+        collect_into(&opts, &sink, None).unwrap();
+        assert!(!sink.take("long-1")[0].append);
+        let raw = find_in_raw(&tree.config, CLAUDE, "long-1").unwrap();
+        ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+
+        let mut file = fs::File::options().append(true).open(&jsonl).unwrap();
+        let mut more = line("user", "second question", "2026-11-18T10:00:00Z");
+        more.push_str(&line(
+            "assistant",
+            "second answer",
+            "2026-11-18T10:05:00.250Z",
+        ));
+        Write::write_all(&mut file, more.as_bytes()).unwrap();
+        drop(file);
+        touch(&jsonl, 10);
+        collect_into(&opts, &sink, None).unwrap();
+        assert!(sink.take("long-1")[0].append);
+
+        let doc = format!("sessions/{}", tree.config.sessions_source().rel(&raw));
+        let at = |config: &Config| {
+            let got = since::since(
+                config,
+                "2026-11-18T09:30:00Z",
+                None,
+                Some(SESSIONS),
+                10,
+                &Access::all(),
+            )
+            .unwrap();
+            let rows: Vec<_> = got
+                .changes
+                .iter()
+                .map(|change| (change.path.clone(), change.ts.clone()))
+                .collect();
+            rows
+        };
+        let appended = at(&tree.config);
+        assert_eq!(
+            appended,
+            [(doc.clone(), "2026-11-18 10:05:00".to_string())],
+            "{}",
+            fs::read_to_string(&raw).unwrap()
+        );
+
+        let stored = fs::read_to_string(&raw).unwrap();
+        assert!(
+            stored.ends_with("\n\n<!-- brain-updated: 2026-11-18T10:05:00.250Z -->\n"),
+            "{stored}"
+        );
+        // Each chunk holds no mark, and its offset still points at its text in the file
+        let indexed = |config: &Config| {
+            let conn = open_reader(&config.index_db()).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.ordinal, c.text, c.byte_start FROM chunks c JOIN docs d ON d.id = c.doc_id
+                     WHERE d.path = ?1 ORDER BY c.ordinal",
+                )
+                .unwrap();
+            let rows: Vec<(i64, String, i64)> = stmt
+                .query_map([&doc], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let hits: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_fts WHERE session_fts MATCH '\"brain updated\"'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(hits, 0);
+            rows
+        };
+        let incremental = indexed(&tree.config);
+        assert!(incremental.len() >= 2, "{incremental:?}");
+        for (_, text, start) in &incremental {
+            assert!(!text.contains("brain-updated"), "{text}");
+            let at = usize::try_from(*start).unwrap();
+            assert!(stored[at..].starts_with(text.as_str()), "{text} at {at}");
+        }
+
+        drop(sink);
+        drop(writer);
+        ingest::reindex(&tree.config, Missing::Refuse).unwrap();
+        assert_eq!(at(&tree.config), appended);
+        let rebuilt: Vec<_> = indexed(&tree.config)
+            .into_iter()
+            .map(|(_, text, start)| (text, start))
+            .collect();
+        for (text, start) in &rebuilt {
+            assert!(!text.contains("brain-updated"), "{text}");
+            let at = usize::try_from(*start).unwrap();
+            assert!(stored[at..].starts_with(text.as_str()), "{text} at {at}");
+        }
+    }
+
+    #[test]
+    fn tool_calls_after_a_summary_index_alike_through_appends_and_a_reindex() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let home = &tree.opts.home;
+        let cwd = format!("{}/Projects/webapp", home.display());
+        let record = |kind: &str, content: serde_json::Value, ts: &str| {
+            let record = serde_json::json!({
+                "type": kind,
+                "cwd": cwd,
+                "timestamp": ts,
+                "message": { "role": kind, "content": content },
+            });
+            format!("{record}\n")
+        };
+        let call = |id: &str, command: &str, ts: &str| {
+            let input = serde_json::json!({ "command": command });
+            record(
+                "assistant",
+                serde_json::json!([{ "type": "tool_use", "id": id, "name": "Bash", "input": input }]),
+                ts,
+            )
+        };
+        let result = |id: &str, output: &str, ts: &str| {
+            record(
+                "user",
+                serde_json::json!([{ "type": "tool_result", "tool_use_id": id, "content": output }]),
+                ts,
+            )
+        };
+        let text = |kind: &str, text: &str, ts: &str| {
+            record(
+                kind,
+                serde_json::json!([{ "type": "text", "text": text }]),
+                ts,
+            )
+        };
+        let jsonl = home.join(".claude/projects/-home-alice-Projects-webapp/tools.jsonl");
+        fs::write(
+            &jsonl,
+            [
+                text("user", "fix the report", "2026-11-18T09:00:00Z"),
+                text("assistant", "looking", "2026-11-18T09:01:00Z"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let opts = Options {
+            claude: tree.opts.claude.clone(),
+            home: home.clone(),
+            ..Options::default()
+        };
+        let sink = Recording {
+            local: Local {
+                config: &tree.config,
+                writer: &writer,
+            },
+            pushes: Mutex::new(Vec::new()),
+        };
+        collect_into(&opts, &sink, None).unwrap();
+        let raw = find_in_raw(&tree.config, CLAUDE, "tools").unwrap();
+        ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+
+        let summary = serde_json::json!({
+            "type": "user",
+            "isCompactSummary": true,
+            "cwd": cwd,
+            "timestamp": "2026-11-18T10:00:00Z",
+            "message": { "role": "user", "content": "Summary:\n1. Primary Request and Intent: the ibexsummaryword report." },
+        });
+        let append = |lines: String, secs: u64| {
+            let mut file = fs::File::options().append(true).open(&jsonl).unwrap();
+            Write::write_all(&mut file, lines.as_bytes()).unwrap();
+            drop(file);
+            touch(&jsonl, secs);
+            collect_into(&opts, &sink, None).unwrap();
+            assert!(sink.take("tools").last().unwrap().append);
+        };
+        append(
+            [
+                format!("{summary}\n"),
+                call("t1", "rg gazelletoolword", "2026-11-18T10:01:00Z"),
+                result("t1", "gazelletoolword found", "2026-11-18T10:02:00Z"),
+            ]
+            .concat(),
+            10,
+        );
+        append(
+            [
+                call("t2", "cat lemurtoolword.md", "2026-11-18T10:03:00Z"),
+                result("t2", "lemurtoolword body", "2026-11-18T10:04:00Z"),
+                text("assistant", "the report is fixed", "2026-11-18T10:05:00Z"),
+            ]
+            .concat(),
+            20,
+        );
+
+        let stored = fs::read_to_string(&raw).unwrap();
+        assert!(
+            stored.contains("\n## summary at 2026-11-18T10:00:00Z\n"),
+            "{stored}"
+        );
+        let doc = format!("sessions/{}", tree.config.sessions_source().rel(&raw));
+        let indexed = |config: &Config| {
+            let conn = open_reader(&config.index_db()).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.text FROM chunks c JOIN docs d ON d.id = c.doc_id
+                     WHERE d.path = ?1 ORDER BY c.ordinal",
+                )
+                .unwrap();
+            let all: String = stmt
+                .query_map([&doc], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for word in ["gazelletoolword", "lemurtoolword", "the report is fixed"] {
+                assert!(all.contains(word), "{word}: {all}");
+            }
+            assert!(!all.contains("ibexsummaryword"), "{all}");
+        };
+        indexed(&tree.config);
+        drop(sink);
+        drop(writer);
+        ingest::reindex(&tree.config, Missing::Refuse).unwrap();
+        indexed(&tree.config);
+    }
+
+    #[test]
+    fn an_appended_session_moves_to_the_top_of_recent_sessions_with_no_mark_in_it() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let home = &tree.opts.home;
+        let record = |kind: &str, text: &str, ts: &str| {
+            let record = serde_json::json!({
+                "type": kind,
+                "cwd": format!("{}/Projects/webapp", home.display()),
+                "timestamp": ts,
+                "message": { "role": kind, "content": [{ "type": "text", "text": text }] },
+            });
+            format!("{record}\n")
+        };
+        let folder = home.join(".claude/projects/-home-alice-Projects-webapp");
+        let older = folder.join("older.jsonl");
+        let newer = folder.join("newer.jsonl");
+        fs::write(
+            &older,
+            [
+                record("user", "first question", "2026-11-18T09:00:00Z"),
+                record("assistant", "first answer", "2026-11-18T09:01:00Z"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        fs::write(
+            &newer,
+            [
+                record("user", "other question", "2026-11-18T09:30:00Z"),
+                record("assistant", "other answer", "2026-11-18T09:31:00Z"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let opts = Options {
+            claude: tree.opts.claude.clone(),
+            home: home.clone(),
+            ..Options::default()
+        };
+        let sink = Recording {
+            local: Local {
+                config: &tree.config,
+                writer: &writer,
+            },
+            pushes: Mutex::new(Vec::new()),
+        };
+        collect_into(&opts, &sink, None).unwrap();
+        let raws: Vec<_> = ["older", "newer"]
+            .iter()
+            .map(|id| find_in_raw(&tree.config, CLAUDE, id).unwrap())
+            .collect();
+        ingest::ingest_paths(&tree.config, &writer, &raws).unwrap();
+        let recent = || {
+            let text =
+                context::context_text(&tree.config, Some("webapp"), None, None, &Access::all())
+                    .unwrap();
+            let at = text
+                .find("# Recent sessions")
+                .unwrap_or_else(|| panic!("{text}"));
+            let section = text[at..].to_string();
+            assert!(!section.contains("brain-updated"), "{section}");
+            section
+        };
+        let before = recent();
+        assert!(
+            before.find("other question") < before.find("first question"),
+            "{before}"
+        );
+
+        let append = |text: String, secs: u64| {
+            let mut file = fs::File::options().append(true).open(&older).unwrap();
+            Write::write_all(&mut file, text.as_bytes()).unwrap();
+            drop(file);
+            touch(&older, secs);
+            collect_into(&opts, &sink, None).unwrap();
+            assert!(sink.take("older").last().unwrap().append);
+        };
+        append(
+            [
+                record("user", "second question", "2026-11-18T10:00:00Z"),
+                record("assistant", "second answer", "2026-11-18T10:05:00Z"),
+            ]
+            .concat(),
+            10,
+        );
+        let moved = recent();
+        assert!(
+            moved.find("second question") < moved.find("other question"),
+            "{moved}"
+        );
+        assert!(moved.contains("  Last reply: second answer\n"), "{moved}");
+
+        // The mark the first append ended with sits right before the summary heading of the next
+        let summary = serde_json::json!({
+            "type": "user",
+            "isCompactSummary": true,
+            "cwd": format!("{}/Projects/webapp", home.display()),
+            "timestamp": "2026-11-18T10:20:00Z",
+            "message": { "role": "user", "content": "Summary:\n1. Primary Request and Intent: ship the weekly report." },
+        });
+        append(
+            [
+                format!("{summary}\n"),
+                record("user", "third question", "2026-11-18T10:30:00Z"),
+            ]
+            .concat(),
+            20,
+        );
+        let stored =
+            fs::read_to_string(find_in_raw(&tree.config, CLAUDE, "older").unwrap()).unwrap();
+        assert!(
+            stored.contains("-->\n\n## summary at 2026-11-18T10:20:00Z\n"),
+            "{stored}"
+        );
+        let compacted = recent();
+        let first: Vec<_> = compacted.lines().skip(2).take(3).collect();
+        assert!(
+            first[0].starts_with("- 2026-11-18 10:30, claude: "),
+            "{compacted}"
+        );
+        assert_eq!(
+            first[1..],
+            [
+                "  Summary at 10:20: ship the weekly report.",
+                "  You: third question"
+            ],
+            "{compacted}"
+        );
+    }
+
+    #[test]
+    fn a_rewritten_session_goes_whole_and_indexes_as_a_fresh_ingest() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let home = &tree.opts.home;
+        let jsonl = home.join(".claude/projects/-home-alice-Projects-webapp/rewritten.jsonl");
+        fs::write(&jsonl, big_session(home, 3, 100)).unwrap();
+        let opts = Options {
+            claude: tree.opts.claude.clone(),
+            home: home.clone(),
+            ..Options::default()
+        };
+        let sink = Recording {
+            local: Local {
+                config: &tree.config,
+                writer: &writer,
+            },
+            pushes: Mutex::new(Vec::new()),
+        };
+        collect_into(&opts, &sink, None).unwrap();
+        let raw = find_in_raw(&tree.config, CLAUDE, "rewritten").unwrap();
+        ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+        sink.take("rewritten");
+
+        // A compaction rewrites the head, and the file grows past the old offset
+        let compacted = [
+            turn(home, "a compacted summary of the walrus", "noted"),
+            big_session(home, 4, 100),
+        ]
+        .concat();
+        fs::write(&jsonl, &compacted).unwrap();
+        touch(&jsonl, 10);
+        collect_into(&opts, &sink, None).unwrap();
+
+        let pushes = sink.take("rewritten");
+        assert_eq!(pushes.len(), 1);
+        assert!(!pushes[0].append);
+        assert!(pushes[0].text.as_deref().unwrap().contains("walrus"));
+        ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+
+        let fresh = Tree::new();
+        let target = fresh
+            .config
+            .raw_dir()
+            .join(raw.strip_prefix(tree.config.raw_dir()).unwrap());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(&raw, &target).unwrap();
+        let fresh_writer = Writer::open(&fresh.config).unwrap();
+        ingest::ingest(&fresh.config, &fresh_writer).unwrap();
+
+        let doc = format!("sessions/{}", tree.config.sessions_source().rel(&raw));
+        let texts = |config: &Config| {
+            doc_chunks(config, &doc)
+                .into_iter()
+                .map(|(_, ordinal, heading, text)| (ordinal, heading, text))
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(texts(&tree.config).len(), 0);
+        assert_eq!(texts(&tree.config), texts(&fresh.config));
+    }
+
+    #[test]
+    fn a_call_that_never_gets_its_output_does_not_stop_the_session_syncing() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let home = &tree.opts.home;
+        let jsonl = home.join(".claude/projects/-home-alice-Projects-webapp/orphan.jsonl");
+        fs::write(&jsonl, big_session(home, 2, 100)).unwrap();
+        let opts = Options {
+            claude: tree.opts.claude.clone(),
+            home: home.clone(),
+            ..Options::default()
+        };
+        let sink = Recording {
+            local: Local {
+                config: &tree.config,
+                writer: &writer,
+            },
+            pushes: Mutex::new(Vec::new()),
+        };
+        collect_into(&opts, &sink, None).unwrap();
+        sink.take("orphan");
+
+        // The process died mid-tool, and the session went on in the same file
+        let mut grown = claude_line(
+            home,
+            "assistant",
+            &serde_json::json!([{ "type": "tool_use", "id": "toolu_lost", "name": "Bash",
+                "input": { "command": "sleep 999" } }]),
+        );
+        grown += &turn(home, "where is the narwhal", "under the ice");
+        let mut file = fs::File::options().append(true).open(&jsonl).unwrap();
+        Write::write_all(&mut file, grown.as_bytes()).unwrap();
+        drop(file);
+        touch(&jsonl, 10);
+        collect_into(&opts, &sink, None).unwrap();
+
+        let pushes = sink.take("orphan");
+        assert_eq!(pushes.len(), 1);
+        assert!(pushes[0].append);
+        let raw = find_in_raw(&tree.config, CLAUDE, "orphan").unwrap();
+        let stored = fs::read_to_string(&raw).unwrap();
+        assert!(
+            stored.contains("narwhal") && stored.contains("under the ice"),
+            "{stored}"
+        );
+
+        let mut file = fs::File::options().append(true).open(&jsonl).unwrap();
+        Write::write_all(&mut file, turn(home, "and the yak", "asleep").as_bytes()).unwrap();
+        drop(file);
+        touch(&jsonl, 20);
+        collect_into(&opts, &sink, None).unwrap();
+        assert!(fs::read_to_string(&raw).unwrap().contains("asleep"));
+    }
+
+    #[test]
+    fn a_full_send_with_a_new_head_and_the_old_end_bytes_parses_whole() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let body = format!("\n\n## assistant\n\n{}\n", "filler words ".repeat(800));
+        let full = Push {
+            agent: CLAUDE.to_string(),
+            id: "head-1".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some(format!("## user\n\nalpaca{body}")),
+            started: Some("2026-10-01T00:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        receive(&tree.config, &writer, full.clone()).unwrap();
+        let raw = find_in_raw(&tree.config, CLAUDE, "head-1").unwrap();
+        ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+
+        let resend = Push {
+            hash: "h2".to_string(),
+            text: Some(format!("## user\n\nbisons{body}\n## user\n\nmore\n")),
+            ..full
+        };
+        receive(&tree.config, &writer, resend).unwrap();
+        ingest::ingest_paths(&tree.config, &writer, slice::from_ref(&raw)).unwrap();
+
+        let doc = format!("sessions/{}", tree.config.sessions_source().rel(&raw));
+        let texts: String = doc_chunks(&tree.config, &doc)
+            .into_iter()
+            .map(|row| row.3)
+            .collect();
+        assert!(texts.contains("bisons"), "{texts}");
+        assert!(!texts.contains("alpaca"), "{texts}");
+    }
+
+    #[test]
+    fn an_append_whose_prev_hash_misses_the_stored_end_is_a_conflict() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let full = Push {
+            agent: CLAUDE.to_string(),
+            id: "abc-123".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some("hello\n".into()),
+            started: Some("2026-10-01T00:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        receive(&tree.config, &writer, full.clone()).unwrap();
+        let append = Push {
+            text: Some("more\n".into()),
+            append: true,
+            prev_hash: Some(Tail::of(b"something else\n").to_string()),
+            ..full
+        };
+        let err = receive(&tree.config, &writer, append.clone()).unwrap_err();
+        assert!(err.downcast_ref::<PushConflict>().is_some(), "{err:#}");
+        assert_eq!(tree.raw("claude/2026-10/abc-123.md"), "hello\n");
+
+        let ok = Push {
+            prev_hash: Some(Tail::of(b"hello\n").to_string()),
+            ..append
+        };
+        assert!(receive(&tree.config, &writer, ok).unwrap().written);
+        assert_eq!(tree.raw("claude/2026-10/abc-123.md"), "hello\nmore\n");
+    }
+}

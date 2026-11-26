@@ -1,0 +1,18 @@
+# Flag any function with a bool parameter, use a two-variant enum or two functions
+max-fn-params-bools = 0
+
+# A panic is the assertion in a test
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+# A path like `crate::db::Writer` in code is imported at the top of the file instead
+absolute-paths-max-segments = 2
+# Only modules are ordered: `mod`, then `use`, then everything else, with no alphabetical order in a group
+source-item-ordering = ["module"]
+module-items-ordered-within-groupings = "none"
+module-item-order-groupings = [
+    ["modules", ["extern_crate", "mod", "foreign_mod"]],
+    ["use", ["use"]],
+    ["everything_else", ["macro", "global_asm", "static", "const", "ty_alias", "enum", "struct", "union", "trait", "trait_alias", "impl", "fn", "test_binder_constraints"]],
+]

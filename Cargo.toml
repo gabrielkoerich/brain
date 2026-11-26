@@ -1,0 +1,115 @@
+[package]
+name = "brain"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "A knowledge base that you and your coding agents share, through MCP, a CLI or HTTP"
+repository = "https://github.com/gabrielkoerich/brain-kb"
+homepage = "https://brain.gabrielkoerich.com"
+readme = "README.md"
+publish = false
+
+[profile.release]
+strip = true
+
+[features]
+cuda = ["ort/cuda"]
+
+[dependencies]
+anyhow = "1.0.104"
+axum = "0.8"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+fastembed = { version = "7.5.0", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
+hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
+notify = "8.2.1"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+secret-redact = "0.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["preserve_order"] }
+serde_yaml = "0.9.34"
+sha2 = "0.10.9"
+text-splitter = { version = "0.33.1", features = ["markdown", "tiktoken-rs"] }
+tiktoken-rs = "0.12.1"
+toml = "1.1.8"
+rusqlite = { version = "0.41.1", features = ["backup", "bundled", "functions", "hooks"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util"] }
+ureq = "3"
+rmcp = { version = "3.8.0", features = ["server", "macros", "schemars", "transport-streamable-http-server"] }
+schemars = "1"
+htmd = "0.5"
+calamine = "0.37"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
+fend-core = "1.5.9"
+tempfile = "3.27.0"
+libc = "0.2"
+tree-sitter = "0.27"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-solidity = "1.2"
+streaming-iterator = "0.1"
+sha1_smol = "1"
+# Evals and benchmarks run what they start under Seatbelt or bubblewrap
+sandbox-jail = "0.4.0"
+
+[dev-dependencies]
+# Run the editor's calc module in a test and check its gzip size
+wasmi = { version = "2", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
+flate2 = "1"
+
+# Fix a lint rather than silence it. Silence one only with #[expect(lint, reason = "...")] on the narrowest item
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+# Debug on every type is a library rule, and brain derives it where a test or a log prints one
+missing_debug_implementations = "allow"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+# expect("why this cannot fail") is the sanctioned panic
+expect_used = "allow"
+panic_in_result_fn = "warn"
+missing_assert_message = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+# Imports go at the top of each file, see AGENTS.md
+absolute_paths = "warn"
+arbitrary_source_item_ordering = "warn"
+dbg_macro = "warn"
+todo = "warn"
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+# brain is one binary and no other crate calls it, so the library rules do not apply
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# Handlers and migrations read top to bottom as one sequence, and a split hides the order
+too_many_lines = "allow"
+# Pairs like `src` and `dst` or `rev` and `revs` are the clearest names for what they hold
+similar_names = "allow"
+# A type named after its module, like `search::SearchHit`, reads on its own after a `use`
+module_name_repetitions = "allow"
+
+# `use_in_fn` fails a `use` inside a function body, which no Clippy lint covers. See AGENTS.md
+[workspace.metadata.dylint]
+libraries = [
+    { git = "https://github.com/gabrielkoerich/dylint-lints", tag = "v0.1.0", pattern = "use_in_fn" },
+]

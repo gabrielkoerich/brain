@@ -1,0 +1,9 @@
+ALTER TABLE docs ADD COLUMN name TEXT;
+ALTER TABLE docs ADD COLUMN always INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE idempotency (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    result TEXT NOT NULL,
+    created TEXT NOT NULL
+);

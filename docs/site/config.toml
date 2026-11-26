@@ -1,0 +1,30 @@
+# The site lives at its own subdomain. Every link goes through get_url, so `zola build --base-url` can move it
+base_url = "https://brain.gabrielkoerich.com"
+title = "brain"
+description = "A knowledge base that you and your coding agents share. One Rust binary, markdown files as the truth, hybrid search that works with no GPU."
+default_language = "en"
+
+compile_sass = false
+minify_html = false
+generate_feeds = false
+
+# The docs search reads this JSON in the browser, no third-party script
+build_search_index = true
+
+[search]
+index_format = "fuse_json"
+include_title = true
+include_description = true
+include_content = true
+truncate_content_length = 2000
+
+[markdown]
+external_links_target_blank = true
+external_links_no_referrer = true
+smart_punctuation = false
+
+[extra]
+author = "Gabriel Koerich"
+author_url = "https://gabrielkoerich.com"
+repository = "https://github.com/gabrielkoerich/brain-kb"
+contact = "gabriel@gabrielkoerich.com"

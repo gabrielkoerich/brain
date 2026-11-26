@@ -1,0 +1,10 @@
+# Every client reads and writes everything, as with no acl.toml at all. The file only names the clients, so one token
+# can be revoked alone and a name not listed here opens nothing
+[client.owner]
+grants = [{ scope = "*", perm = "admin" }]
+
+[client.agents]
+grants = [{ scope = "*", perm = "admin" }]
+
+[client.jobs]
+grants = [{ scope = "*", perm = "admin" }]

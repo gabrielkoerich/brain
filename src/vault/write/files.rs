@@ -1,0 +1,715 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::{Mutex, PoisonError};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
+
+use super::{Active, Planned, Row, Saved, WriteDeny};
+use crate::config::{Config, Source};
+use crate::store::db::{ApplyCx, INSERT_LINK, Written};
+use crate::store::errors::BadQuery;
+use crate::store::index::db_chunks;
+use crate::store::sqlite::Db;
+use crate::store::tasks::Tasks;
+use crate::text::frontmatter::split_raw;
+use crate::text::fsio::atomic_write;
+use crate::text::props::Props;
+use crate::text::redact::Redacted;
+use crate::text::scan::headings;
+use crate::{
+    LinkKind, parse,
+    store::{db, tasks},
+    text::{meta, props},
+};
+
+pub(super) fn archive_row(
+    tx: &Transaction<'_>,
+    config: &Config,
+    row: &Active,
+    now: &str,
+) -> Result<Planned> {
+    let file = file_of(config, &row.path)?;
+    let old = fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+    let content = rewrite(
+        &old,
+        &[("status", "superseded".into()), ("updated", now.into())],
+        None,
+    );
+    let bytes = content.into_bytes();
+    let hash = sha256_hex(&bytes);
+    let new_path = archived_doc_path(&row.path, row.id);
+    tx.execute(
+        "UPDATE docs SET path = ?1, hash = ?2, rev = ?3, status = 'superseded', updated = ?4 WHERE id = ?5",
+        params![new_path, hash, row.rev + 1, now, row.id],
+    )?;
+    Ok(Planned {
+        path: file_of(config, &new_path)?,
+        bytes: Some(bytes),
+    })
+}
+
+pub(crate) fn commit_files(
+    tx: Transaction<'_>,
+    extra: Option<Transaction<'_>>,
+    planned: &[Planned],
+) -> Result<()> {
+    #[cfg(test)]
+    crash_point(&CRASH_BEFORE_RENAME, planned);
+    let saved = write_files(planned)?;
+    #[cfg(test)]
+    crash_point(&CRASH_AFTER_RENAME, planned);
+    if let Err(err) = tx.commit() {
+        restore(&saved);
+        return Err(err.into());
+    }
+    if let Some(extra) = extra
+        && let Err(err) = extra.commit()
+    {
+        // The note is committed and the proposal file is written. Ingest rebuilds the index row
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Files whose next commit panics after the rename, so a test crashes between the file and the index
+#[cfg(test)]
+pub(crate) static CRASH_AFTER_RENAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Files whose next commit panics before the rename, after the claim and before the file changes
+#[cfg(test)]
+pub(crate) static CRASH_BEFORE_RENAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn crash_point(point: &Mutex<Vec<PathBuf>>, planned: &[Planned]) {
+    let mut crash = point.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = crash.len();
+    crash.retain(|path| planned.iter().all(|plan| &plan.path != path));
+    if crash.len() < before {
+        drop(crash);
+        panic!("crash at a test crash point");
+    }
+}
+
+pub(crate) fn write_files(files: &[Planned]) -> Result<Vec<Saved>> {
+    let mut saved = Vec::new();
+    for item in files {
+        let prev = fs::read(&item.path).ok();
+        let step = match &item.bytes {
+            Some(bytes) => atomic_write(&item.path, bytes),
+            None => {
+                if item.path.exists() {
+                    fs::remove_file(&item.path)
+                        .with_context(|| format!("remove {}", item.path.display()))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        if let Err(err) = step {
+            restore(&saved);
+            return Err(err);
+        }
+        saved.push(Saved {
+            path: item.path.clone(),
+            prev,
+        });
+    }
+    Ok(saved)
+}
+
+pub(crate) fn restore(saved: &[Saved]) {
+    for item in saved.iter().rev() {
+        match &item.prev {
+            Some(bytes) => {
+                let _ = atomic_write(&item.path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&item.path);
+            }
+        }
+    }
+}
+
+pub(super) fn load_row(tx: &Transaction<'_>, id: i64) -> Result<Option<Row>> {
+    tx.query_row(
+        "SELECT id, path, rev, scope, project, status, created, always FROM docs WHERE id = ?1",
+        [id],
+        |row| {
+            Ok(Row {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                rev: row.get(2)?,
+                scope: row.get(3)?,
+                project: row.get(4)?,
+                status: row.get(5)?,
+                created: row.get(6)?,
+                always: row.get::<_, i64>(7)? != 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(super) fn load_by_path(tx: &Transaction<'_>, path: &str) -> Result<Option<Row>> {
+    let id: Option<i64> = tx
+        .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match id {
+        Some(id) => load_row(tx, id),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn path_taken(tx: &Transaction<'_>, path: &str) -> Result<bool> {
+    let id: Option<i64> = tx
+        .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(id.is_some())
+}
+
+pub(super) fn vacant_path(tx: &Transaction<'_>, canonical: &str) -> Result<String> {
+    let (dir, file) = split_doc(canonical);
+    let stem = file.trim_end_matches(".md");
+    for n in 1..100 {
+        let name = if n == 1 {
+            format!("{stem}--proposal.md")
+        } else {
+            format!("{stem}--proposal-{n}.md")
+        };
+        let path = if dir.is_empty() {
+            name
+        } else {
+            format!("{dir}/{name}")
+        };
+        if !path_taken(tx, &path)? {
+            return Ok(path);
+        }
+    }
+    bail!("no free path for {canonical}");
+}
+
+pub(crate) struct NewRow<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) hash: &'a str,
+    pub(crate) rev: i64,
+    pub(crate) title: &'a str,
+    pub(crate) doc_type: &'a str,
+    pub(crate) scope: &'a str,
+    pub(crate) project: Option<&'a str>,
+    pub(crate) status: &'a str,
+    pub(crate) created: Option<&'a str>,
+    pub(crate) updated: Option<&'a str>,
+    pub(crate) agent: Option<&'a str>,
+    pub(crate) source: Option<&'a str>,
+    pub(crate) name: Option<&'a str>,
+    pub(crate) always: bool,
+}
+
+pub(crate) fn insert_doc(tx: &Transaction<'_>, doc: &NewRow<'_>) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO docs (path, hash, rev, title, type, scope, project, status, created, updated, agent, source, name, always)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            doc.path,
+            doc.hash,
+            doc.rev,
+            doc.title,
+            doc.doc_type,
+            doc.scope,
+            doc.project,
+            doc.status,
+            doc.created,
+            doc.updated,
+            doc.agent,
+            doc.source,
+            doc.name,
+            doc.always,
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+pub(crate) fn replace_body(
+    tx: &Transaction<'_>,
+    other: &rusqlite::Connection,
+    db: Db,
+    doc_id: i64,
+    bytes: &[u8],
+) -> Result<()> {
+    let content = String::from_utf8_lossy(bytes);
+    let parsed = parse("note.md", &content);
+    props::store(tx, doc_id, &Props::of(&parsed))?;
+    tx.execute("DELETE FROM links WHERE src = ?1", [doc_id])?;
+    meta::store(tx, doc_id, &meta::meta_of(&parsed))?;
+    db::replace_chunks(tx, doc_id, &db_chunks(&parsed))?;
+    for link in &parsed.links {
+        if link.kind != LinkKind::Wiki && is_external_link(&link.target) {
+            continue;
+        }
+        let dst = resolve_link(tx, other, db, &link.target);
+        tx.execute(INSERT_LINK, params![doc_id, dst, link.stored_kind()])?;
+    }
+    tasks::store(tx, doc_id, &Tasks::scan(&content, &parsed.tags))?;
+    Ok(())
+}
+
+fn resolve_link(
+    tx: &Transaction<'_>,
+    other: &rusqlite::Connection,
+    db: Db,
+    target: &str,
+) -> String {
+    let target = target.trim().trim_end_matches(".md");
+    if target.is_empty() {
+        return "broken:".into();
+    }
+    if let Some(id) = lookup_name(tx, target) {
+        return format!("{}:{id}", db.as_str());
+    }
+    let tail = target.rsplit('/').next().unwrap_or(target);
+    if tail != target
+        && let Some(id) = lookup_name(tx, tail)
+    {
+        return format!("{}:{id}", db.as_str());
+    }
+    let other_db = match db {
+        Db::Index => Db::Personal,
+        Db::Personal => Db::Index,
+    };
+    if let Some(id) = lookup_name_conn(other, target).or_else(|| lookup_name_conn(other, tail)) {
+        return format!("{}:{id}", other_db.as_str());
+    }
+    format!("broken:{target}")
+}
+
+fn lookup_name(tx: &Transaction<'_>, name: &str) -> Option<i64> {
+    tx.query_row(
+        "SELECT id FROM docs WHERE name = ?1 AND status IN ('active', 'stale') ORDER BY id LIMIT 1",
+        [name],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn lookup_name_conn(conn: &rusqlite::Connection, name: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT id FROM docs WHERE name = ?1 AND status IN ('active', 'stale') ORDER BY id LIMIT 1",
+        [name],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn log_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO events (ts, kind, payload) VALUES (datetime('now'), ?1, ?2)",
+        params![kind, payload],
+    )?;
+    Ok(())
+}
+
+pub(super) fn log_redactions(tx: &Transaction<'_>, path: &str, redacted: &Redacted) -> Result<()> {
+    if redacted.rules.is_empty() {
+        return Ok(());
+    }
+    log_event(tx, "redact", &redacted.payload(path))
+}
+
+pub(crate) fn log_ledger(
+    tx: &Transaction<'_>,
+    kind: &str,
+    path: &str,
+    payload: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO ledger (ts, kind, path, payload) VALUES (datetime('now'), ?1, ?2, ?3)",
+        params![kind, path, payload],
+    )?;
+    Ok(())
+}
+
+pub(super) fn ledger_body(id: &str, agent: &str, session: &str, reason: Option<&str>) -> String {
+    serde_json::json!({
+        "id": id,
+        "agent": agent,
+        "session": session,
+        "reason": reason,
+    })
+    .to_string()
+}
+
+pub(super) fn written_from(row: &Row, db: Db, rev: i64, superseded: Vec<String>) -> Written {
+    Written {
+        id: doc_id(db, row.id),
+        path: row.path.clone(),
+        rev,
+        status: row.status.clone(),
+        scope: row.scope.clone(),
+        project: row.project.clone(),
+        superseded,
+    }
+}
+
+pub(crate) fn doc_id(db: Db, id: i64) -> String {
+    format!("{}:{id}", db.as_str())
+}
+
+pub(crate) fn parse_doc_id(id: &str) -> Result<(Db, i64)> {
+    let (db, number) = match id.split_once(':') {
+        Some((name, number)) => (
+            Db::parse_name(name).ok_or_else(|| BadQuery(format!("unknown index in {id}")))?,
+            number,
+        ),
+        None => (Db::Index, id),
+    };
+    let doc_id = number
+        .parse()
+        .map_err(|_| BadQuery(format!("{id} is not a doc id")))?;
+    Ok((db, doc_id))
+}
+
+pub(super) fn config<'a>(cx: &'a ApplyCx<'_>) -> Result<&'a Config> {
+    cx.config.context("writer has no vault")
+}
+
+pub(super) fn pick<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a rusqlite::Connection {
+    match db {
+        Db::Index => cx.index,
+        Db::Personal => cx.personal,
+    }
+}
+
+pub(super) fn other<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a rusqlite::Connection {
+    match db {
+        Db::Index => cx.personal,
+        Db::Personal => cx.index,
+    }
+}
+
+pub(super) fn db_for(scope: &str) -> Db {
+    match scope {
+        "personal" | "finance" => Db::Personal,
+        _ => Db::Index,
+    }
+}
+
+pub(super) fn parse_scope(scope: &str) -> Result<&str> {
+    match scope {
+        "global" | "project" | "personal" | "finance" => Ok(scope),
+        other => Err(BadQuery(format!("unknown scope {other}")).into()),
+    }
+}
+
+pub(crate) fn vault_source(config: &Config) -> Result<&Source> {
+    config
+        .sources
+        .iter()
+        .find(|source| !source.read_only && source.path == config.vault)
+        .context("vault source is missing")
+}
+
+pub(super) fn note_rel(scope: &str, project: Option<&str>, name: &str) -> Result<String> {
+    match scope {
+        "global" => Ok(format!("global/{name}.md")),
+        "project" => {
+            let project = project.context("project is missing")?;
+            Ok(format!("projects/{project}/memory/{name}.md"))
+        }
+        "personal" => Ok(format!("personal/{name}.md")),
+        "finance" => Ok(format!("personal/finance/{name}.md")),
+        other => Err(BadQuery(format!("unknown scope {other}")).into()),
+    }
+}
+
+pub(crate) fn ensure_writable(config: &Config, doc_path: &str) -> Result<()> {
+    let (name, rel) = doc_path.split_once('/').context("doc path has no source")?;
+    if rel.split('/').any(|part| part.is_empty() || part == "..") {
+        return Err(WriteDeny("read-only source").into());
+    }
+    let source = config
+        .source(name)
+        .with_context(|| format!("unknown source {name}"))?;
+    if source.read_only {
+        return Err(WriteDeny("read-only source").into());
+    }
+    let file = source.path.join(rel);
+    if !file.starts_with(&config.vault) {
+        return Err(WriteDeny("read-only source").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn file_of(config: &Config, doc_path: &str) -> Result<PathBuf> {
+    let (name, rel) = doc_path.split_once('/').context("doc path has no source")?;
+    let source = config
+        .source(name)
+        .with_context(|| format!("unknown source {name}"))?;
+    Ok(source.path.join(rel))
+}
+
+fn archived_doc_path(doc_path: &str, id: i64) -> String {
+    let (dir, file) = split_doc(doc_path);
+    let stem = file.trim_end_matches(".md");
+    let name = format!("{stem}--{id}.md");
+    if dir.is_empty() {
+        name
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn split_doc(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => ("", path),
+    }
+}
+
+pub(super) fn provenance(agent: &str, session: &str) -> String {
+    format!("{agent}:session/{session}")
+}
+
+pub(super) fn check_token(value: &str, what: &str) -> Result<()> {
+    if value.is_empty() || value.len() > 200 || value.chars().any(char::is_control) {
+        return Err(BadQuery(format!("{what} is invalid")).into());
+    }
+    Ok(())
+}
+
+pub(crate) struct NoteText<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) doc_type: &'a str,
+    pub(crate) scope: &'a str,
+    pub(crate) project: Option<&'a str>,
+    pub(crate) status: &'a str,
+    pub(crate) always: bool,
+    pub(crate) supersedes: &'a [String],
+    pub(crate) source: Option<&'a str>,
+    pub(crate) agent: Option<&'a str>,
+    pub(crate) created: Option<&'a str>,
+    pub(crate) updated: Option<&'a str>,
+    pub(crate) body: &'a str,
+}
+
+pub(crate) fn render_note(note: &NoteText<'_>) -> String {
+    let mut yaml = String::new();
+    yaml.push_str(&key_line("name", note.name));
+    yaml.push('\n');
+    yaml.push_str(&key_line("title", note.title));
+    yaml.push('\n');
+    yaml.push_str(&key_line("type", note.doc_type));
+    yaml.push('\n');
+    yaml.push_str(&key_line("scope", note.scope));
+    yaml.push('\n');
+    if let Some(project) = note.project {
+        yaml.push_str(&key_line("project", project));
+        yaml.push('\n');
+    }
+    yaml.push_str(&key_line("status", note.status));
+    yaml.push('\n');
+    if note.always {
+        yaml.push_str("always: true\n");
+    }
+    if !note.supersedes.is_empty() {
+        let items = note
+            .supersedes
+            .iter()
+            .map(|item| yaml_quote(item))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(yaml, "supersedes: [{items}]");
+    }
+    if let Some(source) = note.source {
+        yaml.push_str(&key_line("source", source));
+        yaml.push('\n');
+    }
+    if let Some(agent) = note.agent {
+        yaml.push_str(&key_line("agent", agent));
+        yaml.push('\n');
+    }
+    if let Some(created) = note.created {
+        yaml.push_str(&key_line("created", created));
+        yaml.push('\n');
+    }
+    if let Some(updated) = note.updated {
+        yaml.push_str(&key_line("updated", updated));
+        yaml.push('\n');
+    }
+    join_doc(&yaml, &ensure_trailing_nl(note.body))
+}
+
+pub(crate) fn rewrite(content: &str, sets: &[(&str, String)], body: Option<&str>) -> String {
+    let (yaml, old_body) = match split_raw(content) {
+        Some((yaml, body)) => (yaml.to_string(), body.to_string()),
+        None => (String::new(), content.to_string()),
+    };
+    let mut lines: Vec<String> = yaml.lines().map(str::to_string).collect();
+    for (key, value) in sets {
+        let line = key_line(key, value);
+        if let Some(slot) = lines.iter_mut().find(|line| is_yaml_key(line, key)) {
+            *slot = line;
+        } else {
+            lines.push(line);
+        }
+    }
+    let mut yaml = lines.join("\n");
+    if !yaml.ends_with('\n') {
+        yaml.push('\n');
+    }
+    let body = body.unwrap_or(old_body.as_str());
+    join_doc(&yaml, body)
+}
+
+pub(crate) fn body_of(content: &str) -> String {
+    split_raw(content).map_or_else(|| content.to_string(), |(_, body)| body.to_string())
+}
+
+pub(crate) fn join_doc(yaml: &str, body: &str) -> String {
+    let mut out = String::from("---\n");
+    out.push_str(yaml);
+    if !yaml.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("---\n");
+    if !body.starts_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(body);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn key_line(key: &str, value: &str) -> String {
+    if key == "always" && (value == "true" || value == "false") {
+        return format!("{key}: {value}");
+    }
+    format!("{key}: {}", yaml_quote(value))
+}
+
+fn is_yaml_key(line: &str, key: &str) -> bool {
+    let line = line.trim_start();
+    line.strip_prefix(key)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+pub(crate) fn yaml_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !matches!(
+            value,
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off"
+        );
+    if plain {
+        return value.to_string();
+    }
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    )
+}
+
+pub(crate) fn ensure_trailing_nl(body: &str) -> String {
+    let mut body = body.trim_end_matches(['\n', '\r']).to_string();
+    body.push('\n');
+    body
+}
+
+pub(super) fn replace_section(body: &str, section: &str, replacement: &str) -> Option<String> {
+    let found = headings(body);
+    let index = found.iter().position(|heading| heading.text == section)?;
+    let heading = &found[index];
+    let after_heading = body[heading.offset..]
+        .find('\n')
+        .map_or(body.len(), |i| heading.offset + i + 1);
+    let end = found
+        .iter()
+        .skip(index + 1)
+        .find(|next| next.level <= heading.level)
+        .map_or(body.len(), |next| next.offset);
+    let middle = replacement.trim_matches('\n');
+    let mut out = String::new();
+    out.push_str(&body[..after_heading]);
+    if !middle.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(middle);
+        out.push('\n');
+    }
+    if end < body.len() {
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(body[end..].trim_start_matches('\n'));
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn is_external_link(target: &str) -> bool {
+    target.contains("://") || target.starts_with("mailto:")
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+// The archive write and the old-file delete are one plan. remember_in builds both.
+pub(super) fn push_archive_and_delete(
+    planned: &mut Vec<Planned>,
+    config: &Config,
+    old_path: &str,
+    archived: Planned,
+) -> Result<()> {
+    let old = file_of(config, old_path)?;
+    let same = archived.path == old;
+    planned.push(archived);
+    if !same {
+        planned.push(Planned {
+            path: old,
+            bytes: None,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::replace_section;
+
+    #[test]
+    fn replace_section_leaves_the_rest() {
+        let body = "# Title\n\n## Keep\n\nstay\n\n## Change\n\nold\n";
+        let next = replace_section(body, "Change", "new text").unwrap();
+        assert!(next.contains("## Keep"));
+        assert!(next.contains("stay"));
+        assert!(next.contains("new text"));
+        assert!(!next.contains("old"));
+        assert!(replace_section(body, "Missing", "x").is_none());
+    }
+}

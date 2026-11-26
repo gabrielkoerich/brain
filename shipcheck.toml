@@ -1,0 +1,28 @@
+# Checks run natively on this machine in an OS sandbox, each in its own clone of the tree
+# (https://shipcheck.run/docs/config/#modes). GitHub Actions runs the same Linux job on every push and pull request
+runner = "host"
+on = ["push", "commit"]
+# The Linux job builds from cold in 6 to 9 minutes, so a hung test fails here instead of eating the agent's 30 minute run
+timeout_minutes = 20
+# Several checks at once starve the timing tests, so at most 4 run together
+max_parallel = 4
+# The Linux job downloads the toolchain, crates and ONNX Runtime
+network = "internet"
+
+[host]
+versions = ["cargo --version", "rustc --version", "cargo nextest --version", "cargo dylint --version", "gitleaks version", "zola --version"]
+
+[host.checks]
+fmt = "cargo fmt --check"
+clippy = "cargo clippy --all-targets -- -D warnings"
+# use_in_fn from Cargo.toml [workspace.metadata.dylint], on the nightly the lint pins
+dylint = "DYLINT_RUSTFLAGS=\"-D warnings\" cargo dylint --all -- --all-targets"
+test = "cargo nextest run --profile ci && cargo test --doc"
+gitleaks = "d=$(mktemp -d \"$HOME/scan.XXXXXX\") && git archive HEAD | tar -x -C \"$d\" && gitleaks dir --redact --no-banner \"$d\""
+# the public site in docs/site builds with no warning and has no broken internal link or anchor
+site = "d=$(mktemp -d \"$HOME/site.XXXXXX\") && cd docs/site && zola build -o \"$d/public\" && zola check --skip-external-links"
+
+# clippy and the tests again on Linux, which production runs, in a VM of its own
+[jobs."linux.yml/linux"]
+runner = "act"
+engine = "colima"

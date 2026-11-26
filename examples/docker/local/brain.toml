@@ -1,0 +1,10 @@
+# The quickstart config, with paths as the container sees them. The vault is brain's own notes folder
+vault = "/srv/data/brain/vault"
+data_dir = "/srv/data/brain"
+
+[[sources]]
+name = "vault"
+path = "/srv/data/brain/vault"
+glob = "**/*.md"
+scope = "global"
+read_only = false

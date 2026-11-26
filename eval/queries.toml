@@ -1,0 +1,16 @@
+# Query file for `brain eval`
+# An empty expect means the query must return nothing
+
+[thresholds]
+# recall = 0.8
+# mrr = 0.7
+# p95_ms = 100.0
+
+# [[queries]]
+# query = "café"
+# expect = ["vault/projects/shop/cafe.md"]
+# project = "shop"
+# scope = "project"
+# source = "vault"
+# type = "learning"
+# status = "any"

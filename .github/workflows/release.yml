@@ -1,0 +1,308 @@
+name: release
+
+# Releases only a commit that passes the Linux job, which runs first
+on:
+  push:
+    branches: [main]
+    # What the binary and the image are built from, a docs-only push releases nothing
+    paths:
+      - "src/**"
+      - "migrations/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "Dockerfile"
+      - "SKILL.md"
+      - "brain.toml.example"
+      - ".github/workflows/release.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# Never cancelled: a run stopped between the images and the tag leaves images with no release
+# The next run waits, so two merges in a row give two releases in order
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/linux.yml
+
+  # Decide if a release is needed and which version it gets
+  check-release:
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+      version: ${{ steps.check.outputs.version }}
+      last_tag: ${{ steps.check.outputs.last_tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Commit subjects carry no conventional prefix, so every release is a patch bump
+      - name: Find the last tag and the next version
+        id: check
+        run: |
+          LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo "")
+          echo "last_tag=$LAST_TAG" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$LAST_TAG" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "version=v0.1.0" >> "$GITHUB_OUTPUT"
+            echo "No tag yet, first release v0.1.0"
+            exit 0
+          fi
+
+          if [ "$(git rev-list "$LAST_TAG"..HEAD --count)" -eq 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "HEAD is already tagged $LAST_TAG, nothing to release"
+            exit 0
+          fi
+
+          if ! echo "$LAST_TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::the last tag $LAST_TAG is not vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${LAST_TAG#v}"
+          NEW_VERSION="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Version: $NEW_VERSION, after $LAST_TAG"
+
+  # The client binary, named by target so cargo binstall finds it
+  build-client:
+    needs: [check-release]
+    if: github.ref == 'refs/heads/main' && needs.check-release.outputs.skip == 'false'
+    # Not ubuntu-latest: the binary needs the glibc it was built on, and 24.04 has 2.39, which Debian 13 also runs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Read the toolchain from rust-toolchain.toml
+        id: toolchain
+        run: |
+          CHANNEL=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          COMPONENTS=$(sed -n 's/^components = \[\(.*\)\]$/\1/p' rust-toolchain.toml | tr -d '" ')
+          if [ -z "$CHANNEL" ]; then
+            echo "::error::no channel in rust-toolchain.toml"
+            exit 1
+          fi
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "components=$COMPONENTS" >> "$GITHUB_OUTPUT"
+
+      # master, since the commit of a version branch installs that version and has no toolchain input
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: ${{ steps.toolchain.outputs.components }}
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v1-build"
+          cache-all-crates: true
+
+      # After the cache step, so its key hashes the committed manifest
+      - name: Stamp the version
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          export V="${VERSION#v}"
+          perl -0pi -e 's/^version = .*$/version = "$ENV{V}"/m' Cargo.toml
+          perl -0pi -e 's/^(name = "brain"\n)version = .*$/$1version = "$ENV{V}"/m' Cargo.lock
+
+      # No feature and no ORT variable: ort downloads its CPU build of ONNX Runtime and links it statically
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --bin brain
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/brain dist/brain-x86_64-unknown-linux-gnu
+          chmod +x dist/brain-x86_64-unknown-linux-gnu
+
+      # The NEEDED list and the newest glibc symbol are printed, they say which hosts can run the binary
+      - name: Check the binary
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
+          BIN: dist/brain-x86_64-unknown-linux-gnu
+        run: |
+          GOT=$("$BIN" --version)
+          if [ "$GOT" != "brain ${VERSION#v}" ]; then
+            echo "::error::--version printed '$GOT', expected 'brain ${VERSION#v}'"
+            exit 1
+          fi
+
+          ldd "$BIN"
+          if ldd "$BIN" | grep 'not found'; then
+            echo "::error::the binary links a library this runner does not have"
+            exit 1
+          fi
+
+          objdump -p "$BIN" | grep NEEDED
+          objdump -T "$BIN" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: brain-x86_64-unknown-linux-gnu
+          path: dist/brain-x86_64-unknown-linux-gnu
+          if-no-files-found: error
+          retention-days: 1
+
+  # The server image, pushed before the tag exists. A failed run leaves images the next run overwrites
+  build-image:
+    needs: [check-release]
+    if: github.ref == 'refs/heads/main' && needs.check-release.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    # The build stage compiles brain from cold, and the gpu variant also fetches 3 GB of CUDA libraries
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Dockerfile's default, CUDA on amd64
+          - variant: gpu
+            suffix: ""
+          - variant: cpu
+            suffix: "-cpu"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # The Dockerfile copies Cargo.toml and Cargo.lock from the context, so the stamp reaches the image
+      - name: Stamp the version
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          export V="${VERSION#v}"
+          perl -0pi -e 's/^version = .*$/version = "$ENV{V}"/m' Cargo.toml
+          perl -0pi -e 's/^(name = "brain"\n)version = .*$/$1version = "$ENV{V}"/m' Cargo.lock
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # context is the checkout, the default git context would build the unstamped commit
+      # The cache keeps the image's own layers only, mode=max would store a target folder per release
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          build-args: VARIANT=${{ matrix.variant }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ needs.check-release.outputs.version }}${{ matrix.suffix }}
+            ghcr.io/${{ github.repository }}:${{ github.sha }}${{ matrix.suffix }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.check-release.outputs.version }}
+          cache-from: type=gha,scope=image-${{ matrix.variant }}
+          cache-to: type=gha,scope=image-${{ matrix.variant }}
+
+  # Tag the commit and publish the client binary with its checksum
+  release:
+    needs: [check-release, build-client, build-image]
+    if: github.ref == 'refs/heads/main' && needs.check-release.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: brain-x86_64-unknown-linux-gnu
+          path: dist
+
+      # Pushed with GITHUB_TOKEN, so the tag starts no run. A re-run of this job finds its own tag and keeps it
+      - name: Create tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            if [ "$(git rev-parse "$VERSION^{commit}")" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::tag $VERSION exists on another commit"
+              exit 1
+            fi
+            echo "Tag $VERSION already on this commit"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "$VERSION"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$VERSION"
+
+      # A plain list, since the subjects carry no feat or fix prefix to group by
+      - name: Build release notes
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
+          LAST_TAG: ${{ needs.check-release.outputs.last_tag }}
+        run: |
+          {
+            echo "## ${VERSION}"
+            echo
+            if [ -n "$LAST_TAG" ]; then
+              git log "$LAST_TAG"..HEAD --pretty=format:"- %s (%h)"
+            else
+              git log --pretty=format:"- %s (%h)"
+            fi
+            echo
+            echo
+            echo "### Server image"
+            echo
+            echo "- \`ghcr.io/${GITHUB_REPOSITORY}:${VERSION}\`, CUDA on amd64"
+            echo "- \`ghcr.io/${GITHUB_REPOSITORY}:${VERSION}-cpu\`, CPU only"
+            if [ -n "$LAST_TAG" ]; then
+              echo
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${LAST_TAG}...${VERSION}"
+            fi
+          } > release_notes.md
+          cat release_notes.md
+
+      # Run inside dist, so checksums.txt holds the bare file name and sha256sum -c works on a download
+      - name: Compute SHA256 checksums
+        run: |
+          cd dist
+          sha256sum brain-x86_64-unknown-linux-gnu > ../checksums.txt
+          cat ../checksums.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          gh release create "$VERSION" \
+            --verify-tag \
+            --title "$VERSION" \
+            --notes-file release_notes.md \
+            dist/brain-x86_64-unknown-linux-gnu \
+            checksums.txt
+
+          echo "Created release $VERSION"

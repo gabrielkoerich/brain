@@ -1,0 +1,440 @@
+use serde_yaml::Value;
+
+use crate::text::props;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Frontmatter {
+    pub title: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub doc_type: Option<String>,
+    pub scope: Option<String>,
+    pub project: Option<String>,
+    pub status: Option<String>,
+    pub supersedes: Vec<String>,
+    pub source: Option<String>,
+    pub agent: Option<String>,
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    pub date: Option<String>,
+    pub expires: Option<String>,
+    pub pinned: Option<bool>,
+    pub stale_since: Option<String>,
+    pub status_at: Option<String>,
+    pub always: Option<bool>,
+    pub tags: Vec<String>,
+    pub topic: Option<String>,
+    pub labeled_by: Option<String>,
+    pub aliases: Vec<String>,
+    /// The whole mapping as JSON, for typed properties
+    pub mapping: serde_json::Map<String, serde_json::Value>,
+    pub warning: Option<String>,
+    /// Every top level key with a scalar or list value, key and value in lower case
+    pub props: Vec<(String, String)>,
+}
+
+pub(crate) fn upsert_fields(content: &str, fields: &[(&str, &str)]) -> String {
+    let rendered: Vec<(&str, String)> = fields
+        .iter()
+        .map(|(key, value)| (*key, yaml_scalar(value)))
+        .collect();
+    upsert_rendered(content, &rendered)
+}
+
+/// Like `upsert_fields`, with each value already written as YAML, such as a `yaml_list`
+pub(crate) fn upsert_rendered(content: &str, fields: &[(&str, String)]) -> String {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let Some(after_open) = strip_open_fence(content) else {
+        return with_new_frontmatter(content, fields);
+    };
+    let Some((yaml, _)) = find_closing_fence(after_open) else {
+        return with_new_frontmatter(content, fields);
+    };
+    let yaml_start = content.len() - after_open.len();
+    let yaml_end = yaml_start + yaml.len();
+    let new_yaml = upsert_yaml(yaml, fields);
+    let mut out = String::with_capacity(content.len() + 128);
+    out.push_str(&content[..yaml_start]);
+    out.push_str(&new_yaml);
+    if !new_yaml.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&content[yaml_end..]);
+    out
+}
+
+fn with_new_frontmatter(content: &str, fields: &[(&str, String)]) -> String {
+    let mut out = String::from("---\n");
+    for (key, value) in fields {
+        out.push_str(key);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push('\n');
+    }
+    out.push_str("---\n");
+    if !content.is_empty() && !content.starts_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(content);
+    out
+}
+
+fn upsert_yaml(yaml: &str, fields: &[(&str, String)]) -> String {
+    let mut lines: Vec<String> = yaml.split_inclusive('\n').map(str::to_string).collect();
+    if lines.len() == 1 && lines[0].is_empty() {
+        lines.clear();
+    }
+    for (key, value) in fields {
+        let rendered = format!("{key}: {value}\n");
+        if let Some(line) = lines.iter_mut().find(|line| is_top_level_key(line, key)) {
+            let newline = if line.ends_with('\n') { "\n" } else { "" };
+            *line = format!("{}{newline}", rendered.trim_end_matches('\n'));
+        } else {
+            if let Some(last) = lines.last_mut()
+                && !last.ends_with('\n')
+            {
+                last.push('\n');
+            }
+            lines.push(rendered);
+        }
+    }
+    lines.concat()
+}
+
+fn is_top_level_key(line: &str, key: &str) -> bool {
+    let line = line.trim_end_matches(['\n', '\r']);
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return false;
+    }
+    line == key || line.starts_with(&format!("{key}:"))
+}
+
+pub(crate) fn yaml_list(items: &[String]) -> String {
+    let items: Vec<String> = items.iter().map(|item| yaml_scalar(item)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+pub(crate) fn yaml_scalar(value: &str) -> String {
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_string()
+    }
+}
+
+pub(crate) fn split_and_parse(content: &str) -> (Frontmatter, String) {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let (mut fm, body) = split_frontmatter(content);
+    if fm.date.is_none() {
+        fm.date = extract_body_date(&body);
+    }
+    (fm, body)
+}
+
+fn split_frontmatter(content: &str) -> (Frontmatter, String) {
+    let Some(after_open) = strip_open_fence(content) else {
+        return (Frontmatter::default(), content.to_string());
+    };
+
+    let Some((yaml, body)) = find_closing_fence(after_open) else {
+        return (
+            Frontmatter {
+                warning: Some("frontmatter block is not closed".to_string()),
+                ..Frontmatter::default()
+            },
+            content.to_string(),
+        );
+    };
+
+    match parse_yaml(yaml) {
+        Ok(fm) => (fm, body.to_string()),
+        Err(message) => (
+            Frontmatter {
+                warning: Some(message),
+                ..Frontmatter::default()
+            },
+            body.to_string(),
+        ),
+    }
+}
+
+fn strip_open_fence(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix("---")?;
+    if let Some(rest) = rest.strip_prefix("\r\n") {
+        return Some(rest);
+    }
+    if let Some(rest) = rest.strip_prefix('\n') {
+        return Some(rest);
+    }
+    None
+}
+
+/// YAML block and body, when the file has a closed frontmatter fence
+pub(crate) fn split_raw(content: &str) -> Option<(&str, &str)> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let after = strip_open_fence(content)?;
+    find_closing_fence(after)
+}
+
+/// The body of a file, without its frontmatter
+pub(crate) fn body(content: &str) -> &str {
+    split_raw(content).map_or(content, |(_, body)| body)
+}
+
+fn find_closing_fence(after_open: &str) -> Option<(&str, &str)> {
+    let mut offset = 0;
+    for line in after_open.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        if trimmed == "---" || trimmed == "..." {
+            let yaml = &after_open[..offset];
+            let mut body = &after_open[offset + line.len()..];
+            if let Some(rest) = body.strip_prefix('\n') {
+                body = rest;
+            } else if let Some(rest) = body.strip_prefix("\r\n") {
+                body = rest;
+            }
+            return Some((yaml, body));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn parse_yaml(yaml: &str) -> Result<Frontmatter, String> {
+    let value: Value = match serde_yaml::from_str(yaml) {
+        Ok(value) => value,
+        Err(err) => return Err(format!("malformed frontmatter: {err}")),
+    };
+
+    match value {
+        Value::Null => Ok(Frontmatter::default()),
+        Value::Mapping(map) => Ok(fields_from_mapping(&Value::Mapping(map))),
+        _ => Err("frontmatter is not a YAML mapping".to_string()),
+    }
+}
+
+fn fields_from_mapping(value: &Value) -> Frontmatter {
+    let mut fm = Frontmatter {
+        title: map_string(value, "title"),
+        name: map_string(value, "name"),
+        description: map_string(value, "description"),
+        doc_type: map_string(value, "type"),
+        scope: map_string(value, "scope"),
+        project: map_string(value, "project"),
+        status: map_string(value, "status"),
+        supersedes: map_strings(value, "supersedes"),
+        source: map_string(value, "source"),
+        agent: map_string(value, "agent"),
+        created: map_string(value, "created"),
+        updated: map_string(value, "updated"),
+        date: map_string(value, "date"),
+        expires: map_string(value, "expires"),
+        pinned: map_bool(value, "pinned"),
+        stale_since: map_string(value, "stale_since"),
+        status_at: map_string(value, "status_at"),
+        always: map_bool(value, "always"),
+        tags: map_strings(value, "tags"),
+        topic: map_string(value, "topic"),
+        labeled_by: map_string(value, "labeled_by"),
+        aliases: Vec::new(),
+        mapping: match props::json_of(value) {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        },
+        warning: None,
+        props: map_props(value),
+    };
+    fm.aliases = props::aliases_of(&fm.mapping);
+
+    if let Some(meta) = value.get("metadata") {
+        if fm.doc_type.is_none() {
+            fm.doc_type = map_string(meta, "type");
+        }
+        if fm.updated.is_none() {
+            fm.updated = map_string(meta, "modified");
+        }
+        if fm.source.is_none() {
+            fm.source = map_string(meta, "source");
+        }
+    }
+
+    fm
+}
+
+fn map_props(value: &Value) -> Vec<(String, String)> {
+    let Value::Mapping(map) = value else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, value) in map {
+        let Some(key) = value_to_string(key) else {
+            continue;
+        };
+        let key = key.to_lowercase();
+        match value {
+            Value::Sequence(items) => {
+                for item in items {
+                    if let Some(item) = value_to_string(item) {
+                        out.push((key.clone(), item.to_lowercase()));
+                    }
+                }
+            }
+            Value::Null => out.push((key, String::new())),
+            other => {
+                if let Some(text) = value_to_string(other) {
+                    out.push((key, text.to_lowercase()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn map_string(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(value_to_string)
+}
+
+fn map_bool(value: &Value, key: &str) -> Option<bool> {
+    match value.get(key)? {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(s) => match s.as_str() {
+            "true" | "yes" => Some(true),
+            "false" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn map_strings(value: &Value, key: &str) -> Vec<String> {
+    match value.get(key) {
+        Some(Value::Sequence(items)) => items.iter().filter_map(value_to_string).collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        Some(other) => value_to_string(other).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+fn value_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_body_date(body: &str) -> Option<String> {
+    for line in body.lines().take(20) {
+        let lower = line.to_ascii_lowercase();
+        let Some(idx) = lower.find("date:") else {
+            continue;
+        };
+        let after = line[idx + "date:".len()..].trim().trim_matches('*').trim();
+        if let Some(date) = take_iso_date(after) {
+            return Some(date);
+        }
+    }
+    None
+}
+
+fn take_iso_date(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let mut out = String::new();
+    for _ in 0..10 {
+        let ch = chars.next()?;
+        out.push(ch);
+    }
+    if out.len() == 10
+        && out.as_bytes()[4] == b'-'
+        && out.as_bytes()[7] == b'-'
+        && out.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                true
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+    {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_frontmatter_keeps_the_whole_file() {
+        let content = "---\ntitle: still open\n\n# Body\n";
+        let (fm, body) = split_and_parse(content);
+        assert!(fm.warning.as_ref().unwrap().contains("not closed"));
+        assert_eq!(body, content);
+        assert!(fm.title.is_none());
+    }
+
+    #[test]
+    fn invalid_yaml_indexes_the_body() {
+        let content = "---\ntitle: [unterminated\n---\n\n# Still here\n";
+        let (fm, body) = split_and_parse(content);
+        assert!(fm.warning.as_ref().unwrap().contains("malformed"));
+        assert!(body.contains("# Still here"));
+        assert!(!body.contains("unterminated"));
+    }
+
+    #[test]
+    fn extracts_date_from_body_when_missing() {
+        let body = "# Note\n\n**Date:** 2026-05-16\n";
+        assert_eq!(extract_body_date(body).as_deref(), Some("2026-05-16"));
+    }
+
+    #[test]
+    fn upsert_fields_adds_keys_and_keeps_the_body() {
+        let content = "---\nname: rule\nmetadata:\n  type: feedback\n---\n\nSee [[other]].\n";
+        let out = upsert_fields(
+            content,
+            &[
+                ("scope", "project"),
+                ("project", "webapp"),
+                ("source", "claude:memory/dir/rule.md"),
+                ("agent", "claude"),
+            ],
+        );
+        assert!(out.contains("name: rule\n"));
+        assert!(out.contains("  type: feedback\n"));
+        assert!(out.contains("scope: project\n"));
+        assert!(out.contains("project: webapp\n"));
+        assert!(out.contains("source: \"claude:memory/dir/rule.md\"\n"));
+        assert!(out.contains("agent: claude\n"));
+        assert!(out.ends_with("See [[other]].\n"));
+        let after = out.splitn(3, "---").nth(2).unwrap();
+        assert_eq!(after, "\n\nSee [[other]].\n");
+    }
+
+    #[test]
+    fn upsert_fields_replaces_top_level_keys_only() {
+        let content = "---\nscope: global\nmetadata:\n  source: old\n---\n\nBody.\n";
+        let out = upsert_fields(content, &[("scope", "project"), ("source", "claude:x")]);
+        assert!(out.contains("scope: project\n"));
+        assert!(out.contains("  source: old\n"));
+        assert!(out.contains("source: \"claude:x\"\n"));
+        assert!(out.contains("\n\nBody.\n"));
+    }
+
+    #[test]
+    fn upsert_fields_wraps_a_file_with_no_frontmatter() {
+        let out = upsert_fields("just a list\n", &[("agent", "claude")]);
+        assert_eq!(out, "---\nagent: claude\n---\n\njust a list\n");
+    }
+}

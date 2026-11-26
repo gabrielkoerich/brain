@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+
+{% block title %}{{ section.title }} | brain docs{% endblock title %}
+{% block description %}{% if section.description %}{{ section.description }}{% else %}{{ config.description }}{% endif %}{% endblock description %}
+{% block head %}<link rel="stylesheet" href="{{ get_url(path='css/docs.css', cachebust=true) }}">{% endblock head %}
+
+{% block content %}
+{% set doc = section %}
+{% include "partials/docs-layout.html" %}
+{% endblock content %}
+
+{% block scripts %}<script src="{{ get_url(path='js/search.js', cachebust=true) }}" defer></script>{% endblock scripts %}

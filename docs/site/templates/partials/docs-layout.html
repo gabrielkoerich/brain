@@ -1,0 +1,46 @@
+{# The docs pages share one layout: the page list on the left, the text, and this page's headings on the right #}
+{% set docs = get_section(path="docs/_index.md") %}
+<div class="wrap docs">
+  <aside class="docs-side" aria-label="Documentation">
+    <form class="search" role="search" onsubmit="return false">
+      <label class="search-label" for="q">Search the docs</label>
+      <input id="q" type="search" placeholder="Search the docs" autocomplete="off" data-index="{{ get_url(path='search_index.en.json') }}">
+    </form>
+    <ol class="search-hits" id="hits" hidden></ol>
+    <ol class="docs-list" id="pages">
+      <li{% if current_path == docs.path %} class="here"{% endif %}><a href="{{ docs.permalink | safe }}"{% if current_path == docs.path %} aria-current="page"{% endif %}>Overview</a></li>
+      {% for p in docs.pages %}
+      <li{% if current_path == p.path %} class="here"{% endif %}><a href="{{ p.permalink | safe }}"{% if current_path == p.path %} aria-current="page"{% endif %}>{{ p.extra.short | default(value=p.title) }}</a></li>
+      {% endfor %}
+    </ol>
+  </aside>
+
+  <article class="prose">
+    <h1>{{ doc.title }}</h1>
+    {% if doc.description %}<p class="lead">{{ doc.description }}</p>{% endif %}
+    {{ doc.content | safe }}
+    {% if doc.lower or doc.higher %}
+    <nav class="pager" aria-label="Next and previous page">
+      {% if doc.lower %}<a class="prev" href="{{ doc.lower.permalink | safe }}"><small>Previous</small>{{ doc.lower.title }}</a>{% endif %}
+      {% if doc.higher %}<a class="next" href="{{ doc.higher.permalink | safe }}"><small>Next</small>{{ doc.higher.title }}</a>{% endif %}
+    </nav>
+    {% endif %}
+  </article>
+
+  {% if doc.toc | length > 1 %}
+  <nav class="toc" aria-label="On this page">
+    <p class="toc-head">On this page</p>
+    <ol>
+      {% for h in doc.toc %}
+      <li><a href="{{ h.permalink | safe }}">{{ h.title }}</a>
+        {% if h.children | length > 0 %}
+        <ol class="toc-sub">
+          {% for c in h.children %}<li><a href="{{ c.permalink | safe }}">{{ c.title }}</a></li>{% endfor %}
+        </ol>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ol>
+  </nav>
+  {% endif %}
+</div>

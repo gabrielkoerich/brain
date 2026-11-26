@@ -1,0 +1,11 @@
+Source: xiaowu0162/LongMemEval, src/generation/run_generation.py, line 57, commit 9e0b455f4ef0e2ab8f2e582289761153549043fc, https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/generation/run_generation.py#L57. Licence: MIT. The prompt starts on the next line.
+I will give you several history chats between you and a user. Please answer the question based on the relevant chat history.
+
+
+History Chats:
+
+{}
+
+Current Date: {}
+Question: {}
+Answer:

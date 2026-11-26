@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+
+{% block title %}Page not found | brain{% endblock title %}
+{% block head %}<link rel="stylesheet" href="{{ get_url(path='css/docs.css', cachebust=true) }}">{% endblock head %}
+
+{% block content %}
+<div class="wrap prose missing">
+  <h1>Page not found</h1>
+  <p>No page lives at this address. Start from the <a href="{{ get_url(path='@/docs/_index.md') }}">docs overview</a> or the <a href="{{ get_url(path='@/_index.md') }}">home page</a>.</p>
+</div>
+{% endblock content %}

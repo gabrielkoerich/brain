@@ -1,0 +1,598 @@
+//! Lint pass: contradictions, stale claims, orphan notes and the always-rules size caps
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::clock::{format_day, parse_day};
+use crate::config::Config;
+use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
+use crate::store::sqlite::Db;
+use crate::text::chunk::count_tokens;
+use crate::text::entries::similarity;
+use crate::text::props::Schema;
+use crate::text::{meta, props};
+use crate::vault::write::{Planned, body_of, file_of, write_files};
+
+/// Global always-rules stay under this many tokens
+pub const GLOBAL_CAP_TOKENS: usize = 3000;
+/// Each project's always-rules stay under this many tokens
+pub const PROJECT_CAP_TOKENS: usize = 1000;
+/// Content words of two notes this alike, with opposite polarity, are a contradiction
+const CONTRADICTION_SIMILARITY: f64 = 0.6;
+const MIN_WORDS: usize = 3;
+const NEGATORS: [&str; 8] = [
+    "never", "not", "no", "dont", "don't", "cannot", "avoid", "without",
+];
+const POLARITY_WORDS: [&str; 3] = ["always", "must", "should"];
+const EXEMPT_TYPES: [&str; 4] = ["journal", "handoff", "session", "learnings"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    /// Always-rules over their size cap, the only finding that fails the run
+    Cap,
+    Contradiction,
+    Stale,
+    Orphan,
+    /// A tagged note without a key its tag's schema requires
+    Schema,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cap => "cap",
+            Self::Contradiction => "contradiction",
+            Self::Stale => "stale",
+            Self::Orphan => "orphan",
+            Self::Schema => "schema",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub kind: Kind,
+    pub path: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub date: String,
+    pub path: String,
+    pub findings: Vec<Finding>,
+}
+
+impl Report {
+    /// The run fails when an always-rules list is over its cap
+    pub fn failed(&self) -> bool {
+        self.findings.iter().any(|f| f.kind == Kind::Cap)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub today: i64,
+}
+
+struct ReportJob {
+    date: String,
+    findings: Vec<Finding>,
+}
+
+struct Note {
+    db: Db,
+    id: i64,
+    path: String,
+    title: String,
+    doc_type: String,
+    scope: String,
+    project: Option<String>,
+    status: String,
+    always: bool,
+    raw: String,
+}
+
+impl Note {
+    fn body(&self) -> String {
+        body_of(&self.raw)
+    }
+
+    fn owner(&self) -> String {
+        match (&self.scope[..], &self.project) {
+            ("project", Some(project)) => format!("project:{project}"),
+            _ => self.scope.clone(),
+        }
+    }
+}
+
+/// Reads on read-only connections, so the writer only writes the report
+pub fn run(writer: &Writer, config: &Config, options: Options) -> Result<Report> {
+    let date = format_day(options.today);
+    let findings = find(&Readers::open(config)?.cx(config), options)?;
+    writer.check_open()?;
+    let written = writer.apply(Box::new(ReportJob {
+        date: date.clone(),
+        findings: findings.clone(),
+    }))?;
+    Ok(Report {
+        date,
+        path: written.path,
+        findings,
+    })
+}
+
+impl Apply for ReportJob {
+    fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
+        let result = cx
+            .config
+            .context("writer has no vault")
+            .and_then(|config| write_report(config, &self.date, &self.findings))
+            .map(|path| Written {
+                id: "lint".into(),
+                path,
+                rev: 0,
+                status: "applied".into(),
+                scope: "global".into(),
+                project: None,
+                superseded: Vec::new(),
+            });
+        ApplyOut {
+            result,
+            embeds: Vec::new(),
+            changed: false,
+        }
+    }
+}
+
+fn find(cx: &ApplyCx<'_>, options: Options) -> Result<Vec<Finding>> {
+    let config = cx.config.context("writer has no vault")?;
+    let mut notes = Vec::new();
+    load_db(cx.index, Db::Index, config, &mut notes)?;
+    load_db(cx.personal, Db::Personal, config, &mut notes)?;
+
+    let mut findings = Vec::new();
+    caps(&notes, &mut findings);
+    contradictions(&notes, &mut findings);
+    stale(cx, &notes, options.today, &mut findings)?;
+    orphans(cx, &notes, &mut findings)?;
+    schemas(&notes, &mut findings);
+    Ok(findings)
+}
+
+fn load_db(conn: &Connection, db: Db, config: &Config, notes: &mut Vec<Note>) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id, path, title, type, scope, project, status, always FROM docs ORDER BY path",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, i64>(7)? != 0,
+        ))
+    })?;
+    for row in rows {
+        let (id, path, title, doc_type, scope, project, status, always) = row?;
+        let Ok(file) = file_of(config, &path) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(file) else {
+            continue;
+        };
+        let parsed = crate::parse(Path::new(&path), &raw);
+        notes.push(Note {
+            db,
+            id,
+            path,
+            title,
+            doc_type: parsed.doc_type.unwrap_or(doc_type),
+            scope,
+            project: parsed.project.or(project),
+            status,
+            always: always || parsed.always.unwrap_or(false),
+            raw,
+        });
+    }
+    Ok(())
+}
+
+fn live(note: &Note) -> bool {
+    matches!(note.status.as_str(), "active" | "stale")
+}
+
+/// Tokens as `brain context` prints them: a heading and the body of each rule
+fn rule_tokens(note: &Note) -> usize {
+    count_tokens(&format!("## {}\n{}", note.title, note.body()))
+}
+
+fn caps(notes: &[Note], findings: &mut Vec<Finding>) {
+    let mut owners: Vec<(String, usize, usize)> = Vec::new();
+    for note in notes.iter().filter(|n| n.always && live(n)) {
+        let owner = note.owner();
+        let tokens = rule_tokens(note);
+        match owners.iter_mut().find(|(name, _, _)| *name == owner) {
+            Some((_, total, count)) => {
+                *total += tokens;
+                *count += 1;
+            }
+            None => owners.push((owner, tokens, 1)),
+        }
+    }
+    owners.sort();
+    for (owner, total, count) in owners {
+        let cap = if owner.starts_with("project:") {
+            PROJECT_CAP_TOKENS
+        } else {
+            GLOBAL_CAP_TOKENS
+        };
+        if total > cap {
+            findings.push(Finding {
+                kind: Kind::Cap,
+                path: owner,
+                detail: format!(
+                    "{count} always-rules use {total} tokens, over the cap of {cap}. Merge or drop rules"
+                ),
+            });
+        }
+    }
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '\'')
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// An odd count of negators reads as a prohibition
+fn negative(words: &[String]) -> bool {
+    words
+        .iter()
+        .filter(|word| NEGATORS.contains(&word.as_str()))
+        .count()
+        % 2
+        == 1
+}
+
+fn content(words: &[String]) -> String {
+    words
+        .iter()
+        .filter(|w| !NEGATORS.contains(&w.as_str()) && !POLARITY_WORDS.contains(&w.as_str()))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn contradictions(notes: &[Note], findings: &mut Vec<Finding>) {
+    let pool: Vec<(&Note, Vec<String>)> = notes
+        .iter()
+        .filter(|n| n.status == "active" && !EXEMPT_TYPES.contains(&n.doc_type.as_str()))
+        .filter(|n| !n.path.contains("/inbox/") && !n.path.starts_with("inbox/"))
+        .map(|n| (n, words(&n.body())))
+        .filter(|(_, w)| w.len() >= MIN_WORDS)
+        .collect();
+    for (i, (left, left_words)) in pool.iter().enumerate() {
+        for (right, right_words) in &pool[i + 1..] {
+            if left.db != right.db
+                || left.owner() != right.owner()
+                || negative(left_words) == negative(right_words)
+            {
+                continue;
+            }
+
+            let (left_content, right_content) = (content(left_words), content(right_words));
+            if similarity(&left_content, &right_content) >= CONTRADICTION_SIMILARITY {
+                findings.push(Finding {
+                    kind: Kind::Contradiction,
+                    path: left.path.clone(),
+                    detail: format!(
+                        "opposes `{}`, same subject with the opposite polarity",
+                        right.path
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Active notes that point at a missing target or carry an `expires` date already past
+fn stale(cx: &ApplyCx<'_>, notes: &[Note], today: i64, findings: &mut Vec<Finding>) -> Result<()> {
+    for note in notes.iter().filter(|n| n.status == "active") {
+        let conn = conn_of(cx, note.db);
+        let mut stmt = conn
+            .prepare("SELECT dst FROM links WHERE src = ?1 AND dst LIKE 'broken:%' ORDER BY dst")?;
+        let broken: Vec<String> = stmt
+            .query_map([note.id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !broken.is_empty() {
+            let targets: Vec<&str> = broken
+                .iter()
+                .map(|dst| dst.trim_start_matches("broken:"))
+                .collect();
+            findings.push(Finding {
+                kind: Kind::Stale,
+                path: note.path.clone(),
+                detail: format!("broken link to {}", targets.join(", ")),
+            });
+        }
+        let parsed = crate::parse(Path::new(&note.path), &note.raw);
+        if let Some(day) = parsed.expires.as_deref().and_then(parse_day)
+            && day < today
+        {
+            findings.push(Finding {
+                kind: Kind::Stale,
+                path: note.path.clone(),
+                detail: format!("expired on {}", format_day(day)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Active notes no other note links to
+fn orphans(cx: &ApplyCx<'_>, notes: &[Note], findings: &mut Vec<Finding>) -> Result<()> {
+    let mut linked: HashSet<String> = HashSet::new();
+    for conn in [cx.index, cx.personal] {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT l.dst FROM links l JOIN docs d ON d.id = l.src WHERE l.dst NOT LIKE 'broken:%'",
+        )?;
+        for dst in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            linked.insert(dst?);
+        }
+    }
+    for note in notes {
+        let skip = note.status != "active"
+            || note.always
+            || EXEMPT_TYPES.contains(&note.doc_type.as_str())
+            || note.path.contains("/inbox/")
+            || note.path.starts_with("inbox/")
+            || parsed_pinned(note);
+        if skip || linked.contains(&format!("{}:{}", note.db.as_str(), note.id)) {
+            continue;
+        }
+
+        findings.push(Finding {
+            kind: Kind::Orphan,
+            path: note.path.clone(),
+            detail: "no note links to it".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Live notes that carry a tag whose `schemas/<tag>.md` requires a key the note lacks
+fn schemas(notes: &[Note], findings: &mut Vec<Finding>) {
+    let mut schemas: Vec<(String, Schema)> = Vec::new();
+    for note in notes.iter().filter(|n| live(n)) {
+        if let Some(tag) = props::schema_tag(&note.path)
+            && !schemas.iter().any(|(seen, _)| *seen == tag)
+        {
+            let parsed = crate::parse(Path::new(&note.path), &note.raw);
+            schemas.push((tag, Schema::of(&parsed.frontmatter)));
+        }
+    }
+    if schemas.is_empty() {
+        return;
+    }
+
+    for note in notes.iter().filter(|n| live(n)) {
+        if props::schema_tag(&note.path).is_some() {
+            continue;
+        }
+
+        let parsed = crate::parse(Path::new(&note.path), &note.raw);
+        let tags = meta::meta_of(&parsed).tags;
+        for (tag, schema) in &schemas {
+            if !tags.contains(tag) {
+                continue;
+            }
+
+            let missing = schema.missing(&parsed.frontmatter);
+            if !missing.is_empty() {
+                findings.push(Finding {
+                    kind: Kind::Schema,
+                    path: note.path.clone(),
+                    detail: format!("#{tag} requires {}", missing.join(", ")),
+                });
+            }
+        }
+    }
+}
+
+fn parsed_pinned(note: &Note) -> bool {
+    crate::parse(Path::new(&note.path), &note.raw)
+        .pinned
+        .unwrap_or(false)
+}
+
+fn conn_of<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a Connection {
+    match db {
+        Db::Index => cx.index,
+        Db::Personal => cx.personal,
+    }
+}
+
+fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<String> {
+    let path = config.vault.join("inbox").join(format!("lint-{date}.md"));
+    let mut body = format!("# Lint {date}\n\n");
+    if findings.is_empty() {
+        body.push_str("No findings.\n");
+    }
+    for kind in [
+        Kind::Cap,
+        Kind::Contradiction,
+        Kind::Stale,
+        Kind::Orphan,
+        Kind::Schema,
+    ] {
+        let group: Vec<&Finding> = findings.iter().filter(|f| f.kind == kind).collect();
+        if group.is_empty() {
+            continue;
+        }
+
+        let _ = write!(body, "## {} ({})\n\n", kind.as_str(), group.len());
+        for finding in group {
+            let _ = writeln!(body, "- `{}`: {}", finding.path, finding.detail);
+        }
+        body.push('\n');
+    }
+    let text = format!(
+        "---\nname: lint-{date}\ntitle: Lint {date}\ntype: doc\nscope: global\nstatus: active\n---\n\n{body}"
+    );
+    write_files(&[Planned {
+        path: path.clone(),
+        bytes: Some(text.into_bytes()),
+    }])?;
+    Ok(path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::config;
+    use crate::upkeep::ingest::ingest;
+
+    fn tree() -> (Writer, Config, PathBuf, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let config = config::parse(&format!(
+            r#"
+            vault = "{vault}"
+            data_dir = "{data}"
+            [[sources]]
+            name = "vault"
+            path = "{vault}"
+            glob = "**/*.md"
+            scope = "global"
+            read_only = false
+            "#,
+            vault = vault.display(),
+            data = data.display(),
+        ))
+        .unwrap();
+        let writer = Writer::spawn_configured(&config, None, None, None).unwrap();
+        (writer, config, vault, dir)
+    }
+
+    fn put(vault: &Path, rel: &str, text: &str) {
+        let path = vault.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn options() -> Options {
+        Options {
+            today: parse_day("2026-10-29").unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_note_missing_a_required_schema_key_is_reported() {
+        let (writer, config, vault, _dir) = tree();
+        put(
+            &vault,
+            "schemas/book.md",
+            "---\nname: book\nscope: global\nproperties:\n  author: text\n  rating: number\nrequired: [author]\n---\n\nBooks.\n",
+        );
+        put(
+            &vault,
+            "books/dune.md",
+            "---\nname: dune\nscope: global\ntags: [book]\nauthor: Frank Herbert\n---\n\nSand.\n",
+        );
+        put(
+            &vault,
+            "books/nameless.md",
+            "---\nname: nameless\nscope: global\nrating: 3\n---\n\nA #book with no author.\n",
+        );
+        ingest(&config, &writer).unwrap();
+
+        let report = run(&writer, &config, options()).unwrap();
+
+        let schema: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.kind == Kind::Schema)
+            .collect();
+        assert_eq!(schema.len(), 1, "{:?}", report.findings);
+        assert!(schema[0].path.ends_with("books/nameless.md"));
+        assert_eq!(schema[0].detail, "#book requires author");
+        assert!(!report.failed());
+    }
+
+    #[test]
+    fn a_fixture_vault_lists_a_contradiction_an_orphan_and_a_cap() {
+        let (writer, config, vault, _dir) = tree();
+        put(
+            &vault,
+            "global/use-yarn.md",
+            "---\nname: use-yarn\ntype: feedback\nscope: global\n---\n\nAlways use yarn to install packages in this repo.\n\nSee [[lone-note]].\n",
+        );
+        put(
+            &vault,
+            "global/no-yarn.md",
+            "---\nname: no-yarn\ntype: feedback\nscope: global\n---\n\nNever use yarn to install packages in this repo.\n\nSee [[lone-note]].\n",
+        );
+        put(
+            &vault,
+            "global/lone-note.md",
+            "---\nname: lone-note\ntype: doc\nscope: global\n---\n\nSomething nobody links to elsewhere.\n",
+        );
+        let rules = "Keep every deploy small and reversible. ".repeat(800);
+        put(
+            &vault,
+            "global/big-rules.md",
+            &format!(
+                "---\nname: big-rules\ntitle: big-rules\nscope: global\nalways: true\n---\n\n{rules}\n"
+            ),
+        );
+        ingest(&config, &writer).unwrap();
+
+        let report = run(&writer, &config, options()).unwrap();
+
+        assert!(report.failed(), "{:?}", report.findings);
+        let has = |kind: Kind, path: &str| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == kind && f.path.contains(path))
+        };
+        assert!(has(Kind::Cap, "global"), "{:?}", report.findings);
+        assert!(has(Kind::Contradiction, "yarn"), "{:?}", report.findings);
+        assert!(has(Kind::Orphan, "use-yarn"), "{:?}", report.findings);
+        let text = fs::read_to_string(vault.join("inbox/lint-2026-10-29.md")).unwrap();
+        assert!(text.contains("## cap"), "{text}");
+        assert!(text.contains("## contradiction"), "{text}");
+        assert!(text.contains("## orphan"), "{text}");
+    }
+
+    #[test]
+    fn a_clean_vault_passes() {
+        let (writer, config, vault, _dir) = tree();
+        put(
+            &vault,
+            "global/small-rule.md",
+            "---\nname: small-rule\ntitle: small-rule\nscope: global\nalways: true\n---\n\nUse trash.\n",
+        );
+        ingest(&config, &writer).unwrap();
+
+        let report = run(&writer, &config, options()).unwrap();
+
+        assert!(!report.failed(), "{:?}", report.findings);
+    }
+}

@@ -1,0 +1,20 @@
+# Paths as the container sees them. The vault is brain's own, the notes stay read only
+vault = "/srv/data/brain/vault"
+data_dir = "/srv/data/brain"
+
+[[sources]]
+name = "vault"
+path = "/srv/data/brain/vault"
+glob = "**/*.md"
+scope = "global"
+read_only = false
+
+[[sources]]
+name = "notes"
+path = "/notes"
+glob = "**/*.md"
+scope = "personal"
+read_only = true
+
+# /ui takes a bearer token here. Leave [ui] remote_user_proxies unset: tailscale serve passes a caller's own
+# Remote-User through from 127.0.0.1, so listing 127.0.0.1 would let any tailnet device log in as any client

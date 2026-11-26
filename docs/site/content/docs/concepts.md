@@ -1,0 +1,89 @@
++++
+title = "Concepts"
+description = "Where brain keeps what it knows, who may see it, and how search finds it."
+weight = 2
++++
+
+## Files first
+
+Every fact in brain lives in a markdown file. brain keeps a SQLite index of those files, and `brain reindex` rebuilds the index from them at any time. You can open, read and edit the files with any editor, and git keeps their history.
+
+A few kinds of state exist only in SQLite, such as tokens, the forget ledger and the event log. [Operating it](@/docs/operating.md#back-up) says how to back them up.
+
+## The vault and sources
+
+A **source** is a folder of markdown files that brain indexes. You list sources in `brain.toml`, each with a name, a path, a glob and a scope.
+
+The **vault** is brain's own source. It is the folder where agents write: notes, learnings by topic, project memory and handoffs. brain commits the vault to git three minutes after a change, and creates the repository the first time.
+
+Every other source is read in place. brain watches it and indexes changes, and never writes to it. The one exception is a source with `ui_writable = true`: then you, and only you, may edit, create, rename and delete its notes from the web UI or with the owner token.
+
+brain also adds one source by itself, `sessions`, which holds the agent sessions it collects. See [Sessions](#sessions).
+
+## Scopes and projects
+
+Every note has a **scope**. There are four.
+
+| Scope | Meant for |
+|---|---|
+| `global` | Knowledge that holds everywhere, such as how you like code reviewed |
+| `project` | Knowledge about one project, such as how that repository deploys |
+| `personal` | Your own notes |
+| `finance` | Money matters |
+
+A source has one scope, and `scope_rules` give a folder inside it another one. `personal` and `finance` notes live in `personal.db`, a separate database file from the main index.
+
+A `project` note also names its **project**. Agents work in a repository, and the MCP bridge adds the project from the git remote of the folder the agent runs in. Search can keep only one project's notes, or rank one project higher without dropping the rest.
+
+Each client's token carries **grants** that say which scopes and projects it may read or write. brain applies them inside the database on every query. A prompt or a tool argument can never widen them. See [Access](@/docs/access.md).
+
+## Notes
+
+A note is one markdown file with optional frontmatter. Agents write notes with `remember`, change one section with `edit`, and retire one with `forget`, which marks it superseded and records the reason. Every note has a revision, `rev`. An edit that sends an old `rev` fails with a conflict, so no write overwrites another one silently.
+
+Some notes have a special role.
+
+| Note | What it does |
+|---|---|
+| Learning | A note of type `learning` with a `topic` appends to that topic's learnings |
+| Always-rule | A rule that every agent gets at the start of each session. Only the owner approves one |
+| Profile | Who you are and how you work, part of every session start |
+| Handoff | The state of a project for the next session, one per project |
+| Daily note | One note a day in the folder `[daily]` names, which capture appends to |
+
+At the start of a session an agent gets its **context**: the always-rules, the profile, the project's memory index and its handoff. A profile note over 900 characters is cut at a paragraph end, and a line after it names the `get` call that returns the whole note.
+
+Nightly upkeep runs two jobs. Decay scores notes and moves them through `stale` and `archived`. It starts as a dry run that only writes a report, until you set `[nightly] decay = "apply"`. Consolidate merges duplicates, fixes relative dates and compiles learnings. Upkeep archives and never deletes, and `brain restore` brings a note back.
+
+## Sessions
+
+`brain collect` reads the session files of Claude Code, Codex, opencode and grok. It removes secrets and writes each session as one markdown file under `raw/` in the data folder, which brain indexes as the `sessions` source in the `project` scope. Sessions are read-only.
+
+A session and a note answer different questions. A note says what holds now. A session says what happened, in order, and holds the detail nobody wrote down. Search returns both, and for a session hit it shows the turn that matched and the turns around it.
+
+With `brain setup claude`, Claude Code saves its session when it stops or compacts. The server then distills the session into learnings and the project's handoff, with the model `[distill]` names.
+
+## Search
+
+One search runs several ranked lists side by side:
+
+- words in the text, with SQLite FTS5, and a trigram index for code and paths
+- notes whose titles match the question
+- dated notes, when the question names a period such as last week
+- passages closest in meaning, with a vector for each passage from EmbeddingGemma-300M
+
+The lists merge into one ranking by reciprocal rank fusion, with one hit for each note or session. A cross-encoder, `jina-reranker-v2-base-multilingual`, then reads the top 20 against the question. If it does not answer within 350 ms, search returns the fused order. Near-duplicates are dropped, and the answer is cut to a token budget.
+
+brain downloads both models at run time, and they are not under brain's MIT license. EmbeddingGemma-300M comes under the Gemma Terms of Use. `jina-reranker-v2-base-multilingual` comes under CC BY-NC 4.0, which allows non-commercial use only. A search skips the reranker with `rerank: false` over MCP and HTTP, or `--no-rerank` on the CLI. The default reranker is due to be replaced by an Apache-2.0 model. Until then, `[search] reranker` in `brain.toml` names another one, see [Configuration](@/docs/configuration.md#search).
+
+No LLM runs at query time. Search also takes operators, such as `tag:work`, `path:projects/`, `[status:done]` and `section:"Next steps"`. The [MCP](@/docs/mcp.md#search) page lists them.
+
+### With no GPU, and with one
+
+Both search models run on the CPU, and the default Docker image is the CPU build. A GPU makes embedding and reranking faster, and the GPU image uses CUDA when the card is free. brain moves to the CPU when the GPU is busy or fails.
+
+Without the models, search still works on keywords. A search waits up to 120 ms for its query vector, and when the vector is late it runs on keywords and says so: the answer has `"vectors": "skipped"`.
+
+## Secrets
+
+brain redacts secrets before it stores, splits or embeds any text. A token or key in a session or a note becomes a marker, and the original never reaches the files or the index.

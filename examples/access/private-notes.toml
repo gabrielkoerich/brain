@@ -1,0 +1,10 @@
+# Agents read and write the shared and project notes and never open the personal and finance notes
+[client.owner]
+grants = [{ scope = "*", perm = "admin" }]
+
+[client.agents]
+grants = [{ scope = ["global", "project"], project = "*", perm = "write" }]
+
+# `brain collect` on each machine pushes the agents' sessions, which needs admin and the agents do not have it
+[client.collector]
+grants = [{ scope = "*", perm = "admin" }]

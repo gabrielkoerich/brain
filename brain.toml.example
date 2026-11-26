@@ -1,0 +1,120 @@
+vault = "/srv/data/brain/vault"
+data_dir = "/srv/data/brain"
+
+# Audio dropped in inbox/ goes through ffmpeg and whisper.cpp. Without a model the files stay
+[audio]
+whisper = "whisper-cli"
+model = "/srv/data/brain/models/ggml-large-v3-turbo.bin"
+language = "auto"
+
+# Largest file `POST /api/inbox` accepts, in bytes
+[upload]
+max_bytes = 104857600
+
+# Daily notes: `notes/journal/2026-10-31-*.md`. A new one is `2026-10-31-daily.md` from the template
+[daily]
+folder = "notes/journal"
+format = "YYYY-MM-DD-*.md"
+template = "notes/templates/daily.md"
+
+# What `brain serve` runs once a day after `hour` UTC: off, dry-run or apply
+[nightly]
+hour = 3
+decay = "dry-run"
+consolidate = "apply"
+
+# Folders whose notes never go stale by age, matched by name at any depth. Empty by default
+[decay]
+exempt_folders = []
+
+# Sessions map to their repo by the folder they ran in. A client reads these from its environment, separated as in PATH, since it has no config file:
+# BRAIN_WORKTREE_ROOTS: folders that hold <repo>/<branch> checkouts. Default ~/.worktrees and ~/.grok/worktrees
+# BRAIN_REPO_ROOTS: folders that hold <repo> checkouts. Default ~/Projects
+
+# vram_mb caps the GPU memory the embedder and reranker arenas hold together.
+# embed_batch is the windows per embedder batch on CUDA, capped to fit the embedder arena. The CPU uses 8, and 8 stays the default until the bench measures a larger size
+[gpu]
+# Set yield_lock when other GPU jobs share the card and hold a file with flock while they run. brain embeds on the CPU until it is free for 60 s
+# yield_lock = "/run/gpu-jobs.lock"
+vram_mb = 3072
+embed_batch = 8
+
+# A search slower than slow_ms writes one warn line to stderr and counts in /health.
+# log names a file for those lines, and for every search trace with BRAIN_DEBUG=2. It is off when unset
+[search]
+slow_ms = 1000
+# log = "search.log"
+log_max_mb = 50
+# Load the embedder at start, so the first searches after a restart have a query vector
+warm_embedder = false
+# The reranker search loads: a hub repo owner/name or a model folder, with an optional :file for another ONNX file.
+# Unset, it is jinaai/jina-reranker-v2-base-multilingual, which is CC BY-NC 4.0
+# reranker = "onnx-community/bge-reranker-v2-m3-ONNX"
+
+# The login proxies whose Remote-User header /ui takes, as addresses or CIDR ranges. Unset, /ui takes a token from its login page or a bearer header.
+# brain also takes X-Forwarded-Host and X-Forwarded-Proto from them. It checks the TCP peer, and anything else on a listed range can log in as any client, so list the proxy alone
+[ui]
+# remote_user_proxies = ["192.0.2.10"]
+
+# Networks whose callers need no token on the API and MCP and have the owner's access, such as a tailnet. It works only with no acl.toml.
+# Anything that can send from a listed network is the owner. Behind a reverse proxy, list the proxy in [ui] remote_user_proxies, so brain takes the client from its X-Forwarded-For
+# [server]
+# trusted_networks = ["100.64.0.0/10"]
+
+# This server's names. A trusted caller's request must name one of them, an IP address or localhost, so a web page that reached brain under another name needs a token
+# hosts = ["brain", "brain.example.com"]
+
+# The MCP server always lists search, get, related, context, remember, edit, forget, handoff and since.
+# tools turns on the optional groups. Every group is on when the key is absent, and [] lists the core tools alone
+# [mcp]
+# tasks: tasks, task_add and task_done
+# query: query, which runs a query block
+# owner: daily_append and note_create, listed to the owner's token only
+# code: the code_* tools the bridge answers from the local code index
+# tools = ["tasks", "query", "owner", "code"]
+
+[extract]
+ollama_url = "http://localhost:11434"
+caption_model = "qwen3-vl:4b-instruct"
+
+[[sources]]
+name = "vault"
+path = "/srv/data/brain/vault"
+glob = "**/*.md"
+scope = "global"
+read_only = false
+
+# More sources, read in place. Uncomment and set the paths. scope_rules give a folder its own scope
+# [[sources]]
+# name = "notes"
+# path = "/srv/data/notes"
+# glob = "**/*.md"
+# scope = "personal"
+# read_only = true
+# # The owner edits, creates, renames and deletes these notes from /ui
+# ui_writable = true
+# url_template = "https://notes.example.com/{path}"
+#
+# [[sources.scope_rules]]
+# glob = "money/**"
+# scope = "finance"
+#
+# [[sources]]
+# name = "blog"
+# path = "/srv/data/blog/posts"
+# glob = "**/*.md"
+# scope = "global"
+# read_only = true
+# url_template = "https://blog.example.com/{path}"
+
+[distill]
+provider = "openai"
+model = "qwen3-vl:4b-instruct"
+base_url = "http://localhost:11434"
+prompt_tokens = 4000
+# Seconds a pushed session waits with no new push before the server distills it
+idle_secs = 600
+
+# Property types that win over the ones brain infers from the notes
+[properties]
+rating = "number"

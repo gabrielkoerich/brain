@@ -1,0 +1,76 @@
+[profile.default]
+fail-fast = false
+
+[profile.ci]
+test-threads = 4
+fail-fast = false
+final-status-level = "slow"
+slow-timeout = { period = "30s", terminate-after = 3 }
+
+[test-groups.timing]
+max-threads = 2
+
+# The latency tests assert against NO_WAIT or a deadline, so they share two slots and load cannot fail them
+[[profile.ci.overrides]]
+filter = """
+  test(=read::code::tests::a_busy_lock_starts_an_indexer_only_for_new_blobs_and_it_never_queues)
+  | test(=write::a_cli_write_beside_a_held_spool_lock_is_spooled_without_waiting)
+  | test(=eval::codemap::tests::a_command_past_its_limit_is_killed_with_its_children)
+  | test(=store::fts::tests::a_deleted_chunk_leaves_no_token_in_the_fts_shadow_tables)
+  | test(=code_start::a_fresh_repo_gets_one_line_at_once_and_a_detached_indexer)
+  | test(=code_start::a_git_that_never_answers_costs_the_map_and_not_the_session)
+  | test(=ml::image::tests::a_held_ollama_lock_leaves_the_image_and_never_stalls_the_watched_pass)
+  | test(=vault::session::spool::tests::a_held_spool_lock_spools_the_write_without_waiting)
+  | test(=ml::gpu::tests::a_hung_nvidia_smi_is_a_full_gpu_within_its_timeout)
+  | test(=store::db::run::tests::a_hung_nvidia_smi_never_holds_a_write_and_counts_as_a_full_gpu)
+  | test(=upkeep::watch::tests::a_hung_source_never_stops_the_vault_or_the_shutdown)
+  | test(=a_live_session_is_distilled_once_it_is_idle_and_only_its_new_part)
+  | test(=store::db::tests::a_lock_held_elsewhere_fails_the_scrub_where_health_shows_it_and_never_holds_the_writer)
+  | test(=serve::http::tests::api::a_new_session_reaches_the_server_once_and_a_changed_one_is_stored_again)
+  | test(=upkeep::decay::tests::a_path_on_a_failing_mount_never_marks_a_note_stale)
+  | test(=store::db::run::tests::a_query_embed_checks_the_yield_lock_after_the_writer_wakes)
+  | test(=read::code::tests::a_query_never_waits_for_another_indexer)
+  | test(=read::search::tests::lanes::a_query_vector_that_came_late_serves_the_next_search_of_that_query)
+  | test(=a_read_answers_unreachable_at_once_while_brain_refuses_connections)
+  | test(=a_read_never_sends_the_spool_and_answers_hits_at_once_beside_a_held_write)
+  | test(=a_read_never_waits_for_a_send_that_holds_the_spool)
+  | test(=read::code::tests::a_repo_queued_behind_a_long_index_is_indexed_after_it_with_no_timeout)
+  | test(=upkeep::decay::tests::a_repo_search_that_outlives_its_kill_still_returns)
+  | test(=read::code::tests::a_request_queued_during_a_pass_is_indexed_before_the_pass_ends)
+  | test(=store::db::run::tests::a_rerank_checks_the_yield_lock_while_the_writer_is_blocked)
+  | test(=read::search::tests::rank::a_rerank_that_times_out_returns_rrf_order_and_the_flag)
+  | test(=store::db::tests::a_scrub_with_less_disk_than_the_free_pages_fails_in_health_and_writes_go_on)
+  | test(=store::vector::tests::a_search_answers_while_a_delete_applies_in_the_writer)
+  | test(=store::vector::tests::a_search_answers_while_an_add_applies_in_the_writer)
+  | test(=read::search::tests::lanes::a_search_does_not_wait_on_a_busy_writer_to_log_itself)
+  | test(=read::search::tests::lanes::a_search_gets_its_query_vector_while_the_writer_is_blocked_with_an_embed_group_queued)
+  | test(=read::search::tests::traced::a_search_held_past_the_slow_bound_warns_once_and_names_the_stage)
+  | test(=store::jobs::tests::a_full_queue_drops_the_line_and_never_holds_the_sender)
+  | test(=read::search::tests::rank::a_search_near_the_rerank_deadline_gives_the_reranker_only_what_is_left)
+  | test(=serve::http::tests::api::a_search_reranks_within_the_no_wait_bound_while_the_writer_embeds)
+  | test(=read::code::tests::a_second_worktree_reuses_every_blob_and_is_ready_at_once)
+  | test(=write::a_server_that_never_answers_never_holds_a_capture)
+  | test(=read::search::tests::lanes::a_stuck_query_embed_falls_back_to_keywords)
+  | test(=upkeep::decay::tests::a_stuck_repo_search_never_holds_the_writer_and_ends_at_its_deadline)
+  | test(=upkeep::decay::tests::a_walk_on_a_blocking_directory_ends_at_its_deadline)
+  | test(=upkeep::watch::tests::a_watch_that_blocks_never_stops_the_vault_or_the_shutdown)
+  | test(=store::db::tests::a_write_during_the_scrub_of_a_large_index_never_waits)
+  | test(=a_write_returns_at_once_while_a_slow_server_takes_it)
+  | test(=a_write_that_always_gets_a_500_never_makes_reads_unreachable)
+  | test(=an_agent_in_a_new_repo_gets_it_indexed_in_the_background_and_never_waits)
+  | test(=store::vector::tests::concurrent_first_searches_load_once)
+  | test(=serve::http::tests::api::every_read_answers_within_the_no_wait_bound_while_the_writer_is_busy)
+  | test(=read::search::tests::lanes::full_text_starts_before_the_query_vector_arrives)
+  | test(=read::search::tests::queries::get_does_not_wait_on_a_busy_writer_to_log_its_use)
+  | test(=serve::http::tests::api::searches_and_a_write_during_the_claim_scrub_never_wait_and_it_ends)
+  | test(=read::search::tests::sessions::session_hits_whose_archives_block_return_within_the_bound_without_evidence)
+  | test(=serve::http::tests::server::shutdown_drops_the_rerank_model_while_a_writer_clone_lives)
+  | test(=read::code::tests::the_indexer_reads_at_most_the_untracked_byte_budget)
+  | test(=vault::label::tests::the_labeler_waits_for_a_vector_longer_than_a_search_does)
+  | test(=serve::http::tests::api::the_server_answers_and_writes_while_the_claim_scrub_runs)
+  | test(=the_stop_hook_exits_at_once_with_no_decision_while_a_slow_save_runs)
+  | test(=read::hook::tests::the_stop_hook_returns_at_once_while_the_save_runs)
+  | test(=read::code::tests::untracked_environments_and_build_output_stay_out_and_untracked_files_are_capped)
+  | test(=writes_through_a_server_restart_land_once_and_never_wait)
+"""
+test-group = "timing"

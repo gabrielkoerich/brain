@@ -1,0 +1,8 @@
+{
+  "decisions": ["The report build script lives under tools/, not scripts/"],
+  "corrections": ["The path scripts/build_report.py was stale"],
+  "gotchas": ["A cold index makes the report page slow"],
+  "commands": ["python3 scripts/build_report.py --json"],
+  "facts": [],
+  "open_threads": []
+}

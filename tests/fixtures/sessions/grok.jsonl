@@ -1,0 +1,11 @@
+{"timestamp":"2026-10-29T10:00:00Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"hook_execution","hook":"SessionStart"}}}
+{"timestamp":"2026-10-29T10:00:01Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Fix the parser "}}}}
+{"timestamp":"2026-10-29T10:00:01Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"please"}}}}
+{"timestamp":"2026-10-29T10:00:02Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looking at "}}}}
+{"timestamp":"2026-10-29T10:00:02Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the file now."}}}}
+{"timestamp":"2026-10-29T10:00:03Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read file","kind":"read","rawInput":{"path":"src/lib.rs"}}}}
+{"timestamp":"2026-10-29T10:00:04Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"fn main() {}"}}]}}}
+{"timestamp":"2026-10-29T10:00:05Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"mystery_kind","x":1}}}
+{"timestamp":"2026-10-29T10:00:06Z","method":"_x.ai/session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
+not json
+{"timestamp":"2026-10-29T10:00:07Z","method":"_x.ai/session/update","params":{"sessionId":"s4"}}

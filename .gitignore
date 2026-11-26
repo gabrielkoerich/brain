@@ -1,0 +1,5 @@
+.claude/
+/target
+/calc-wasm/target
+/.fastembed_cache
+.DS_Store

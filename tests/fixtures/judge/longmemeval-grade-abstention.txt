@@ -1,0 +1,10 @@
+Source: xiaowu0162/LongMemEval, src/evaluation/evaluate_qa.py, line 41, commit 9e0b455f4ef0e2ab8f2e582289761153549043fc, https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/src/evaluation/evaluate_qa.py#L41. Licence: MIT. The prompt starts on the next line.
+I will give you an unanswerable question, an explanation, and a response from a model. Please answer yes if the model correctly identifies the question as unanswerable. The model could say that the information is incomplete, or some other information is given but the asked information is not.
+
+Question: {}
+
+Explanation: {}
+
+Model Response: {}
+
+Does the model correctly identify the question as unanswerable? Answer yes or no only.

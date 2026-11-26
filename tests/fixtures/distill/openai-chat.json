@@ -1,0 +1,16 @@
+{
+  "id": "chatcmpl-fixture",
+  "object": "chat.completion",
+  "created": 1761732000,
+  "model": "qwen3-vl:4b-instruct",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"decisions\": [\"The report build script lives under tools/, not scripts/\"],\n  \"corrections\": [\"The path scripts/build_report.py was stale\"],\n  \"gotchas\": [\"A cold index makes the report page slow\"],\n  \"commands\": [\"python3 scripts/build_report.py --json\"],\n  \"facts\": [],\n  \"open_threads\": []\n}"
+      },
+      "finish_reason": "stop"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+[package]
+name = "calc-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Not a member of brain's workspace, so the server build and its Docker image never see it
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+[dependencies]
+# The same version as brain's, the test in src/text/calc.rs compares the two
+fend-core = "=1.5.9"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,9 @@
+# One agent kept inside one repository: it reads the shared notes and writes only the notes of project `shop`
+[client.owner]
+grants = [{ scope = "*", perm = "admin" }]
+
+[client.shop-agent]
+grants = [
+  { scope = "global", perm = "read" },
+  { scope = "project", project = "shop", perm = "write" },
+]
