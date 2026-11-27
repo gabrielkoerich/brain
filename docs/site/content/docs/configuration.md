@@ -181,6 +181,8 @@ Frontmatter property types that win over the ones brain infers from your notes, 
 | `BRAIN_WORKTREE_ROOTS` | `~/.worktrees` and `~/.grok/worktrees` | Folders that hold `<repo>/<branch>` checkouts, so a session in a worktree maps to its repo |
 | `BRAIN_REPO_ROOTS` | `~/Projects` | Folders that hold `<repo>` checkouts |
 
+launchd starts `brain collect` with none of your shell's variables. Set them before you run `brain setup`, and it writes them into the collector's plist.
+
 ## acl.toml
 
 `acl.toml` holds one table per client. A client is a name, and `brain token add <client>` gives it a token. The server reads the file again within a second of a change, so a new grant needs no restart.

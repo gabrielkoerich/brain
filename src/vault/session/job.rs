@@ -1,5 +1,6 @@
 //! `LaunchAgent` that runs `brain collect` on the Mac, where the session files live
 
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -7,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+
+use crate::vault::import::{REPO_ROOTS_ENV, WORKTREE_ROOTS_ENV};
 
 pub const LABEL: &str = "dev.brain.collect";
 pub const INTERVAL_SECS: u32 = 900;
@@ -20,7 +23,14 @@ pub(super) fn log_path(home: &Path) -> PathBuf {
     home.join("Library/Logs/brain-collect.log")
 }
 
-pub fn plist(exe: &Path, home: &Path, url: &str, token: &str, log: &Path) -> String {
+pub fn plist(
+    exe: &Path,
+    home: &Path,
+    url: &str,
+    token: &str,
+    roots: &[(&str, String)],
+    log: &Path,
+) -> String {
     let exe = xml(&exe.to_string_lossy());
     let home = xml(&home.to_string_lossy());
     let url = xml(url);
@@ -33,6 +43,19 @@ pub fn plist(exe: &Path, home: &Path, url: &str, token: &str, log: &Path) -> Str
             xml(token)
         )
     };
+    // launchd starts the job with none of the shell's variables, so the roots that setup saw go in the plist
+    let mut env = String::new();
+    for (key, value) in roots {
+        for part in [
+            "\n    <key>",
+            key,
+            "</key>\n    <string>",
+            &xml(value),
+            "</string>",
+        ] {
+            env.push_str(part);
+        }
+    }
     let log = xml(&log.to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -51,7 +74,7 @@ pub fn plist(exe: &Path, home: &Path, url: &str, token: &str, log: &Path) -> Str
     <key>HOME</key>
     <string>{home}</string>
     <key>BRAIN_URL</key>
-    <string>{url}</string>{token}
+    <string>{url}</string>{token}{env}
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -93,7 +116,16 @@ pub fn install(
     if let Some(parent) = log.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    write_private(&path, plist(exe, home, url, token, &log).as_bytes())?;
+    let roots: Vec<(&str, String)> = [WORKTREE_ROOTS_ENV, REPO_ROOTS_ENV]
+        .into_iter()
+        .filter_map(|key| {
+            env::var(key)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|value| (key, value))
+        })
+        .collect();
+    write_private(&path, plist(exe, home, url, token, &roots, &log).as_bytes())?;
     if launchd == Launchd::Load {
         load_agent(&path)?;
     }
@@ -198,6 +230,7 @@ mod tests {
             Path::new("/home/alice"),
             "https://brain.example/&x",
             "tok<en>",
+            &[],
             Path::new("/home/alice/Library/Logs/brain-collect.log"),
         );
         assert!(text.contains("<string>dev.brain.collect</string>"));
@@ -211,6 +244,23 @@ mod tests {
         assert!(text.contains("<key>BRAIN_URL</key>"));
         assert!(text.contains("<key>BRAIN_TOKEN</key>"));
         assert!(text.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn plist_keeps_the_roots_setup_was_given() {
+        let text = plist(
+            Path::new("/bin/brain"),
+            Path::new("/home/alice"),
+            "http://x",
+            "",
+            &[(WORKTREE_ROOTS_ENV, "~/.worktrees:~/w&t".to_string())],
+            Path::new("/home/alice/brain-collect.log"),
+        );
+        assert!(
+            text.contains("<key>BRAIN_WORKTREE_ROOTS</key>\n    <string>~/.worktrees:~/w&amp;t</string>\n  </dict>"),
+            "{text}"
+        );
+        assert!(!text.contains(REPO_ROOTS_ENV), "{text}");
     }
 
     #[test]
