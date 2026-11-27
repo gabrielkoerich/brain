@@ -373,6 +373,10 @@ impl DeployRun {
 
 #[test]
 fn the_deploy_test_compares_another_tree() {
+    if git(&["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true") {
+        eprintln!("skipped: a shallow clone has no commit before HEAD to compare");
+        return;
+    }
     let previous = previous_release();
     let tree = |rev: &str| git(&["rev-parse", &format!("{rev}^{{tree}}")]);
     assert_ne!(tree(&previous), tree("HEAD"), "{previous}");
