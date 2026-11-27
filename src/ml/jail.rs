@@ -33,7 +33,11 @@ pub fn home() -> Result<PathBuf> {
  **/
 fn base(home: &Path, writable: Vec<PathBuf>) -> Policy {
     Policy {
-        writable: writable.into_iter().chain(known::temp_dirs()).collect(),
+        // The list names macOS's /private dirs on Linux too, and bwrap refuses to bind a missing path
+        writable: writable
+            .into_iter()
+            .chain(known::temp_dirs().into_iter().filter(|dir| dir.exists()))
+            .collect(),
         hidden: known::credentials(home)
             .into_iter()
             .chain([home.join(".gnupg")])
@@ -233,6 +237,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("bubblewrap is missing"), "{err}");
+    }
+
+    #[test]
+    fn every_temp_dir_a_policy_binds_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let missing: Vec<_> = base(home.path(), vec![])
+            .writable
+            .into_iter()
+            .filter(|dir| !dir.exists())
+            .collect();
+        assert!(missing.is_empty(), "bwrap refuses these: {missing:?}");
     }
 
     #[test]
