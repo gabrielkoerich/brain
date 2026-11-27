@@ -9,7 +9,7 @@ use serde_json::Value;
 #[cfg(test)]
 use super::Session;
 use super::{Builder, CLAUDE, Cx, Meta, Outcome, flatten, jsonl_files, mtime_secs};
-use crate::vault::import;
+use crate::vault::repo::repo_of_project;
 
 /// Records that carry conversation or metadata we keep
 const PARSED: &[&str] = &["user", "assistant", "ai-title", "custom-title"];
@@ -56,11 +56,8 @@ pub(crate) fn collect(cx: &mut Cx<'_>, projects: &Path) -> Result<()> {
 
     let mut seen = 0;
     for dir in dirs {
-        let Some(encoded) = dir.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
         // An unmapped dir is a tmp, scratch or job checkout, the same rule the memory import uses
-        let repo = import::repo_for(encoded, &cx.roots, &cx.repos);
+        let repo = repo_of_project(&dir, &cx.home);
 
         for file in jsonl_files(&dir)? {
             if cx.at_limit(seen) {
@@ -93,12 +90,6 @@ pub(crate) fn collect_file(cx: &mut Cx<'_>, file: &Path, repo: Option<&String>) 
         &|text| builder(id, repo.cloned(), text),
         line,
     )
-}
-
-/// The repo of a transcript's project folder, the same rule `collect` uses
-pub(crate) fn repo_of(cx: &Cx<'_>, file: &Path) -> Option<String> {
-    let encoded = file.parent()?.file_name()?.to_str()?;
-    import::repo_for(encoded, &cx.roots, &cx.repos)
 }
 
 #[cfg(test)]

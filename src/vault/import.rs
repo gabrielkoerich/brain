@@ -1,5 +1,3 @@
-use std::cmp::Reverse;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,17 +12,10 @@ use crate::store::db::Writer;
 use crate::store::sqlite::Db;
 use crate::text::fsio::atomic_write;
 use crate::text::redact;
+use crate::vault::repo::repo_of_project;
 use crate::vault::write::memory_note;
 
 pub const CHECKPOINT_SOURCE: &str = "claude-memory";
-/// Folders that hold `<repo>/<branch>` checkouts, separated as in `PATH`. `~/` names the home
-pub const WORKTREE_ROOTS_ENV: &str = "BRAIN_WORKTREE_ROOTS";
-/// Folders that hold `<repo>` checkouts, separated as in `PATH`. `~/` names the home
-pub const REPO_ROOTS_ENV: &str = "BRAIN_REPO_ROOTS";
-/// Each relative to the home, for a machine that sets neither variable
-const DEFAULT_WORKTREE_ROOTS: [&str; 2] = [".worktrees", ".grok/worktrees"];
-const DEFAULT_REPO_ROOTS: [&str; 1] = ["Projects"];
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     pub written: usize,
@@ -36,74 +27,6 @@ pub fn default_home() -> Result<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)
         .context("HOME is not set")
-}
-
-/// The folders checkouts live in. Read from the environment, since a client that saves sessions
-/// has no config file
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Roots {
-    pub worktrees: Vec<Root>,
-    pub repos: Vec<Root>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Root {
-    pub path: PathBuf,
-    /// How Claude's name for a session folder spells this root
-    marker: String,
-}
-
-impl Roots {
-    pub fn from_env(home: &Path) -> Self {
-        Self::parse(
-            home,
-            env::var_os(WORKTREE_ROOTS_ENV).as_deref(),
-            env::var_os(REPO_ROOTS_ENV).as_deref(),
-        )
-    }
-
-    /// The defaults, whatever the environment says
-    pub fn defaults(home: &Path) -> Self {
-        Self::parse(home, None, None)
-    }
-
-    pub(crate) fn parse(home: &Path, worktrees: Option<&OsStr>, repos: Option<&OsStr>) -> Self {
-        let list = |value: Option<&OsStr>, defaults: &[&str]| -> Vec<Root> {
-            let paths: Vec<PathBuf> = match value.filter(|value| !value.is_empty()) {
-                Some(value) => env::split_paths(value)
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .map(|path| match path.strip_prefix("~") {
-                        Ok(rest) => home.join(rest),
-                        Err(_) => path,
-                    })
-                    .collect(),
-                None => defaults.iter().map(|rel| home.join(rel)).collect(),
-            };
-            let mut roots: Vec<Root> = paths
-                .into_iter()
-                .map(|path| Root {
-                    marker: marker(home, &path),
-                    path,
-                })
-                .collect();
-            // A longer spelling first, so `--grok-worktrees-` is never read as `--worktrees-`
-            roots.sort_by_key(|root| Reverse(root.marker.len()));
-            roots
-        };
-        Self {
-            worktrees: list(worktrees, &DEFAULT_WORKTREE_ROOTS),
-            repos: list(repos, &DEFAULT_REPO_ROOTS),
-        }
-    }
-}
-
-/// A root under the home is matched by its part below the home, so a session folder from another
-/// machine with another home still maps
-fn marker(home: &Path, root: &Path) -> String {
-    match root.strip_prefix(home) {
-        Ok(rel) => format!("-{}-", encode_segment(&rel.to_string_lossy())),
-        Err(_) => format!("{}-", encode_segment(&root.to_string_lossy())),
-    }
 }
 
 pub fn default_claude_projects(home: &Path) -> PathBuf {
@@ -128,8 +51,6 @@ pub fn import_claude_memory(
         );
     }
 
-    let roots = Roots::from_env(home);
-    let repos = known_repos(&roots);
     let mut dirs: Vec<PathBuf> = fs::read_dir(claude_projects)
         .with_context(|| format!("read {}", claude_projects.display()))?
         .filter_map(result::Result::ok)
@@ -144,7 +65,7 @@ pub fn import_claude_memory(
             Some(name) if !name.starts_with('.') => name.to_string(),
             _ => continue,
         };
-        let Some(repo) = repo_for(&encoded, &roots, &repos) else {
+        let Some(repo) = repo_of_project(&dir, home) else {
             stats.ignored += count_md(&dir.join("memory"));
             continue;
         };
@@ -272,169 +193,6 @@ fn count_md(dir: &Path) -> usize {
         .count()
 }
 
-// Claude encodes a cwd by replacing every non-alphanumeric char with '-'
-pub(crate) fn repo_for(encoded: &str, roots: &Roots, repos: &[String]) -> Option<String> {
-    if should_skip(encoded) {
-        return None;
-    }
-    if let Some((prefix, _)) = encoded.split_once("--claude-worktrees-") {
-        return repo_for(prefix, roots, repos);
-    }
-    for root in &roots.worktrees {
-        if let Some((_, rest)) = encoded.split_once(&root.marker) {
-            return worktree_repo(rest, roots, repos);
-        }
-    }
-    for root in &roots.repos {
-        if let Some((_, rest)) = encoded.split_once(&root.marker) {
-            if rest.is_empty() {
-                return None;
-            }
-            return project_repo(rest, &root.path).or_else(|| longest_repo(rest, repos));
-        }
-    }
-    None
-}
-
-pub(crate) fn should_skip(encoded: &str) -> bool {
-    encoded == "-"
-        || encoded.contains("--claude-jobs-")
-        || encoded.starts_with("-tmp-")
-        || encoded.starts_with("-private-tmp-")
-        || encoded.starts_with("-private-var-folders-")
-        || encoded.starts_with("-var-folders-")
-        || encoded.starts_with("-var-tmp-")
-        || encoded.contains("-T--tmp")
-}
-
-fn worktree_repo(rest: &str, roots: &Roots, repos: &[String]) -> Option<String> {
-    for root in &roots.worktrees {
-        if let Some(path) = match_under(&root.path, rest)
-            && let Ok(rel) = path.strip_prefix(&root.path)
-            && let Some(name) = rel.components().next()
-            && let Some(name) = name.as_os_str().to_str()
-        {
-            return Some(name.to_string());
-        }
-    }
-    longest_repo(rest, repos)
-}
-
-fn project_repo(rest: &str, projects: &Path) -> Option<String> {
-    match_under(projects, rest).and_then(|path| {
-        path.strip_prefix(projects).ok().and_then(|rel| {
-            rel.components()
-                .next()
-                .and_then(|name| name.as_os_str().to_str())
-                .map(str::to_string)
-        })
-    })
-}
-
-fn longest_repo(rest: &str, repos: &[String]) -> Option<String> {
-    repos.iter().find_map(|repo| {
-        let enc = encode_segment(repo);
-        if rest == enc || rest.starts_with(&format!("{enc}-")) {
-            Some(repo.clone())
-        } else {
-            None
-        }
-    })
-}
-
-pub(crate) fn known_repos(roots: &Roots) -> Vec<String> {
-    let mut names = Vec::new();
-    for root in &roots.repos {
-        push_dir_names(&mut names, &root.path);
-        if let Ok(entries) = fs::read_dir(&root.path) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    push_dir_names(&mut names, &entry.path());
-                }
-            }
-        }
-    }
-    for root in &roots.worktrees {
-        push_dir_names(&mut names, &root.path);
-    }
-    names.sort_by_key(|name| Reverse(name.len()));
-    names.dedup();
-    names
-}
-
-fn push_dir_names(names: &mut Vec<String>, dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        names.push(name.to_string());
-    }
-}
-
-fn match_under(root: &Path, encoded_rest: &str) -> Option<PathBuf> {
-    if encoded_rest.is_empty() || !root.is_dir() {
-        return None;
-    }
-    let mut current = root.to_path_buf();
-    let mut rest = encoded_rest;
-    let mut matched = false;
-    while let Some((enc, path)) = best_child(&current, rest) {
-        matched = true;
-        current = path;
-        if rest == enc {
-            return Some(current);
-        }
-        rest = rest.get(enc.len() + 1..).unwrap_or("");
-        if rest.is_empty() {
-            return Some(current);
-        }
-    }
-    if matched { Some(current) } else { None }
-}
-
-fn best_child(dir: &Path, rest: &str) -> Option<(String, PathBuf)> {
-    let mut best: Option<(String, PathBuf)> = None;
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        let enc = encode_segment(name);
-        if rest == enc || rest.starts_with(&format!("{enc}-")) {
-            let take = best
-                .as_ref()
-                .is_none_or(|(prev, _)| enc.len() >= prev.len());
-            if take {
-                best = Some((enc, entry.path()));
-            }
-        }
-    }
-    best
-}
-
-fn encode_segment(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
 pub(crate) fn mtime_secs(path: &Path) -> Result<i64> {
     let ts = fs::metadata(path)
         .with_context(|| format!("stat {}", path.display()))?
@@ -453,6 +211,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::process::Command;
 
     use super::*;
     use crate::store::sqlite::open_reader;
@@ -480,6 +239,13 @@ mod tests {
             fs::create_dir_all(home.join(".grok/worktrees/webapp/gh-issue-1")).unwrap();
             fs::create_dir_all(home.join(".worktrees/webapp/feat-x")).unwrap();
             fs::create_dir_all(home.join("Projects/photo-cloud")).unwrap();
+            let git = Command::new("git")
+                .arg("-C")
+                .arg(home.join("Projects/webapp"))
+                .args(["init", "-q"])
+                .status()
+                .unwrap();
+            assert!(git.success(), "git init");
             fs::create_dir_all(&claude).unwrap();
             fs::create_dir_all(&vault).unwrap();
             fs::create_dir_all(&data).unwrap();
@@ -512,6 +278,27 @@ read_only = false
             let dir = self.claude.join(encoded).join("memory");
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join(name), content).unwrap();
+            // The folder's transcript records where Claude ran, under the test home
+            let cwd = match encoded {
+                "-home-alice-Projects-webapp" => self.home.join("Projects/webapp"),
+                "-home-alice-Projects-webapp-md-pds" => self.home.join("Projects/webapp/md/pds"),
+                "-home-alice--grok-worktrees-webapp-gh-issue-1" => {
+                    self.home.join(".grok/worktrees/webapp/gh-issue-1")
+                }
+                "-home-alice--worktrees-webapp-feat-x" => {
+                    self.home.join(".worktrees/webapp/feat-x")
+                }
+                "-home-alice--claude-jobs-abc-tmp-repo" => {
+                    self.home.join(".claude/jobs/abc/tmp/repo")
+                }
+                "-private-tmp-scratch" => PathBuf::from("/private/tmp/scratch"),
+                other => panic!("no cwd for {other}"),
+            };
+            fs::write(
+                self.claude.join(encoded).join("t.jsonl"),
+                format!("{{\"cwd\":\"{}\"}}\n", cwd.display()),
+            )
+            .unwrap();
         }
     }
 
@@ -532,76 +319,6 @@ read_only = false
             .unwrap()
             .map(|row| row.unwrap())
             .collect()
-    }
-
-    #[test]
-    fn skips_tmp_jobs_and_unmapped_dirs() {
-        assert!(should_skip("-private-tmp-scratch"));
-        assert!(should_skip("-tmp-foo"));
-        assert!(should_skip("-private-tmp-scratch-repo"));
-        assert!(should_skip("-private-var-folders-83-abc-T--tmpinfFr9"));
-        assert!(should_skip("-home-alice--claude-jobs-abc-tmp-repo"));
-        assert!(should_skip("-"));
-        assert!(!should_skip("-home-alice-Projects-webapp"));
-        assert!(!should_skip(
-            "-home-alice--grok-worktrees-webapp-gh-issue-1"
-        ));
-        assert!(!should_skip("-home-alice--worktrees-webapp-feat-x"));
-    }
-
-    #[test]
-    fn maps_project_and_worktrees_to_the_same_repo() {
-        let tree = Tree::new();
-        let roots = Roots::defaults(&tree.home);
-        let repos = known_repos(&roots);
-        assert_eq!(
-            repo_for("-home-alice-Projects-webapp", &roots, &repos).as_deref(),
-            Some("webapp")
-        );
-        assert_eq!(
-            repo_for(
-                "-home-alice--grok-worktrees-webapp-gh-issue-1",
-                &roots,
-                &repos
-            )
-            .as_deref(),
-            Some("webapp")
-        );
-        assert_eq!(
-            repo_for("-home-alice--worktrees-webapp-feat-x", &roots, &repos).as_deref(),
-            Some("webapp")
-        );
-        assert_eq!(
-            repo_for(
-                "-home-alice-Projects-webapp--claude-worktrees-justfile",
-                &roots,
-                &repos
-            )
-            .as_deref(),
-            Some("webapp")
-        );
-        assert_eq!(
-            repo_for("-home-alice-Projects-photo-cloud", &roots, &repos).as_deref(),
-            Some("photo-cloud")
-        );
-        assert_eq!(
-            repo_for("-home-alice-Projects-webapp-md-pds", &roots, &repos).as_deref(),
-            Some("webapp")
-        );
-        assert_eq!(
-            repo_for("-home-alice-Projects-acme-ledger", &roots, &repos).as_deref(),
-            Some("acme")
-        );
-        assert_eq!(
-            repo_for("-home-alice-Projects-tools-shared", &roots, &repos).as_deref(),
-            Some("tools-shared")
-        );
-        assert_eq!(repo_for("-private-tmp-scratch", &roots, &repos), None);
-        assert_eq!(repo_for("-private-tmp-scratch-repo", &roots, &repos), None);
-        assert_eq!(
-            repo_for("-home-alice--claude-jobs-abc-tmp-repo", &roots, &repos),
-            None
-        );
     }
 
     #[test]

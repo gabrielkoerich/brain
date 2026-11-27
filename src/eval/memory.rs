@@ -26,7 +26,7 @@ use crate::store::db::Writer;
 use crate::store::filters::Filters;
 use crate::store::sqlite::open_reader;
 use crate::text::fsio::atomic_write;
-use crate::vault::import::{Roots, known_repos, repo_for};
+use crate::vault::repo::repo_of_project;
 use crate::{clock, parse, text::chunk};
 
 /// The index Claude Code loads at the start of every session
@@ -291,8 +291,6 @@ fn question_of(file: &MemoryFile, question: String, answer: Option<String>) -> Q
 
 /// The memory files of every project dir that maps to a repo, as `brain import claude-memory` maps it
 fn memory_files(memory: &Path, home: &Path) -> Result<Scan> {
-    let roots = Roots::from_env(home);
-    let repos = known_repos(&roots);
     let mut dirs: Vec<PathBuf> = fs::read_dir(memory)
         .with_context(|| format!("read {}", memory.display()))?
         .filter_map(result::Result::ok)
@@ -322,7 +320,7 @@ fn memory_files(memory: &Path, home: &Path) -> Result<Scan> {
             })
             .collect();
         names.sort();
-        let project = repo_for(encoded, &roots, &repos);
+        let project = repo_of_project(&dir, home);
         for name in names {
             let key = format!("{encoded}/memory/{name}");
             let Some(project) = &project else {
@@ -767,8 +765,18 @@ read_only = false
                 data = data.display()
             ))
             .unwrap();
-            let files = memory.join("-home-alice-Projects-billing").join("memory");
+            let project = memory.join("-home-alice-Projects-billing");
+            let files = project.join("memory");
             fs::create_dir_all(&files).unwrap();
+            // The folder's transcript records where Claude ran, under the test home
+            fs::write(
+                project.join("t.jsonl"),
+                format!(
+                    "{{\"cwd\":\"{}\"}}\n",
+                    home.join("Projects/billing").display()
+                ),
+            )
+            .unwrap();
             fs::write(files.join("coffee-brew.md"), BREW).unwrap();
             fs::write(
                 files.join(MEMORY_INDEX),

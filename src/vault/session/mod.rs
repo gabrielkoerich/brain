@@ -16,12 +16,10 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::Duration;
 use std::{error, fmt, fs};
 
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use self::builder::{Meta, Outcome};
@@ -43,7 +41,7 @@ use crate::config::Config;
 use crate::store::db::Writer;
 use crate::text::marks::{CLAUDE, CODEX, GROK, OPENCODE};
 use crate::vault::import;
-use crate::vault::import::{Roots, known_repos};
+use crate::vault::repo::repo_of_transcript;
 
 pub const CHECKPOINT_SOURCE: &str = "sessions";
 
@@ -238,27 +236,23 @@ fn transcript_into(
     sink: &dyn Sink,
     spool: Option<&Spool>,
 ) -> Result<Stats> {
-    let roots = Roots::from_env(home);
     let mut cx = Cx {
         sink,
         spool,
-        repos: known_repos(&roots),
-        roots,
+        home: home.to_path_buf(),
         limit: None,
         stats: Stats::default(),
     };
-    let repo = claude::repo_of(&cx, transcript);
+    let repo = repo_of_transcript(transcript, home);
     claude::collect_file(&mut cx, transcript, repo.as_ref())?;
     Ok(cx.stats)
 }
 
 fn collect_into(opts: &Options, sink: &dyn Sink, spool: Option<&Spool>) -> Result<Stats> {
-    let roots = Roots::from_env(&opts.home);
     let mut cx = Cx {
         sink,
         spool,
-        repos: known_repos(&roots),
-        roots,
+        home: opts.home.clone(),
         limit: opts.limit,
         stats: Stats::default(),
     };
@@ -313,8 +307,8 @@ impl Sink for Local<'_> {
 pub(crate) struct Cx<'a> {
     sink: &'a dyn Sink,
     spool: Option<&'a Spool>,
-    roots: Roots,
-    repos: Vec<String>,
+    /// The home the sessions were saved under, which the repo rules read paths against
+    home: PathBuf,
     limit: Option<usize>,
     stats: Stats,
 }
@@ -427,73 +421,6 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// Maps a working directory to the repo it belongs to, and `None` when it belongs to none. A
-/// worktree resolves to its repo, so every session for `webapp` lands under `webapp` whichever
-/// checkout it ran in
-pub fn repo_for_path(path: &Path, roots: &Roots, repos: &[String]) -> Option<String> {
-    // A Claude worktree lives inside the repo, so the repo is whatever its prefix resolves to
-    if let Some(prefix) = strip_after(path, ".claude/worktrees") {
-        return repo_for_path(&prefix, roots, repos);
-    }
-
-    // A worktree root holds `<repo>/<branch>`, so one component under it is a branch and names no repo
-    for root in &roots.worktrees {
-        if let Some(name) = repo_under(path, &root.path, 2) {
-            return Some(name);
-        }
-    }
-    for root in &roots.repos {
-        if let Some(name) = repo_under(path, &root.path, 1) {
-            return Some(name);
-        }
-    }
-
-    // Outside the known roots the path is only a guess, so a scratch checkout is refused first
-    if scratch(path) {
-        return None;
-    }
-
-    path.components()
-        .filter_map(|part| part.as_os_str().to_str())
-        .find(|part| repos.iter().any(|repo| repo == part))
-        .map(str::to_string)
-}
-
-fn scratch(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    text.is_empty()
-        || text == "/"
-        || text.starts_with("/tmp/")
-        || text.starts_with("/private/tmp/")
-        || text.starts_with("/var/tmp/")
-        || text.starts_with("/var/folders/")
-        || text.starts_with("/private/var/folders/")
-        || text.contains("/.claude/jobs/")
-}
-
-fn strip_after(path: &Path, marker: &str) -> Option<PathBuf> {
-    let text = path.to_string_lossy();
-    let (prefix, _) = text.split_once(&format!("/{marker}/"))?;
-    Some(PathBuf::from(prefix))
-}
-
-/// A task branch is named `gh-task-12-...`, `task-12-...` or `gh-issue-12-...`. A repo slot holding
-/// one is a worktree nested inside another worktree and names no repo
-static BRANCH_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:gh-)?(?:task|issue)-\d+-").expect("branch name regex"));
-
-fn repo_under(path: &Path, root: &Path, depth: usize) -> Option<String> {
-    let rest = path.strip_prefix(root).ok()?;
-    if rest.components().count() < depth {
-        return None;
-    }
-    rest.components()
-        .next()
-        .and_then(|part| part.as_os_str().to_str())
-        .filter(|name| !name.starts_with('.') && !BRANCH_NAME.is_match(name))
-        .map(str::to_string)
 }
 
 /// Fixture paths carry `{{HOME}}` so a test tree can stand in for the real home

@@ -172,15 +172,6 @@ brain reads the API key from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
 
 Frontmatter property types that win over the ones brain infers from your notes, such as `rating = "number"`. A type is one of `text`, `list`, `number`, `checkbox`, `date`, `datetime` and `tags`.
 
-## Client environment
-
-`brain save` and the session hooks run on agent machines with no `brain.toml`, so they read these from the environment. Separate several folders as in `PATH`, and write the home as `~/`.
-
-| Variable | Default | What it does |
-|---|---|---|
-| `BRAIN_WORKTREE_ROOTS` | `~/.worktrees` and `~/.grok/worktrees` | Folders that hold `<repo>/<branch>` checkouts, so a session in a worktree maps to its repo |
-| `BRAIN_REPO_ROOTS` | `~/Projects` | Folders that hold `<repo>` checkouts |
-
 ## acl.toml
 
 `acl.toml` holds one table per client. A client is a name, and `brain token add <client>` gives it a token. The server reads the file again within a second of a change, so a new grant needs no restart.

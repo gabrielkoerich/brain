@@ -8,9 +8,10 @@ use anyhow::{Context, Result};
 use super::render::{render, render_turns};
 use super::spool::forbidden;
 use super::tail::updated_mark;
-use super::{Builder, Cx, Line, Push, PushConflict, SKIPPED_HASH, Session, hash, repo_for_path};
+use super::{Builder, Cx, Line, Push, PushConflict, SKIPPED_HASH, Session, hash};
 use crate::store::index::{Tail, len64};
 use crate::text::redact;
+use crate::vault::repo::repo_for_path;
 
 impl Cx<'_> {
     /// True when the session is unchanged since the last run, so it is never read again
@@ -76,7 +77,7 @@ impl Cx<'_> {
         let project = session
             .cwd
             .as_deref()
-            .and_then(|cwd| repo_for_path(Path::new(cwd), &self.roots, &self.repos))
+            .and_then(|cwd| repo_for_path(Path::new(cwd), &self.home))
             .or_else(|| session.project.clone());
         let Some(project) = project else {
             return self.ignore(&session.agent, &session.id, mtime);
