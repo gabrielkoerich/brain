@@ -12,9 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::db::Written;
 use crate::text::fsio::atomic_write;
-use crate::vault::import::{
-    Roots, default_claude_projects, known_repos, repo_for, sha256_hex, should_skip,
-};
+use crate::vault::import::{default_claude_projects, sha256_hex};
+use crate::vault::repo::{repo_of_project, should_skip};
 use crate::vault::write::MemoryFile;
 
 pub const STATE_FILE: &str = "memory.json";
@@ -91,8 +90,8 @@ pub fn sync(
     let state_path = state_dir.join(STATE_FILE);
     let mut state = load(&state_path);
     let mut stats = Stats::default();
-    let mut repos = None;
-    for file in changed_files(&default_claude_projects(home), first, &state) {
+    let projects = default_claude_projects(home);
+    for file in changed_files(&projects, first, &state) {
         if started.elapsed() >= budget {
             stats.left += 1;
             continue;
@@ -104,9 +103,7 @@ pub fn sync(
             hash: None,
             rev: None,
         };
-        let roots = Roots::from_env(home);
-        let repos = repos.get_or_insert_with(|| known_repos(&roots));
-        let Some(repo) = repo_for(&file.dir, &roots, repos) else {
+        let Some(repo) = repo_of_project(&projects.join(&file.dir), home) else {
             state.files.insert(file.key, seen);
             store(&state_path, &state)?;
             continue;
@@ -282,6 +279,7 @@ fn idempotency_key(key: &str, hash: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
 
@@ -289,6 +287,17 @@ mod tests {
     use crate::testing::{BLOCKED, NO_WAIT};
 
     const DIR: &str = "-Users-alice-Projects-alpha";
+
+    fn repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(git.success(), "git init {}", dir.display());
+    }
 
     struct Tree {
         _dir: tempfile::TempDir,
@@ -301,8 +310,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let home = dir.path().join("home");
             let state = dir.path().join("state");
-            fs::create_dir_all(home.join("Projects/alpha")).unwrap();
             fs::create_dir_all(&state).unwrap();
+            repo(&home.join("Projects/alpha"));
             Self {
                 _dir: dir,
                 home,
@@ -322,6 +331,16 @@ mod tests {
             let file = self.file(dir, name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, text).unwrap();
+            // The folder's transcript records where Claude ran, under the test home
+            let rel = dir
+                .trim_start_matches("-Users-alice")
+                .trim_start_matches('-');
+            let cwd = self.home.join(rel.replace('-', "/"));
+            fs::write(
+                self.home.join(".claude/projects").join(dir).join("t.jsonl"),
+                format!("{{\"cwd\":\"{}\"}}\n", cwd.display()),
+            )
+            .unwrap();
         }
 
         fn sync(&self, sent: &RefCell<Vec<MemoryFile>>) -> Stats {
@@ -442,10 +461,10 @@ mod tests {
     #[test]
     fn an_unmapped_folder_is_never_sent_and_the_session_folder_goes_first() {
         let home = Tree::new();
-        fs::create_dir_all(home.home.join("Projects/beta")).unwrap();
+        repo(&home.home.join("Projects/beta"));
         home.write(DIR, "a.md", "alpha\n");
         home.write("-Users-alice-Projects-beta", "b.md", "beta\n");
-        home.write("-Users-alice-Downloads", "c.md", "nowhere\n");
+        home.write("-private-tmp-scratch", "c.md", "nowhere\n");
         let sent = RefCell::new(Vec::new());
         let stats = sync(
             &home.home,

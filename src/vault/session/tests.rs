@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -10,11 +9,11 @@ use anyhow::Result;
 use crate::config::Config;
 use crate::store::db::Writer;
 use crate::store::sqlite::open_reader;
-use crate::vault::import::Roots;
+use crate::vault::repo::repo_for_path;
 use crate::vault::session::spool::Spool;
 use crate::vault::session::{
     Local, Options, Push, PushResult, Seen, ServerStatus, Sink, Stats, collect_into, collect_with,
-    repo_for_path, with_home,
+    with_home,
 };
 use crate::{config, text::redact};
 
@@ -280,51 +279,7 @@ pub(super) fn touch(file: &Path, secs: u64) {
 }
 
 #[test]
-fn maps_worktrees_and_projects_to_one_repo() {
-    let roots = Roots::defaults(Path::new("/home/alice"));
-    let repos = vec!["webapp".to_string(), "shop".to_string()];
-    for path in [
-        "/home/alice/Projects/webapp",
-        "/home/alice/Projects/webapp/md/pds",
-        "/home/alice/.worktrees/webapp/gh-issue-1",
-        "/home/alice/.worktrees/webapp/feat-x",
-        "/home/alice/.grok/worktrees/webapp/subagent-1a2b",
-        "/home/alice/Projects/webapp/.claude/worktrees/justfile",
-    ] {
-        assert_eq!(
-            repo_for_path(Path::new(path), &roots, &repos).as_deref(),
-            Some("webapp"),
-            "{path}"
-        );
-    }
-    assert_eq!(
-        repo_for_path(Path::new("/srv/checkouts/shop/src"), &roots, &repos).as_deref(),
-        Some("shop")
-    );
-    // Roots from the environment replace the defaults, and `~/` names the home
-    let custom = Roots::parse(
-        Path::new("/home/alice"),
-        Some(OsStr::new("~/code/trees:/srv/trees")),
-        Some(OsStr::new("~/src")),
-    );
-    for (path, repo) in [
-        ("/home/alice/code/trees/shop/feat-x", Some("shop")),
-        ("/srv/trees/webapp/feat-y", Some("webapp")),
-        ("/home/alice/src/shop", Some("shop")),
-        ("/home/alice/.worktrees/other/feat-z", None),
-    ] {
-        assert_eq!(
-            repo_for_path(Path::new(path), &custom, &[]).as_deref(),
-            repo,
-            "{path}"
-        );
-    }
-}
-
-#[test]
 fn refuses_tmp_jobs_the_root_and_a_branch_name_under_a_worktree_root() {
-    let roots = Roots::defaults(Path::new("/home/alice"));
-    let repos = vec!["webapp".to_string()];
     for path in [
         "/",
         "/tmp/scratch",
@@ -335,7 +290,7 @@ fn refuses_tmp_jobs_the_root_and_a_branch_name_under_a_worktree_root() {
         "/home/alice/.worktrees/gh-task-122-nested-worktree/gh-task-123-inner",
     ] {
         assert_eq!(
-            repo_for_path(Path::new(path), &roots, &repos),
+            repo_for_path(Path::new(path), Path::new("/home/alice")),
             None,
             "{path}"
         );

@@ -10,6 +10,7 @@ pub(crate) mod label;
 pub mod memory;
 pub mod purge;
 pub mod reduce;
+pub mod repo;
 pub mod session;
 pub mod task;
 pub mod write;
