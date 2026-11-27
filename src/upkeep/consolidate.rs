@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{format_day, parse_day};
 use crate::config::{self, Config};
-use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
+use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Stopped, Writer, Written};
 use crate::store::jobs::Run;
 use crate::store::sqlite::Db;
 use crate::text::entries::{MERGE_SIMILARITY, parse_entries, similarity};
@@ -150,7 +151,8 @@ fn run_batched(
     after_batch: &dyn Fn(),
 ) -> Result<Report> {
     let date = format_day(options.today);
-    let (notes, mut changes) = plan(&Readers::open(config)?.cx(config), &date)?;
+    let closing = writer.closing_flag();
+    let (notes, mut changes) = plan(&Readers::open(config)?.cx(config), &date, &closing)?;
     writer.check_open()?;
     let report = report_path(config, &date);
     if !options.dry_run {
@@ -305,13 +307,13 @@ impl Apply for ReportJob {
     }
 }
 
-/// Every note with the passes applied in memory, and what changed, read from `cx`, a reader
-fn plan(cx: &ApplyCx<'_>, date: &str) -> Result<(Vec<Note>, Vec<Change>)> {
+/// Every note with the passes applied in memory, and what changed, read from `cx`, a reader. Fails with `Stopped` once `stop` is set
+fn plan(cx: &ApplyCx<'_>, date: &str, stop: &AtomicBool) -> Result<(Vec<Note>, Vec<Change>)> {
     let config = cx.config.context("writer has no vault")?;
     let mut notes = load_notes(cx, config)?;
     let mut changes = Vec::new();
-    promote(config, &mut notes, date, &mut changes)?;
-    merge(&mut notes, date, &mut changes);
+    promote(config, &mut notes, date, &mut changes, stop)?;
+    merge(&mut notes, date, &mut changes, stop)?;
     absolute_dates_pass(&mut notes, &mut changes);
     cap_indexes(&mut notes, &mut changes);
     compile_learnings(&mut notes, date, &mut changes);
@@ -429,11 +431,20 @@ enum Join {
 }
 
 /// Groups of indexes whose bodies are at least `MERGE_SIMILARITY` alike, or share a name with `Join::BodyOrName`
-fn clusters(notes: &[Note], pool: &[usize], join: Join) -> Vec<Vec<usize>> {
+fn clusters(
+    notes: &[Note],
+    pool: &[usize],
+    join: Join,
+    stop: &AtomicBool,
+) -> Result<Vec<Vec<usize>>> {
     let bodies: Vec<String> = pool.iter().map(|&at| notes[at].body()).collect();
     let mut taken = vec![false; pool.len()];
     let mut out = Vec::new();
     for i in 0..pool.len() {
+        // Every pair is compared, so a stopping server would otherwise wait for the whole pass
+        if stop.load(Ordering::SeqCst) {
+            return Err(Stopped.into());
+        }
         if taken[i] {
             continue;
         }
@@ -458,7 +469,7 @@ fn clusters(notes: &[Note], pool: &[usize], join: Join) -> Vec<Vec<usize>> {
             out.push(group);
         }
     }
-    out
+    Ok(out)
 }
 
 /// One rule in two or more projects becomes one rule in `global/`, and the copies are superseded
@@ -467,6 +478,7 @@ fn promote(
     notes: &mut Vec<Note>,
     date: &str,
     changes: &mut Vec<Change>,
+    stop: &AtomicBool,
 ) -> Result<()> {
     let pool: Vec<usize> = (0..notes.len())
         .filter(|&at| {
@@ -477,7 +489,7 @@ fn promote(
                 && matches!(note.scope.as_str(), "global" | "project")
         })
         .collect();
-    for group in clusters(notes, &pool, Join::Body) {
+    for group in clusters(notes, &pool, Join::Body, stop)? {
         let owners: HashSet<String> = group.iter().map(|&at| notes[at].owner()).collect();
         if owners.len() < 2 {
             continue;
@@ -570,7 +582,12 @@ fn global_copy(config: &Config, notes: &[Note], source: usize, date: &str) -> Re
 }
 
 /// Duplicates and same-name notes of one type, scope and project: the newest stays
-fn merge(notes: &mut [Note], date: &str, changes: &mut Vec<Change>) {
+fn merge(
+    notes: &mut [Note],
+    date: &str,
+    changes: &mut Vec<Change>,
+    stop: &AtomicBool,
+) -> Result<()> {
     let mut keys: Vec<(Db, String, Option<String>, String)> = Vec::new();
     for note in notes.iter() {
         if !note.active() || !MERGE_TYPES.contains(&note.doc_type.as_str()) {
@@ -598,7 +615,7 @@ fn merge(notes: &mut [Note], date: &str, changes: &mut Vec<Change>) {
                     && note.doc_type == doc_type
             })
             .collect();
-        for group in clusters(notes, &pool, Join::BodyOrName) {
+        for group in clusters(notes, &pool, Join::BodyOrName, stop)? {
             if group.iter().any(|&at| notes[at].frozen()) {
                 propose(notes, &group, changes);
                 continue;
@@ -621,6 +638,7 @@ fn merge(notes: &mut [Note], date: &str, changes: &mut Vec<Change>) {
             );
         }
     }
+    Ok(())
 }
 
 /// Always-rules and pinned notes are never merged, the report proposes it to the owner
@@ -1509,6 +1527,34 @@ mod tests {
             let again = run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
             assert!(again.changes.is_empty(), "{:?}", again.changes);
         }
+    }
+
+    #[test]
+    fn a_stop_ends_the_plan_before_it_compares_every_pair() {
+        let tree = tree();
+        for project in ["shop", "webapp"] {
+            put(
+                &tree,
+                &format!("projects/{project}/memory/use-trash.md"),
+                &rule(
+                    "use-trash",
+                    project,
+                    "2026-09-01",
+                    "Use trash and never rm to delete files.",
+                ),
+            );
+        }
+        ingest(&tree.config, &tree.writer).unwrap();
+
+        let readers = Readers::open(&tree.config).unwrap();
+        let err = plan(
+            &readers.cx(&tree.config),
+            "2026-10-29",
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
+
+        assert!(err.downcast_ref::<Stopped>().is_some(), "{err:#}");
     }
 
     #[test]
