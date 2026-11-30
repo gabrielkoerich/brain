@@ -89,9 +89,11 @@ Install the client from a release. The binary is for x86_64 Linux with glibc 2.3
 ```sh
 curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/brain-x86_64-unknown-linux-gnu
 curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/checksums.txt
-sha256sum -c checksums.txt
+sha256sum -c --ignore-missing checksums.txt
 sudo install -m 755 brain-x86_64-unknown-linux-gnu /usr/local/bin/brain
 ```
+
+`curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh` installs the right binary for a Mac (arm64) or Linux (x86_64).
 
 Each release also pushes the server image to GHCR: `ghcr.io/gabrielkoerich/brain:<version>` with CUDA and `ghcr.io/gabrielkoerich/brain:<version>-cpu` for the CPU only.
 
