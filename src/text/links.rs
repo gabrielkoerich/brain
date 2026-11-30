@@ -228,7 +228,6 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::testing::NO_WAIT;
     use crate::text::scan;
 
     #[test]
@@ -297,22 +296,41 @@ mod tests {
 
     #[test]
     fn a_large_body_parses_in_linear_time() {
-        let mut body = String::new();
-        for i in 0..3_000 {
-            let _ = writeln!(body, "# H{i}\n```\n[[fenced]] #fenced\n```");
-            for j in 0..3 {
-                let _ = write!(body, "`[[code{j}]]` ");
+        let body = |sections: usize| {
+            let mut body = String::new();
+            for i in 0..sections {
+                let _ = writeln!(body, "# H{i}\n```\n[[fenced]] #fenced\n```");
+                for j in 0..3 {
+                    let _ = write!(body, "`[[code{j}]]` ");
+                }
+                body.push_str("[[real]]\n");
+                while body.len() < (i + 1) * 1000 {
+                    body.push_str("filler text\n");
+                }
             }
-            body.push_str("[[real]]\n");
-            while body.len() < (i + 1) * 1000 {
-                body.push_str("filler text\n");
-            }
-        }
-        assert!(body.len() > 2_900_000);
-        let started = Instant::now();
-        let links = extract_links(&body);
-        let headings = scan::headings(&body);
-        assert!(started.elapsed() < NO_WAIT, "{:?}", started.elapsed());
+            body
+        };
+        // The best of three runs, so a busy machine slows both sizes and not just one
+        let time = |body: &str| {
+            (0..3)
+                .map(|_| {
+                    let started = Instant::now();
+                    let links = extract_links(body);
+                    let headings = scan::headings(body);
+                    (started.elapsed(), links, headings)
+                })
+                .min_by_key(|(took, _, _)| *took)
+                .expect("three runs")
+        };
+        let (small, _, _) = time(&body(750));
+        let large = body(3_000);
+        assert!(large.len() > 2_900_000);
+        let (took, links, headings) = time(&large);
+        // Four times the body is four times the work when linear and sixteen when quadratic
+        assert!(
+            took < small * 8,
+            "750 sections {small:?}, 3000 sections {took:?}"
+        );
         assert_eq!(links.len(), 3_000);
         assert!(links.iter().all(|l| l.target == "real"));
         assert_eq!(headings.len(), 3_000);
