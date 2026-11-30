@@ -11,7 +11,7 @@ You need Docker with Compose. You do not need a GPU, a proxy or any other servic
 1. Clone the repository and start brain. The first build compiles brain, and the first start downloads the search models into the volume, about 1.2 GB. Wait for `listening on http://0.0.0.0:8787` in the logs, then press Ctrl-C to leave them.
 
    ```sh
-   git clone https://github.com/gabrielkoerich/brain-kb.git brain
+   git clone https://github.com/gabrielkoerich/brain.git brain
    cd brain/examples/docker/local
    docker compose up -d --build
    docker compose logs -f brain
@@ -77,7 +77,7 @@ docker build -t brain:gpu .                           # CUDA on amd64, CPU on ot
 
 ### Use a published image
 
-Each release pushes both images to GHCR, so you can pull one in place of a build: `ghcr.io/gabrielkoerich/brain-kb:<version>` with CUDA and `ghcr.io/gabrielkoerich/brain-kb:<version>-cpu` for the CPU only.
+Each release pushes both images to GHCR, so you can pull one in place of a build: `ghcr.io/gabrielkoerich/brain:<version>` with CUDA and `ghcr.io/gabrielkoerich/brain:<version>-cpu` for the CPU only.
 
 ## From the binary
 
@@ -86,8 +86,8 @@ Each release pushes both images to GHCR, so you can pull one in place of a build
 The release binary is for x86_64 Linux with glibc 2.39 or newer, such as Debian 13 and Ubuntu 24.04. It needs `libstdc++6` and `libgomp1`. Download it, check its SHA-256 and put it on your `PATH`:
 
 ```sh
-curl -fsSLO https://github.com/gabrielkoerich/brain-kb/releases/latest/download/brain-x86_64-unknown-linux-gnu
-curl -fsSLO https://github.com/gabrielkoerich/brain-kb/releases/latest/download/checksums.txt
+curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/brain-x86_64-unknown-linux-gnu
+curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/checksums.txt
 sha256sum -c checksums.txt
 sudo install -m 755 brain-x86_64-unknown-linux-gnu /usr/local/bin/brain
 ```

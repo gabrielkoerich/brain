@@ -26,5 +26,5 @@ smart_punctuation = false
 [extra]
 author = "Gabriel Koerich"
 author_url = "https://gabrielkoerich.com"
-repository = "https://github.com/gabrielkoerich/brain-kb"
+repository = "https://github.com/gabrielkoerich/brain"
 contact = "gabriel@gabrielkoerich.com"
