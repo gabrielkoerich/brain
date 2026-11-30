@@ -1264,6 +1264,48 @@ mod tests {
     }
 
     #[test]
+    fn a_link_write_shows_in_the_snapshot_read_right_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let vault = config.vault.clone();
+        write(&vault.join("a.md"), "A.\n");
+        write(&vault.join("c.md"), "C.\n");
+        let writer = Writer::spawn_configured(&config, None, None, None).unwrap();
+        ingest::ingest(&config, &writer).unwrap();
+        let index = open_reader(&config.index_db()).unwrap();
+        let id = |path: &str| -> i64 {
+            index
+                .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        let (a, c) = (id("vault/a.md"), id("vault/c.md"));
+        get(&config).unwrap();
+
+        // The reply comes before the next command, so a refresh after it leaves this read a window
+        for round in 0..200 {
+            let linked = round % 2 == 0;
+            let links = if linked {
+                vec![graph::Link {
+                    dst: format!("index:{c}"),
+                    embed: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            writer.set_links(Db::Index, a, links).unwrap();
+            let srcs: Vec<i64> = get(&config)
+                .unwrap()
+                .backlinks(Db::Index, c)
+                .iter()
+                .map(|(_, src, _)| *src)
+                .collect();
+            assert_eq!(srcs.contains(&a), linked, "round {round}: {srcs:?}");
+        }
+    }
+
+    #[test]
     fn the_link_graph_answers_backlinks_and_ranks_like_sql_and_a_write_shows_in_the_next_snapshot()
     {
         let dir = tempfile::tempdir().unwrap();
