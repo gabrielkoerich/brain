@@ -3,7 +3,7 @@ mod claude;
 mod codex;
 mod cx;
 mod grok;
-mod job;
+pub(crate) mod job;
 mod opencode;
 mod push;
 mod receive;

@@ -30,6 +30,8 @@ fn tree() -> Tree {
 enum Access {
     /// An acl file with the grants of `agent`
     Grants,
+    /// No acl file, so every token has full access
+    Open,
     /// No acl file, and loopback as a trusted network, so the test's own machine needs no token
     TrustedLoopback,
 }
@@ -573,8 +575,8 @@ fn a_real_server_reached_under_two_names_is_one_server() {
 }
 
 #[test]
-fn on_the_servers_own_host_setup_uses_the_server_beside_it() {
-    let tree = tree();
+fn on_the_servers_own_host_setup_uses_the_server_beside_it_and_saves_a_token_for_the_agents() {
+    let tree = tree_with(Access::Open);
     let machine = Machine::new();
     fs::create_dir_all(machine.home().join(".claude")).unwrap();
     let config = tree.dir.path().join("brain.toml");
@@ -584,13 +586,36 @@ fn on_the_servers_own_host_setup_uses_the_server_beside_it() {
     assert_eq!(
         stdout(&out),
         format!(
-            "claude: set up\ncodex: not installed\nopencode: not installed\npi: not installed\nconnected to {} as local\n",
+            "claude: set up\ncodex: not installed\nopencode: not installed\npi: not installed\nconnected to {} as agents\n",
             tree.base
         )
     );
-    // The token in server.json is new at each start, so it is never saved as a login
+    // The token in server.json is new at each start, so setup saves a token of its own
+    let saved = fs::read_to_string(machine.credentials()).unwrap();
+    assert!(saved.contains(&tree.base), "{saved}");
+
+    let again = machine.brain(&["setup"], None);
+    assert!(again.status.success(), "{again:?}");
+    assert!(
+        stdout(&again).ends_with(&format!("connected to {} as agents\n", tree.base)),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn on_the_servers_own_host_an_acl_that_does_not_list_the_agents_saves_no_login() {
+    let tree = tree();
+    let machine = Machine::new();
+    let config = tree.dir.path().join("brain.toml");
+
+    let out = machine.brain(&["--config", config.to_str().unwrap(), "setup"], None);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).ends_with(&format!("connected to {} as local\n", tree.base)),
+        "{out:?}"
+    );
     assert!(!machine.credentials().exists());
-    assert!(stderr(&out).contains("still need a login"), "{out:?}");
+    assert!(stderr(&out).contains("gives `agents` no access"), "{out:?}");
 }
 
 #[test]

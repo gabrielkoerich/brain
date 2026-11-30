@@ -5,5 +5,6 @@ pub mod http;
 pub(crate) mod login;
 pub mod mcp;
 pub mod render;
+pub mod service;
 pub mod token;
 pub(crate) mod ui;

@@ -6,7 +6,7 @@ weight = 5
 short = "CLI"
 +++
 
-Every subcommand takes `-c, --config <file>`, which defaults to `BRAIN_CONFIG`, then `brain.toml`. `brain <command> --help` prints the full list of options.
+Every subcommand takes `-c, --config <file>`, which defaults to `BRAIN_CONFIG`, then `brain.toml` in the current folder, then `~/.config/brain/brain.toml`. `brain <command> --help` prints the full list of options.
 
 On the server's host, `remember`, `edit`, `forget`, `handoff`, `rule approve`, `capture`, `search`, `get` and `context` go through the running server by themselves. From another machine they use `BRAIN_URL` and `BRAIN_TOKEN`, or the login that `brain setup` or `brain login` saves.
 
@@ -14,6 +14,8 @@ On the server's host, `remember`, `edit`, `forget`, `handoff`, `rule approve`, `
 
 | Command | What it does | Example |
 |---|---|---|
+| `start` | Run `serve` in the background, now and at each login: a LaunchAgent on macOS, a systemd user unit on Linux. With no config it writes `~/.config/brain/brain.toml` with the vault and the index in `~/.local/share/brain`. It waits up to 30 s for the server to answer | `brain start --listen 127.0.0.1:8788` |
+| `stop` | Stop the background server and remove it from login | `brain stop` |
 | `serve` | Watch the sources and serve the HTTP API, MCP and the web UI. Listens on `127.0.0.1:8787` unless `--listen` says otherwise | `brain serve --listen 0.0.0.0:8787 --acl acl.toml` |
 | `token add` | Print a new token for a client, replacing the one it has. `--expires 12h` or `30d` limits it | `brain token add agents --expires 30d` |
 | `token list` | List each client's token: created, last used and expiry | `brain token list --json` |
@@ -48,7 +50,7 @@ Writes are queued locally and sent in the background, so they never wait for the
 
 | Command | What it does | Example |
 |---|---|---|
-| `setup` | Connect this machine: find the server on the tailnet or take `--url`, read the token from stdin or the terminal unless the server asks this machine for none, check that the server takes it, save the login and add brain to every installed agent. It asks before it uses a found server whose name the tailnet does not vouch for, and `--yes` answers that for a script | `brain setup` |
+| `setup` | Connect this machine: find the server on the tailnet or take `--url`, read the token from stdin or the terminal unless the server asks this machine for none, check that the server takes it, save the login and add brain to every installed agent. On the server's own host it needs no token: it creates one for the client `agents` and saves it. It asks before it uses a found server whose name the tailnet does not vouch for, and `--yes` answers that for a script | `brain setup` |
 | `setup <agent>` | Add brain to one agent's MCP config: `claude`, `codex`, `opencode` or `pi`. For Claude Code it also adds the session hooks. It saves no login and checks nothing | `brain setup claude` |
 | `mcp` | Bridge stdio MCP to the server, adding the current project. The agent's config runs this | `brain mcp --url https://brain.example.com` |
 | `collect` | Parse Claude Code, Codex, opencode and grok sessions and write redacted archives to `raw/`. `--install` runs it on a timer with launchd, on macOS | `brain collect --agent claude --limit 20` |

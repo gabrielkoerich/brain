@@ -1,8 +1,29 @@
 +++
 title = "Quickstart"
-description = "Run brain on your own machine with Docker, or build the binary and run it yourself."
+description = "Run brain on your Mac or Linux machine with three commands, or with Docker."
 weight = 1
 +++
+
+## On your machine
+
+You need [Rust](https://rustup.rs). On a Mac or a Linux machine:
+
+```sh
+cargo install --git https://github.com/gabrielkoerich/brain
+brain start
+brain setup
+```
+
+`brain start` runs the server in the background at `http://127.0.0.1:8787`, now and at each login, as a LaunchAgent on macOS or a systemd user unit on Linux. With no config it writes `~/.config/brain/brain.toml`, which keeps the vault and the index in `~/.local/share/brain`. A `brain.toml` in the current folder, `--config` or `BRAIN_CONFIG` wins over it. brain downloads its search models, about 1.2 GB, into the data folder the first time it needs them. `--listen 127.0.0.1:8788` picks another port when 8787 is taken. The log is `~/Library/Logs/brain.log` on macOS and `journalctl --user -u brain` on Linux.
+
+`brain setup` creates a token for your agents, saves it as this machine's login and adds brain to every agent that is installed.
+
+```sh
+brain remember --name deploy-order --title "Deploy order" --body "Roll back the proxy first, then the app."
+brain search "what do we roll back first"
+```
+
+The web UI is at `http://127.0.0.1:8787/ui` and asks for a token, which `brain token add owner` prints. `brain stop` stops the server and removes it from login. The notes and the index stay.
 
 ## With Docker
 

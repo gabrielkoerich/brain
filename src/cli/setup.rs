@@ -8,7 +8,7 @@ use brain::client::setup::AGENTS_LINE;
 use brain::{
     client::{discover, setup},
     config,
-    serve::http,
+    serve::{http, token},
 };
 
 use super::credentials;
@@ -77,7 +77,7 @@ pub(crate) fn setup_all(
         None => PathBuf::from(env::var_os("HOME").context("HOME is not set")?),
     };
     let (url, token, origin) = connection(config, url, consent)?;
-    let client = match setup::check(&url, &token) {
+    let mut client = match setup::check(&url, &token) {
         Ok(client) => client,
         Err(err) if origin == Origin::New => bail!("{err}. Nothing was saved or changed"),
         Err(err) => bail!("{err}. This is the login already on this machine, nothing was changed"),
@@ -87,10 +87,22 @@ pub(crate) fn setup_all(
             let path = credentials::path().context("HOME is not set")?;
             credentials::write(&path, &url, &token)?;
         }
-        // `brain mcp` reads no server.json, whose token is new at each start of the server
-        Origin::Beside => eprintln!(
-            "This is the server's own host, and its agents still need a login: pipe a token from `brain token add <name>` to `brain setup --url {url}`"
-        ),
+        // `brain mcp` reads no server.json, whose token is new at each start, so the agents get their own
+        Origin::Beside => {
+            let config = config::load(config)?;
+            let added = token::add_expiring(&config, AGENTS_CLIENT, None)?;
+            if let Ok(agents) = setup::check(&url, &added) {
+                let path = credentials::path().context("HOME is not set")?;
+                credentials::write(&path, &url, &added)?;
+                client = agents;
+            } else {
+                // An acl.toml that does not list the client gives its token nothing
+                token::revoke(&config, AGENTS_CLIENT)?;
+                eprintln!(
+                    "This is the server's own host, and acl.toml gives `{AGENTS_CLIENT}` no access. List it there, or pipe a token from `brain token add <name>` to `brain setup --url {url}`"
+                );
+            }
+        }
         Origin::Saved => {}
     }
 
@@ -118,6 +130,9 @@ pub(crate) fn setup_all(
 
     Ok(())
 }
+
+/// The client of the token `brain setup` adds on the server's own host
+const AGENTS_CLIENT: &str = "agents";
 
 const NEEDS_TOKEN: &str = "It needs a token: run `brain token add <name>` on a machine that is already connected, or on the server, and paste it here.";
 
