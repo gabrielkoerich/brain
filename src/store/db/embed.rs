@@ -1375,7 +1375,8 @@ mod tests {
             })
         };
         thread::sleep(Duration::from_millis(200));
-        gate.release(1);
+        // The backfill and the new note's queue may both have staged the held text, so every hold passes
+        gate.release(usize::MAX);
         push.join().unwrap().unwrap();
         wait_for_vectors(&index, "model-a", 2);
         let conn = open_reader(&index).unwrap();

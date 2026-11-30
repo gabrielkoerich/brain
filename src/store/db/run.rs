@@ -503,7 +503,9 @@ fn dispatch(cx: DispatchCx<'_>, cmd: Command) {
             reply,
         } => {
             let conn = pick(index, personal, db);
-            let _ = reply.send(set_links(conn, src, &links));
+            let result = set_links(conn, src, &links);
+            keeper.refresh(index, personal);
+            let _ = reply.send(result);
         }
         Command::SetMeta {
             db,
@@ -520,7 +522,9 @@ fn dispatch(cx: DispatchCx<'_>, cmd: Command) {
             let _ = reply.send(result);
         }
         Command::ReplaceDst { from, to, reply } => {
-            let _ = reply.send(replace_dst(index, personal, &from, &to));
+            let result = replace_dst(index, personal, &from, &to);
+            keeper.refresh(index, personal);
+            let _ = reply.send(result);
         }
         Command::LogQuery {
             query,
