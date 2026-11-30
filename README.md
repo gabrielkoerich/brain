@@ -26,7 +26,7 @@ You need Docker with Compose. No GPU, no proxy and no other repository. brain li
 1. Clone the repository and start brain. The first build compiles brain, and the first start downloads the search models, about 1.2 GB, into the volume. Wait for `listening on http://0.0.0.0:8787` in the logs, then press Ctrl-C to leave them.
 
    ```sh
-   git clone https://github.com/gabrielkoerich/brain-kb.git brain
+   git clone https://github.com/gabrielkoerich/brain.git brain
    cd brain/examples/docker/local
    docker compose up -d --build
    docker compose logs -f brain
@@ -87,13 +87,13 @@ docker build -t brain:gpu .                           # the default: CUDA on amd
 Install the client from a release. The binary is for x86_64 Linux with glibc 2.39 or newer, such as Debian 13 and Ubuntu 24.04, and needs `libstdc++6` and `libgomp1`:
 
 ```sh
-curl -fsSLO https://github.com/gabrielkoerich/brain-kb/releases/latest/download/brain-x86_64-unknown-linux-gnu
-curl -fsSLO https://github.com/gabrielkoerich/brain-kb/releases/latest/download/checksums.txt
+curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/brain-x86_64-unknown-linux-gnu
+curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/checksums.txt
 sha256sum -c checksums.txt
 sudo install -m 755 brain-x86_64-unknown-linux-gnu /usr/local/bin/brain
 ```
 
-Each release also pushes the server image to GHCR: `ghcr.io/gabrielkoerich/brain-kb:<version>` with CUDA and `ghcr.io/gabrielkoerich/brain-kb:<version>-cpu` for the CPU only.
+Each release also pushes the server image to GHCR: `ghcr.io/gabrielkoerich/brain:<version>` with CUDA and `ghcr.io/gabrielkoerich/brain:<version>-cpu` for the CPU only.
 
 Or build it from source. Then fetch the search models once:
 
