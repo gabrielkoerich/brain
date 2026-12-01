@@ -88,9 +88,11 @@ The release binary is for x86_64 Linux with glibc 2.39 or newer, such as Debian 
 ```sh
 curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/brain-x86_64-unknown-linux-gnu
 curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/checksums.txt
-sha256sum -c checksums.txt
+sha256sum -c --ignore-missing checksums.txt
 sudo install -m 755 brain-x86_64-unknown-linux-gnu /usr/local/bin/brain
 ```
+
+`curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh` installs the right binary for a Mac (arm64) or Linux (x86_64).
 
 Then continue at step 1 below with `brain models fetch` alone.
 
