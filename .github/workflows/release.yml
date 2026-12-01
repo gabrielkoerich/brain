@@ -88,9 +88,9 @@ jobs:
           # Not ubuntu-latest: the binary needs the glibc it was built on, and 24.04 has 2.39, which Debian 13 also runs
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-          # Apple silicon, built natively on an arm64 runner
+          # Apple silicon, built natively on the M1 runner, since the hosted arm64 runners went a day without capacity
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: [self-hosted, macOS, ARM64, m1]
     env:
       TARGET: ${{ matrix.target }}
     steps:
