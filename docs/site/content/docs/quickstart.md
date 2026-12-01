@@ -6,13 +6,15 @@ weight = 1
 
 ## On your machine
 
-You need [Rust](https://rustup.rs). On a Mac or a Linux machine:
+On a Mac with Apple Silicon or a Linux x86_64 machine:
 
 ```sh
-cargo install --git https://github.com/gabrielkoerich/brain
+curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh
 brain start
 brain setup
 ```
+
+`install.sh` puts the release binary in `~/.local/bin` after it checks its SHA-256. `brew install gabrielkoerich/tap/brain` does the same through Homebrew, and `cargo install --git https://github.com/gabrielkoerich/brain` builds it from source.
 
 `brain start` runs the server in the background at `http://127.0.0.1:8787`, now and at each login, as a LaunchAgent on macOS or a systemd user unit on Linux. With no config it writes `~/.config/brain/brain.toml`, which keeps the vault and the index in `~/.local/share/brain`. A `brain.toml` in the current folder, `--config` or `BRAIN_CONFIG` wins over it. brain downloads its search models, about 1.2 GB, into the data folder the first time it needs them. `--listen 127.0.0.1:8788` picks another port when 8787 is taken. The log is `~/Library/Logs/brain.log` on macOS and `journalctl --user -u brain` on Linux.
 
