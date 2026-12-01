@@ -594,6 +594,8 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
             action: Some(_), ..
         }
         | Command::Setup { .. }
+        | Command::Start { .. }
+        | Command::Stop
         | Command::Models { .. }
         | Command::Code { .. } => unreachable!(),
         Command::Distill {

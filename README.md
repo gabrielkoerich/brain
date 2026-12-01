@@ -1,6 +1,6 @@
 # brain
 
-A knowledge base that you and your coding agents share. Claude Code, Codex, opencode and pi read and write the same notes, through MCP, a CLI or HTTP. It is one Rust binary that runs on a home server.
+A knowledge base that you and your coding agents share. Claude Code, Codex, opencode and pi read and write the same notes, through MCP, a CLI or HTTP. It is one Rust binary that runs on your Mac, a Linux machine or a home server.
 
 ## What it does
 
@@ -20,6 +20,31 @@ Search combines keyword search (SQLite FTS5, with a trigram index for code and p
 Each client gets a token. With no `acl.toml` every token has full access, and an `acl.toml` gives each client its own grants. Personal and finance notes live in a separate database. Secrets are redacted before anything is stored or embedded.
 
 ## Quickstart
+
+On a Mac with Apple Silicon or a Linux x86_64 machine:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh
+brain start
+brain setup
+```
+
+`install.sh` puts the release binary in `~/.local/bin` after it checks its SHA-256. `brew install gabrielkoerich/tap/brain` does the same through Homebrew, and `cargo install --git https://github.com/gabrielkoerich/brain` builds it from source.
+
+`brain start` runs the server in the background at `http://127.0.0.1:8787`, now and at each login, as a LaunchAgent on macOS or a systemd user unit on Linux. With no config it writes `~/.config/brain/brain.toml`, which keeps the vault and the index in `~/.local/share/brain`. brain downloads its search models, about 1.2 GB, into that folder the first time it needs them. If another program uses port 8787, run `brain start --listen 127.0.0.1:8788`.
+
+`brain setup` creates a token for your agents and adds brain to every agent that is installed: Claude Code, Codex, opencode and pi.
+
+Add a note and find it:
+
+```sh
+brain remember --name deploy-order --title "Deploy order" --body "Roll back the proxy first, then the app."
+brain search "what do we roll back first"
+```
+
+The web UI is at http://127.0.0.1:8787/ui. It asks for a token, which `brain token add owner` prints. `brain stop` stops the server and removes it from login, and keeps your notes.
+
+### With Docker
 
 You need Docker with Compose. No GPU, no proxy and no other repository. brain listens on 127.0.0.1 only, and its index, vault, models and tokens live in one Docker volume, `brain-data`.
 
@@ -104,7 +129,7 @@ cargo install --path .
 brain models fetch
 ```
 
-Copy `brain.toml.example` to `brain.toml`, set your sources, then start the server and create a token:
+To index your own folders, copy `brain.toml.example` to `brain.toml` and set your sources. `brain start` uses a `brain.toml` in the current folder before the one in `~/.config/brain`. Or run the server in the foreground, then create a token:
 
 ```sh
 brain serve --config brain.toml

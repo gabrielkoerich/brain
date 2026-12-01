@@ -27,6 +27,7 @@ use self::cli::read::{
 };
 use self::cli::serve::bridge;
 use self::cli::setup::{login, setup, setup_all};
+use self::cli::start::{config_path, start, stop};
 use self::cli::write::{
     HandoffAction, HandoffWrite, capture, collect_skips_config, run_collect_job, save, save_hook,
     write_command,
@@ -36,15 +37,10 @@ use self::cli::write::{
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// The config file. Defaults to `BRAIN_CONFIG`, then brain.toml
-    #[arg(
-        short,
-        long,
-        env = "BRAIN_CONFIG",
-        default_value = "brain.toml",
-        global = true
-    )]
-    config: PathBuf,
+    /// The config file. Defaults to `BRAIN_CONFIG`, then brain.toml here, then
+    /// ~/.config/brain/brain.toml, which `brain start` writes
+    #[arg(short, long, env = "BRAIN_CONFIG", global = true)]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -74,6 +70,15 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Run the server in the background, now and at each login. With no config it writes one that
+    /// keeps the vault and the index in ~/.local/share/brain
+    Start {
+        /// Address the server listens on
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: String,
+    },
+    /// Stop the background server and remove it from login
+    Stop,
     /// Watch sources and serve the HTTP API
     Serve {
         /// Address to listen on
@@ -405,11 +410,14 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     if collect_skips_config(&cli) {
         return run_collect_job(&cli);
     }
+    let config = config_path(cli.config.take());
     match cli.command {
+        Command::Start { listen } => start(&config, listen),
+        Command::Stop => stop(),
         // The bridge needs a URL and a token only, so an agent machine runs it with no config file
         Command::Mcp { url, project } => bridge(url, project),
         Command::Setup {
@@ -424,7 +432,7 @@ fn main() -> anyhow::Result<()> {
             yes,
         } => {
             let consent = if yes { Consent::Given } else { Consent::Ask };
-            setup_all(&cli.config, home, url, consent)
+            setup_all(&config, home, url, consent)
         }
         Command::Login { url } => login(&url),
         // A hook never fails or holds up the agent, so it starts the save and exits 0
@@ -446,7 +454,7 @@ fn main() -> anyhow::Result<()> {
             session,
             transcript,
             ..
-        } => save(&cli.config, session, transcript),
+        } => save(&config, session, transcript),
         // The code index lives in the state folder and needs no config file
         Command::Code { action } => code(action),
         // The code map eval needs no config file
@@ -503,7 +511,7 @@ fn main() -> anyhow::Result<()> {
                 if limit.is_none()
                     && let Some(entry) = eval::history::locomo(&report, part.part())
                 {
-                    record_history(&cli.config, &entry);
+                    record_history(&config, &entry);
                 }
 
                 Ok(())
@@ -566,7 +574,7 @@ fn main() -> anyhow::Result<()> {
                     && limit.is_none()
                     && let Some(entry) = eval::history::longmemeval(&report)
                 {
-                    record_history(&cli.config, &entry);
+                    record_history(&config, &entry);
                 }
 
                 Ok(())
@@ -719,19 +727,19 @@ fn main() -> anyhow::Result<()> {
         Command::Handoff {
             action: None,
             write,
-        } if write.body.is_none() => handoff_read(&cli.config, write.project),
+        } if write.body.is_none() => handoff_read(&config, write.project),
         // The write commands call the server when a URL is set, which needs no config file
         Command::Remember { .. }
         | Command::Edit { .. }
         | Command::Forget { .. }
-        | Command::Handoff { action: None, .. } => write_command(&cli.config, cli.command),
+        | Command::Handoff { action: None, .. } => write_command(&config, cli.command),
         Command::Capture {
             text,
             url,
             title,
             inbox,
         } => capture(
-            &cli.config,
+            &config,
             text,
             url,
             title,
@@ -745,18 +753,16 @@ fn main() -> anyhow::Result<()> {
             reader,
             trace,
         } => search(
-            &cli.config,
+            &config,
             &query,
             filters,
             if json { Output::Json } else { Output::Text },
             if reader { Via::Reader } else { Via::Auto },
             trace.then_some(trace::TOP),
         ),
-        Command::Get { id, json } => get(
-            &cli.config,
-            &id,
-            if json { Output::Json } else { Output::Text },
-        ),
+        Command::Get { id, json } => {
+            get(&config, &id, if json { Output::Json } else { Output::Text })
+        }
         // The SessionStart hook runs on agent machines that have a URL and a token but no config file
         Command::Context {
             project,
@@ -768,7 +774,7 @@ fn main() -> anyhow::Result<()> {
         } => {
             let session = session.or_else(|| hook::starting_session(hook::HOOK_INPUT_WAIT));
             context_hook(
-                &cli.config,
+                &config,
                 project,
                 cwd.as_deref(),
                 session.as_deref(),
@@ -789,13 +795,13 @@ fn main() -> anyhow::Result<()> {
             session,
             ..
         } => context(
-            &cli.config,
+            &config,
             project,
             cwd.as_deref(),
             session.as_deref(),
             if json { Output::Json } else { Output::Text },
         ),
-        command => run(&cli.config, command),
+        command => run(&config, command),
     }
 }
 
@@ -872,6 +878,8 @@ mod tests {
                 "relink",
                 "forget-source",
                 "purge",
+                "start",
+                "stop",
                 "serve",
                 "mcp",
                 "setup",

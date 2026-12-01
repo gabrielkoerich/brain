@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -112,9 +112,11 @@ pub fn uninstall(home: &Path, launchd: Launchd) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-// The plist holds the token, so the file is created 0600 before any byte is written
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("plist.tmp");
+// A plist may hold a token, so the file is created 0600 before any byte is written
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     let _ = fs::remove_file(&tmp);
     let mut file = OpenOptions::new()
         .write(true)
@@ -130,14 +132,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&tmp, path).with_context(|| format!("rename {}", tmp.display()))
 }
 
-fn xml(text: &str) -> String {
+pub(crate) fn xml(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
-fn load_agent(path: &Path) -> Result<()> {
+pub(crate) fn load_agent(path: &Path) -> Result<()> {
     let _ = bootout(path);
     let domain = user_domain()?;
     let status = Command::new("launchctl")
@@ -150,10 +152,12 @@ fn load_agent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn bootout(path: &Path) -> Result<()> {
+pub(crate) fn bootout(path: &Path) -> Result<()> {
     let domain = user_domain()?;
+    // An agent that was never loaded fails here, which is the state the caller wants
     let _ = Command::new("launchctl")
         .args(["bootout", &domain, &path.to_string_lossy()])
+        .stderr(Stdio::null())
         .status();
     Ok(())
 }
