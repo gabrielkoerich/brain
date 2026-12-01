@@ -2,24 +2,7 @@
 
 A knowledge base that you and your coding agents share. Claude Code, Codex, opencode and pi read and write the same notes, through MCP, a CLI or HTTP. It is one Rust binary that runs on your Mac, a Linux machine or a home server.
 
-## What it does
-
-- Indexes your markdown notes in place. Agents never write to them, and you can edit them from the web UI when you mark the source `ui_writable`.
-- Keeps what agents learn in a vault of markdown files: memory, learnings by topic, handoff notes.
-- Collects agent sessions from Claude Code, Codex, opencode and grok, removes secrets, and makes them searchable.
-- Takes documents dropped in an inbox (PDF, Word, PowerPoint, Excel, HTML), labels them from the notes they resemble, and files them.
-- Gives every agent the rules it must follow at the start of each session.
-- Archives notes that go stale and prunes them after 90 days. Git keeps every version, and `brain restore` brings one back.
-
-## How it works
-
-Markdown files are the source of truth. SQLite is an index that `brain reindex` rebuilds from them at any time.
-
-Search combines keyword search (SQLite FTS5, with a trigram index for code and paths) and vector search (EmbeddingGemma-300M). Results are fused with RRF and reranked by a small multilingual model. Both models run locally on the CPU or GPU, and search still works without them.
-
-Each client gets a token. With no `acl.toml` every token has full access, and an `acl.toml` gives each client its own grants. Personal and finance notes live in a separate database. Secrets are redacted before anything is stored or embedded.
-
-## Quickstart
+## Install and run
 
 On a Mac with Apple Silicon or a Linux x86_64 machine:
 
@@ -44,72 +27,7 @@ brain search "what do we roll back first"
 
 The web UI is at http://127.0.0.1:8787/ui. It asks for a token, which `brain token add owner` prints. `brain stop` stops the server and removes it from login, and keeps your notes.
 
-### With Docker
-
-You need Docker with Compose. No GPU, no proxy and no other repository. brain listens on 127.0.0.1 only, and its index, vault, models and tokens live in one Docker volume, `brain-data`.
-
-1. Clone the repository and start brain. The first build compiles brain, and the first start downloads the search models, about 1.2 GB, into the volume. Wait for `listening on http://0.0.0.0:8787` in the logs, then press Ctrl-C to leave them.
-
-   ```sh
-   git clone https://github.com/gabrielkoerich/brain.git brain
-   cd brain/examples/docker/local
-   docker compose up -d --build
-   docker compose logs -f brain
-   ```
-
-2. Check that it answers. `/health` needs no token.
-
-   ```sh
-   curl http://127.0.0.1:8787/health
-   ```
-
-3. Create a token. There is no `acl.toml` yet, so every token has full access and any name works. Keep the token, brain stores only its hash.
-
-   ```sh
-   export BRAIN_TOKEN=$(docker compose exec -T brain brain token add owner)
-   ```
-
-4. Add a note. The CLI in the container finds the running server by itself and sends the note through it.
-
-   ```sh
-   docker compose exec brain brain remember --name deploy-order --title "Deploy order" --body "Roll back the proxy first, then the app."
-   ```
-
-5. Search, over HTTP or with the CLI.
-
-   ```sh
-   curl -H "authorization: Bearer $BRAIN_TOKEN" "http://127.0.0.1:8787/api/search?q=rollback"
-   docker compose exec brain brain search "what do we roll back first"
-   ```
-
-6. Open http://127.0.0.1:8787/ui and paste the token.
-
-7. Connect an MCP client to `http://127.0.0.1:8787/mcp` with the header `Authorization: Bearer <token>`. For Claude Code:
-
-   ```sh
-   claude mcp add --transport http brain http://127.0.0.1:8787/mcp --header "Authorization: Bearer $BRAIN_TOKEN"
-   ```
-
-   To give agents a token with fewer grants, copy `acl.toml.example` to `acl.toml` in this folder and run `docker compose exec brain brain token add agents`. The server reads the new file with no restart, and from then on a token whose client it does not list opens nothing. See [Access](docs/site/content/docs/access.md). With brain installed on the host (see [Use](#use)), `brain setup` connects every installed agent and adds the hooks that load and save sessions.
-
-`docker compose down` stops brain and keeps the volume. `docker compose down -v` deletes it. Without the models, for example offline, brain still starts and search uses keywords only. A later start downloads them.
-
-On a host with an NVIDIA GPU and the NVIDIA Container Toolkit (amd64 only), add the GPU override. That image is about 3.5 GB larger, and brain uses the CPU when the GPU is busy or missing:
-
-```sh
-docker compose -f compose.yml -f compose.gpu.yml up -d --build
-```
-
-To build an image without Compose, from the repository root:
-
-```sh
-docker build --build-arg VARIANT=cpu -t brain:cpu .   # CPU only, amd64 and arm64, no CUDA libraries
-docker build -t brain:gpu .                           # the default: CUDA on amd64, CPU on other architectures
-```
-
-## Use
-
-Install the client from a release. The binary is for x86_64 Linux with glibc 2.39 or newer, such as Debian 13 and Ubuntu 24.04, and needs `libstdc++6` and `libgomp1`:
+To install the Linux binary by hand, it needs glibc 2.39 or newer (Debian 13, Ubuntu 24.04), `libstdc++6` and `libgomp1`:
 
 ```sh
 curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/brain-x86_64-unknown-linux-gnu
@@ -118,16 +36,24 @@ sha256sum -c --ignore-missing checksums.txt
 sudo install -m 755 brain-x86_64-unknown-linux-gnu /usr/local/bin/brain
 ```
 
-`curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh` installs the right binary for a Mac (arm64) or Linux (x86_64).
+## What it does
 
-Each release also pushes the server image to GHCR: `ghcr.io/gabrielkoerich/brain:<version>` with CUDA and `ghcr.io/gabrielkoerich/brain:<version>-cpu` for the CPU only.
+- Indexes your markdown notes in place. Agents never write to them, and you can edit them from the web UI when you mark the source `ui_writable`.
+- Keeps what agents learn in a vault of markdown files: memory, learnings by topic, handoff notes.
+- Collects agent sessions from Claude Code, Codex, opencode and grok, removes secrets, and makes them searchable.
+- Takes documents dropped in an inbox (PDF, Word, PowerPoint, Excel, HTML), labels them from the notes they resemble, and files them.
+- Gives every agent the rules it must follow at the start of each session.
+- Archives notes that go stale and prunes them after 90 days. Git keeps every version, and `brain restore` brings one back.
 
-Or build it from source. Then fetch the search models once:
+## How it works
 
-```sh
-cargo install --path .
-brain models fetch
-```
+Markdown files are the source of truth. SQLite is an index that `brain reindex` rebuilds from them at any time.
+
+Search combines keyword search (SQLite FTS5, with a trigram index for code and paths) and vector search (EmbeddingGemma-300M). Results are fused with RRF and reranked by a small multilingual model. Both models run locally on the CPU or GPU, and search still works without them.
+
+Each client gets a token. With no `acl.toml` every token has full access, and an `acl.toml` gives each client its own grants. Personal and finance notes live in a separate database. Secrets are redacted before anything is stored or embedded.
+
+## Use
 
 To index your own folders, copy `brain.toml.example` to `brain.toml` and set your sources. `brain start` uses a `brain.toml` in the current folder before the one in `~/.config/brain`. Or run the server in the foreground, then create a token:
 
@@ -243,7 +169,74 @@ Apple Shortcut, for the iPhone, the share sheet and Siri:
 
 Bookmarklet: open `/ui/capture` and drag the "Capture to brain" link to the bookmarks bar. It opens the capture form with the page's URL, title and selected text filled in, and Save sends it to today's note or the inbox.
 
-## Running as a Docker container on your server or VPS
+## Docker
+
+The binary above is the simplest way to run brain. Docker runs the same server in a container, on your machine or on a server that all your devices reach.
+
+### On your machine
+
+You need Docker with Compose. No GPU, no proxy and no other repository. brain listens on 127.0.0.1 only, and its index, vault, models and tokens live in one Docker volume, `brain-data`.
+
+1. Clone the repository and start brain. The first build compiles brain, and the first start downloads the search models, about 1.2 GB, into the volume. Wait for `listening on http://0.0.0.0:8787` in the logs, then press Ctrl-C to leave them.
+
+   ```sh
+   git clone https://github.com/gabrielkoerich/brain.git brain
+   cd brain/examples/docker/local
+   docker compose up -d --build
+   docker compose logs -f brain
+   ```
+
+2. Check that it answers. `/health` needs no token.
+
+   ```sh
+   curl http://127.0.0.1:8787/health
+   ```
+
+3. Create a token. There is no `acl.toml` yet, so every token has full access and any name works. Keep the token, brain stores only its hash.
+
+   ```sh
+   export BRAIN_TOKEN=$(docker compose exec -T brain brain token add owner)
+   ```
+
+4. Add a note. The CLI in the container finds the running server by itself and sends the note through it.
+
+   ```sh
+   docker compose exec brain brain remember --name deploy-order --title "Deploy order" --body "Roll back the proxy first, then the app."
+   ```
+
+5. Search, over HTTP or with the CLI.
+
+   ```sh
+   curl -H "authorization: Bearer $BRAIN_TOKEN" "http://127.0.0.1:8787/api/search?q=rollback"
+   docker compose exec brain brain search "what do we roll back first"
+   ```
+
+6. Open http://127.0.0.1:8787/ui and paste the token.
+
+7. Connect an MCP client to `http://127.0.0.1:8787/mcp` with the header `Authorization: Bearer <token>`. For Claude Code:
+
+   ```sh
+   claude mcp add --transport http brain http://127.0.0.1:8787/mcp --header "Authorization: Bearer $BRAIN_TOKEN"
+   ```
+
+   To give agents a token with fewer grants, copy `acl.toml.example` to `acl.toml` in this folder and run `docker compose exec brain brain token add agents`. The server reads the new file with no restart, and from then on a token whose client it does not list opens nothing. See [Access](docs/site/content/docs/access.md). With brain installed on the host (see [Install and run](#install-and-run)), `brain setup` connects every installed agent and adds the hooks that load and save sessions.
+
+`docker compose down` stops brain and keeps the volume. `docker compose down -v` deletes it. Without the models, for example offline, brain still starts and search uses keywords only. A later start downloads them.
+
+On a host with an NVIDIA GPU and the NVIDIA Container Toolkit (amd64 only), add the GPU override. That image is about 3.5 GB larger, and brain uses the CPU when the GPU is busy or missing:
+
+```sh
+docker compose -f compose.yml -f compose.gpu.yml up -d --build
+```
+
+To build an image without Compose, from the repository root:
+
+```sh
+docker build --build-arg VARIANT=cpu -t brain:cpu .   # CPU only, amd64 and arm64, no CUDA libraries
+docker build -t brain:gpu .                           # the default: CUDA on amd64, CPU on other architectures
+```
+
+### On a server or VPS
 
 brain is meant to run on one machine that all your devices and agents reach. The simplest safe way is to put it on your tailnet: a Tailscale container sits next to brain and brain shares its network, so it publishes no port and the server answers nothing from the internet. Only your devices on the tailnet reach it, at `https://brain.<your-tailnet>.ts.net`, with HTTPS from `tailscale serve`. A request still needs one of brain's tokens, and every token has full access until you add an `acl.toml`.
 
@@ -261,6 +254,8 @@ docker compose exec brain brain token add owner
 Calc blocks convert currencies when `rates.json` sits in the data dir (`$BRAIN_DATA/data/rates.json` here). It is Frankfurter's `https://api.frankfurter.dev/v1/latest?base=USD` response. brain reads it and never fetches it, so refresh it with a timer. Without it, a conversion shows `rates not available`.
 
 On your laptop and on each machine that runs agents, install brain and run `brain setup`: it finds `https://brain.<your-tailnet>.ts.net` on the tailnet, asks whether to use it, since any device of a tailnet can take that name, and asks for a token. Open `https://brain.<your-tailnet>.ts.net/ui` and paste a token to log in to the web UI. A login proxy in front can set `Remote-User` instead, once its address is listed in `[ui] remote_user_proxies` in `brain.toml`. brain ignores the header from anyone else.
+
+Each release also pushes the server image to GHCR: `ghcr.io/gabrielkoerich/brain:<version>` with CUDA and `ghcr.io/gabrielkoerich/brain:<version>-cpu` for the CPU only.
 
 [Design](https://brain.gabrielkoerich.com/docs/design/) explains how brain is built and why.
 
