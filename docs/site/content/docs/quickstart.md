@@ -173,6 +173,8 @@ claude: set up
 codex: set up
 opencode: not installed
 pi: not installed
+grok: not installed
+cursor: not installed
 connected to https://brain.example.com as laptop
 ```
 

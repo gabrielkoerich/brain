@@ -101,7 +101,7 @@ enum Command {
     /// Connect this machine: find the server and log in when needed, check that it answers, then add
     /// brain to every installed agent. With an agent, only add brain to that agent's config
     Setup {
-        /// claude, codex, opencode or pi. Without one, every agent that is installed
+        /// claude, codex, opencode, pi, grok or cursor. Without one, every agent that is installed
         #[arg(value_parser = brain::client::setup::AGENTS)]
         agent: Option<String>,
         /// Home that holds the agent's config (default: $HOME)

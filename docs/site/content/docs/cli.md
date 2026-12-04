@@ -51,7 +51,7 @@ Writes are queued locally and sent in the background, so they never wait for the
 | Command | What it does | Example |
 |---|---|---|
 | `setup` | Connect this machine: find the server on the tailnet or take `--url`, read the token from stdin or the terminal unless the server asks this machine for none, check that the server takes it, save the login and add brain to every installed agent. On the server's own host it needs no token: it creates one for the client `agents` and saves it. It asks before it uses a found server whose name the tailnet does not vouch for, and `--yes` answers that for a script | `brain setup` |
-| `setup <agent>` | Add brain to one agent's MCP config: `claude`, `codex`, `opencode` or `pi`. For Claude Code it also adds the session hooks. It saves no login and checks nothing | `brain setup claude` |
+| `setup <agent>` | Add brain to one agent's MCP config: `claude`, `codex`, `opencode`, `pi`, `grok` or `cursor`. For Claude Code it also adds the session hooks. It saves no login and checks nothing | `brain setup claude` |
 | `mcp` | Bridge stdio MCP to the server, adding the current project. The agent's config runs this | `brain mcp --url https://brain.example.com` |
 | `collect` | Parse Claude Code, Codex, opencode and grok sessions and write redacted archives to `raw/`. `--install` runs it on a timer with launchd, on macOS | `brain collect --agent claude --limit 20` |
 | `save` | Send the spooled writes and sessions. With `--session`, push that session too and ask the server to distill it. `--hook` runs it as a Claude Code hook | `brain save` |
