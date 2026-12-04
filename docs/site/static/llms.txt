@@ -1,0 +1,19 @@
+# brain
+
+> A knowledge base that you and your coding agents share. One Rust binary, markdown files as the truth, hybrid search that works with no GPU.
+
+Agents reach brain through MCP, a CLI or HTTP. The source is at https://github.com/gabrielkoerich/brain.
+
+## Docs
+
+- [Quickstart](https://brain.gabrielkoerich.com/docs/quickstart/): Run brain on your Mac or Linux machine with three commands, or with Docker.
+- [Concepts](https://brain.gabrielkoerich.com/docs/concepts/): Where brain keeps what it knows, who may see it, and how search finds it.
+- [Configuration](https://brain.gabrielkoerich.com/docs/configuration/): Every key of brain.toml and acl.toml.
+- [Access](https://brain.gabrielkoerich.com/docs/access/): Tokens, grants, the web UI login and a login proxy.
+- [CLI reference](https://brain.gabrielkoerich.com/docs/cli/): Each brain subcommand, in one line, with an example.
+- [Query blocks](https://brain.gabrielkoerich.com/docs/query-blocks/): Live lists of notes and tasks inside a note.
+- [MCP](https://brain.gabrielkoerich.com/docs/mcp/): Connect your agents to brain, and the tools they get.
+- [HTTP API](https://brain.gabrielkoerich.com/docs/http-api/): The routes a client calls, with a curl example each.
+- [Operating it](https://brain.gabrielkoerich.com/docs/operating/): The data folder, backups, upgrades, health checks and what happens when the server is down.
+- [Evaluation](https://brain.gabrielkoerich.com/docs/evaluation/): What brain eval measures and how to run LoCoMo.
+- [Design](https://brain.gabrielkoerich.com/docs/design/): Why brain is built the way it is, and what each choice costs.
