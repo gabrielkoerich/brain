@@ -12,7 +12,7 @@ brain is open source under the MIT license. The embedding model and the reranker
 
 ## Where to start
 
-- [Quickstart](@/docs/quickstart.md) runs brain in Docker on your own machine in a few minutes.
+- [Quickstart](@/docs/quickstart.md) runs brain on your own machine with three commands, or with Docker.
 - [Concepts](@/docs/concepts.md) explains the vault, sources, scopes, notes and sessions, and what search does.
 - [MCP](@/docs/mcp.md) connects Claude Code, Codex, opencode and pi.
 
@@ -25,6 +25,7 @@ brain is open source under the MIT license. The embedding model and the reranker
 | [CLI](@/docs/cli.md) | Each `brain` subcommand with an example |
 | [MCP](@/docs/mcp.md) | Each tool an agent gets, with its arguments |
 | [HTTP API](@/docs/http-api.md) | The routes a client calls, with `curl` examples |
+| [Daily notes and capture](@/docs/capture.md) | Daily notes, and capture from the CLI, Raycast, a Shortcut or a bookmarklet |
 | [Operating it](@/docs/operating.md) | The data folder, backups, upgrades, `/health` and what happens when the server is down |
 | [Evaluation](@/docs/evaluation.md) | How brain measures its own search |
 | [Design](@/docs/design.md) | Why brain is built the way it is |

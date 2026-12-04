@@ -1,7 +1,7 @@
 +++
 title = "MCP"
 description = "Connect Claude Code, Codex, opencode and pi to brain, and the tools they get."
-weight = 7
+weight = 8
 +++
 
 brain serves MCP over HTTP at `/mcp`. An agent can talk to it there, or through `brain mcp`, a local bridge that `brain setup` installs.

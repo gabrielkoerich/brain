@@ -12,6 +12,7 @@ Agents reach brain through MCP, a CLI or HTTP. The source is at https://github.c
 - [Access](https://brain.gabrielkoerich.com/docs/access/): Tokens, grants, the web UI login and a login proxy.
 - [CLI reference](https://brain.gabrielkoerich.com/docs/cli/): Each brain subcommand, in one line, with an example.
 - [Query blocks](https://brain.gabrielkoerich.com/docs/query-blocks/): Live lists of notes and tasks inside a note.
+- [Daily notes and capture](https://brain.gabrielkoerich.com/docs/capture/): One note a day, and ways to send a line or a link to it from anywhere.
 - [MCP](https://brain.gabrielkoerich.com/docs/mcp/): Connect your agents to brain, and the tools they get.
 - [HTTP API](https://brain.gabrielkoerich.com/docs/http-api/): The routes a client calls, with a curl example each.
 - [Operating it](https://brain.gabrielkoerich.com/docs/operating/): The data folder, backups, upgrades, health checks and what happens when the server is down.

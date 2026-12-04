@@ -1,14 +1,29 @@
 +++
 title = "Operating it"
 description = "The data folder, backups, upgrades, health checks and what happens when the server is down."
-weight = 9
+weight = 10
 +++
 
 ## Where to run it
 
 brain is meant to run on one machine that all your devices and agents reach. It listens on `127.0.0.1:8787` by default, and has no TLS of its own. To reach it from other machines, put it behind something that adds HTTPS and limits who can connect, such as a private network or a reverse proxy, and keep brain's own tokens on.
 
-The repository's `examples/docker` folder runs brain beside a Tailscale container. brain shares that container's network and publishes no port, so only your devices on the tailnet reach it, over HTTPS from `tailscale serve`. The repository's README has the steps.
+The repository's `examples/docker` folder runs brain beside a Tailscale container. brain shares that container's network and publishes no port, so only your devices on the tailnet reach it, over HTTPS from `tailscale serve`. A request still needs one of brain's tokens.
+
+The folder holds `compose.yml` with both containers, `serve.json` for HTTPS, `.env.example` and a `brain.toml` with the container's paths. From that folder:
+
+```sh
+cp .env.example .env              # set TS_AUTHKEY, BRAIN_DATA and BRAIN_NOTES
+set -a; . ./.env; set +a
+mkdir -p "$BRAIN_DATA/data/vault" && sudo chown -R 1000:1000 "$BRAIN_DATA"
+docker compose run --rm brain models fetch
+docker compose up -d
+docker compose exec brain brain token add owner
+```
+
+It builds the default image, with CUDA on amd64. On a host with no GPU, set `build: { context: ../.., args: { VARIANT: cpu } }` in `compose.yml` for the smaller CPU image.
+
+Then install brain on each machine that runs agents and run `brain setup` there. It finds `https://brain.<your-tailnet>.ts.net` and asks for a token, see [Connect another machine](@/docs/quickstart.md#connect-another-machine). The web UI is at `https://brain.<your-tailnet>.ts.net/ui`.
 
 ## The data folder
 
