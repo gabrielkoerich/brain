@@ -10,6 +10,8 @@ zola serve --port 1111                        # serves it at http://127.0.0.1:11
 zola check --skip-external-links              # checks every internal link and anchor
 ```
 
+The `site` workflow builds and deploys it to GitHub Pages on a push to main that changes this folder.
+
 `zola serve` writes to `public/` too, so a `zola build` beside it overwrites what it serves. Stop one before you run the other.
 
 ## Layout
@@ -23,6 +25,7 @@ zola check --skip-external-links              # checks every internal link and a
 | `templates/docs-page.html`, `templates/docs-section.html` | The docs pages and the docs overview, both through `templates/partials/docs-layout.html` |
 | `static/css/` | `base.css` (colors, type, header), `landing.css` and `docs.css`. Plain CSS, no Sass |
 | `static/js/search.js` | The docs search, which reads `search_index.en.json` from this site |
+| `static/llms.txt` | The list of docs pages for agents, served at `/llms.txt`. Add a line when you add a page |
 
 ## Rules
 
