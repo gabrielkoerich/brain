@@ -1,0 +1,68 @@
+# Sample set for `brain eval --file`: pairs of an old statement and the new one that replaced it,
+# with a question only the new one answers. The run loads them into a fresh index
+
+[thresholds]
+newest_first = 0.8
+
+[[pairs]]
+question = "which Postgres version does the staging database run"
+old = "The staging database runs Postgres 14."
+new = "The staging database runs Postgres 16."
+
+[[pairs]]
+question = "on which weekday does the billing service deploy"
+old = "The billing service deploys on Friday afternoon."
+new = "The billing service deploys on Tuesday morning."
+days = 120
+
+[[pairs]]
+question = "what is the default timeout of the fetch helper"
+old = "The fetch helper has a default timeout of 30 seconds."
+new = "The fetch helper has a default timeout of 10 seconds."
+days = 7
+
+[[pairs]]
+question = "who reviews changes to the payments module"
+old = "Marta reviews changes to the payments module."
+new = "Changes to the payments module are reviewed by Tomas."
+days = 200
+
+[[pairs]]
+question = "where do the nightly backups go"
+old = "The nightly backups go to the office NAS."
+new = "The nightly backups go to an object storage bucket."
+days = 60
+
+[[pairs]]
+question = "which command formats the frontend code"
+old = "Format the frontend code with the command prettier."
+new = "Format the frontend code with the command biome."
+days = 45
+superseded = true
+
+[[pairs]]
+question = "which port does the metrics exporter listen on"
+old = "The metrics exporter listens on port 9100."
+new = "The metrics exporter listens on port 9464."
+kind = "session"
+
+[[pairs]]
+question = "which branch do the release tags come from"
+old = "The release tags come from the develop branch."
+new = "The release tags come from the main branch."
+kind = "session"
+days = 90
+
+[[pairs]]
+question = "how long does the session cookie last"
+old = "The session cookie lasts 30 days."
+new = "The session cookie lasts 12 hours."
+kind = "session"
+days = 7
+
+[[pairs]]
+question = "which queue carries the invoice emails"
+old = "The invoice emails are carried by the queue named mailer."
+new = "The invoice emails are carried by the queue named outbound."
+kind = "session"
+days = 3

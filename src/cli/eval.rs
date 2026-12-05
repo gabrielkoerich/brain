@@ -636,4 +636,8 @@ pub(crate) fn print_eval(outcome: &Outcome) {
             );
         }
     }
+
+    if let Some(newest) = &outcome.newest {
+        print!("{}", eval::newest::table(newest));
+    }
 }

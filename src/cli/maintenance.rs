@@ -8,7 +8,7 @@ use std::{fs, io, process};
 use anyhow::{Context, bail};
 use brain::config::Config;
 use brain::eval::copy::{self, Kind};
-use brain::eval::{self, EVAL_VECTOR_WAIT};
+use brain::eval::{self, EVAL_VECTOR_WAIT, Outcome};
 use brain::serve::http::{DayReq, DecayReq, EvalReq, ForgetSourceReq, RestoreReq};
 use brain::store::acl::Access;
 use brain::store::db::Writer;
@@ -387,19 +387,51 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
             file,
             json,
         } => {
-            // The eval measures the path the server runs, so it loads both models
-            let outcome = match maintenance(&config, Writer::open_embedding)? {
-                Maintenance::Local(writer) => eval::run_with(&config, &writer, &file)?,
-                Maintenance::Server { base, token } => {
-                    let queries = fs::read_to_string(&file)
-                        .with_context(|| format!("failed to read {}", file.display()))?;
-                    let req = EvalReq {
-                        name: file.display().to_string(),
-                        queries,
-                    };
-                    http::remote_admin(&base, &token, "eval", &req)?
+            let name = file.display().to_string();
+            let queries =
+                fs::read_to_string(&file).with_context(|| format!("failed to read {name}"))?;
+            let suite = eval::parse(&name, &queries)?;
+            // The pairs run on a fresh index of their own, beside a server too
+            let newest = if suite.pairs.is_empty() {
+                None
+            } else {
+                Some(eval::newest::run(&suite.pairs)?)
+            };
+            let mut outcome = if suite.cases.is_empty() && newest.is_some() {
+                Outcome {
+                    ran_at: clock::now_utc(),
+                    reports: Vec::new(),
+                    failures: Vec::new(),
+                    newest: None,
+                }
+            } else {
+                // The eval measures the path the server runs, so it loads both models
+                match maintenance(&config, Writer::open_embedding)? {
+                    Maintenance::Local(writer) => {
+                        eval::run_text(&config, &writer, &name, &queries)?
+                    }
+                    Maintenance::Server { base, token } => http::remote_admin(
+                        &base,
+                        &token,
+                        "eval",
+                        &EvalReq {
+                            name,
+                            queries: queries.clone(),
+                        },
+                    )?,
                 }
             };
+            if let Some(report) = newest {
+                outcome
+                    .failures
+                    .extend(eval::newest::check(&suite.thresholds, &report));
+                let entry =
+                    eval::newest::entry(&report, &eval::history::digest(queries.as_bytes()));
+                let path = eval::history::append(&config.data_dir, &entry)?;
+                eprintln!("history: {}", path.display());
+                outcome.newest = Some(report);
+            }
+
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
