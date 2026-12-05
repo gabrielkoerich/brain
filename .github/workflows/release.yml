@@ -371,8 +371,9 @@ jobs:
               exit 1
             fi
 
-            sed -i "s|URL_${key}|${base}/brain-${target}|" formula.rb
-            sed -i "s|SHA_${key}|${sum}|" formula.rb
+            # The closing quote, so URL_LINUX does not rewrite URL_LINUX_ARM
+            sed -i "s|URL_${key}\"|${base}/brain-${target}\"|" formula.rb
+            sed -i "s|SHA_${key}\"|${sum}\"|" formula.rb
           done
 
           if grep -q 'URL_\|SHA_\|"0.0.0"' formula.rb; then
