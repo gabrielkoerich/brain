@@ -1,6 +1,6 @@
 +++
 title = "MCP"
-description = "Connect Claude Code, Codex, opencode and pi to brain, and the tools they get."
+description = "Connect Claude Code, Codex, opencode, pi, Grok and Cursor to brain, and the tools they get."
 weight = 8
 +++
 
@@ -18,7 +18,7 @@ brain setup
 
 It finds the server on a tailnet or takes `--url`, reads the token unless the machine is on a [trusted network](@/docs/access.md#no-token-on-a-trusted-network), checks that the server takes it, saves the login to `~/.config/brain/credentials` and adds brain to every installed agent. [Connect another machine](@/docs/quickstart.md#connect-another-machine) has the steps and the output. `BRAIN_URL` and `BRAIN_TOKEN` win over the file when they are set.
 
-An agent counts as installed when the folder that holds its config exists (`~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.pi/agent`), or when `claude`, `codex` or `opencode` is on the `PATH`.
+An agent counts as installed when the folder that holds its config exists (`~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.pi/agent`, `~/.grok`, `~/.cursor`), or when `claude`, `codex`, `opencode`, `grok` or `cursor` is on the `PATH`.
 
 To add one agent, also one that is not installed yet, name it. This form saves no login and does not check the server, so log in first:
 
@@ -35,6 +35,8 @@ Setup adds an entry and leaves any entry already there as it is, so a second run
 | `codex` | The MCP server in `~/.codex/config.toml`, a `SessionStart` hook, two lines in `~/.codex/AGENTS.md` and the brain skill |
 | `opencode` | The MCP server in `opencode.json`, a plugin that adds the repo map at session start, two lines in its `AGENTS.md` and the brain skill |
 | `pi` | The MCP server in `~/.pi/agent/mcp.json`, an extension for the repo map, two lines in its `AGENTS.md` and the brain skill |
+| `grok` | The MCP server in `~/.grok/config.toml`, one line in `~/.grok/rules/brain.md` and the brain skill. Grok adds no hook output to a session, so it gets no context and no repo map at the start |
+| `cursor` | The MCP server in `~/.cursor/mcp.json` and the brain skill. Cursor keeps user rules in its settings, so setup adds no line |
 
 The MCP entry runs `brain mcp`, the bridge. It does six things a direct connection does not:
 

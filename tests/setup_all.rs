@@ -207,7 +207,7 @@ fn setup_logs_in_checks_the_server_and_sets_up_the_installed_agents() {
     assert_eq!(
         stdout(&out),
         format!(
-            "claude: set up\ncodex: set up\nopencode: not installed\npi: not installed\nconnected to {} as agent\n",
+            "claude: set up\ncodex: set up\nopencode: not installed\npi: not installed\ngrok: not installed\ncursor: not installed\nconnected to {} as agent\n",
             tree.base
         )
     );
@@ -244,7 +244,7 @@ fn setup_logs_in_checks_the_server_and_sets_up_the_installed_agents() {
     assert_eq!(
         stdout(&again),
         format!(
-            "claude: already set up\ncodex: already set up\nopencode: not installed\npi: not installed\nconnected to {} as agent\n",
+            "claude: already set up\ncodex: already set up\nopencode: not installed\npi: not installed\ngrok: not installed\ncursor: not installed\nconnected to {} as agent\n",
             tree.base
         )
     );
@@ -357,7 +357,7 @@ fn one_agent_that_fails_is_reported_and_the_others_are_still_set_up() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "{text}");
+    assert_eq!(lines.len(), 7, "{text}");
     assert_eq!(lines[0], "claude: set up");
     assert_eq!(lines[1], "codex: not installed");
     assert!(
@@ -365,7 +365,9 @@ fn one_agent_that_fails_is_reported_and_the_others_are_still_set_up() {
         "{text}"
     );
     assert_eq!(lines[3], "pi: set up");
-    assert_eq!(lines[4], format!("connected to {} as agent", tree.base));
+    assert_eq!(lines[4], "grok: not installed");
+    assert_eq!(lines[5], "cursor: not installed");
+    assert_eq!(lines[6], format!("connected to {} as agent", tree.base));
     assert!(stderr(&out).contains("setup failed for opencode"));
     assert_eq!(
         fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
@@ -428,7 +430,7 @@ fn on_a_trusted_network_setup_asks_for_nothing_and_saves_a_login_with_no_token()
     assert_eq!(
         stdout(&out),
         format!(
-            "claude: set up\ncodex: not installed\nopencode: not installed\npi: not installed\nconnected to {} as net:127.0.0.1\n",
+            "claude: set up\ncodex: not installed\nopencode: not installed\npi: not installed\ngrok: not installed\ncursor: not installed\nconnected to {} as net:127.0.0.1\n",
             tree.base
         )
     );
@@ -456,7 +458,7 @@ fn on_a_trusted_network_setup_asks_for_nothing_and_saves_a_login_with_no_token()
         assert_eq!(
             stdout(&again),
             format!(
-                "claude: already set up\ncodex: not installed\nopencode: not installed\npi: not installed\nconnected to {} as net:127.0.0.1\n",
+                "claude: already set up\ncodex: not installed\nopencode: not installed\npi: not installed\ngrok: not installed\ncursor: not installed\nconnected to {} as net:127.0.0.1\n",
                 tree.base
             )
         );
@@ -586,7 +588,7 @@ fn on_the_servers_own_host_setup_uses_the_server_beside_it_and_saves_a_token_for
     assert_eq!(
         stdout(&out),
         format!(
-            "claude: set up\ncodex: not installed\nopencode: not installed\npi: not installed\nconnected to {} as agents\n",
+            "claude: set up\ncodex: not installed\nopencode: not installed\npi: not installed\ngrok: not installed\ncursor: not installed\nconnected to {} as agents\n",
             tree.base
         )
     );

@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::client::discover::on_path;
 use crate::vault::session;
 
-pub const AGENTS: [&str; 4] = ["claude", "codex", "opencode", "pi"];
+pub const AGENTS: [&str; 6] = ["claude", "codex", "opencode", "pi", "grok", "cursor"];
 
 /// The one request that tells a wrong address from a wrong token, bounded for a person who waits
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,7 +77,7 @@ pub fn setup(agent: &str, home: &Path) -> Result<Vec<Change>> {
             skill(&home.join(".claude/skills/brain/SKILL.md"))?,
         ]),
         "codex" => Ok(vec![
-            codex(&home.join(".codex/config.toml"))?,
+            mcp_toml(&home.join(".codex/config.toml"))?,
             claude_hook(
                 &home.join(".codex/hooks.json"),
                 "SessionStart",
@@ -119,6 +119,22 @@ pub fn setup(agent: &str, home: &Path) -> Result<Vec<Change>> {
             code_instruction(&home.join(".pi/agent/AGENTS.md"))?,
             skill(&home.join(".pi/agent/skills/brain/SKILL.md"))?,
         ]),
+        // grok adds no hook output to a session, so it gets no repo map and no line about one
+        "grok" => Ok(vec![
+            mcp_toml(&home.join(".grok/config.toml"))?,
+            instruction(&home.join(".grok/rules/brain.md"))?,
+            skill(&home.join(".grok/skills/brain/SKILL.md"))?,
+        ]),
+        // The editor keeps user rules in its settings, so there is no file for the instruction line
+        "cursor" => Ok(vec![
+            json_entry(
+                &home.join(".cursor/mcp.json"),
+                &["mcpServers"],
+                "MCP server",
+                json!({"command": "brain", "args": ["mcp"]}),
+            )?,
+            skill(&home.join(".cursor/skills/brain/SKILL.md"))?,
+        ]),
         other => bail!(
             "unknown agent {other}, expected one of {}",
             AGENTS.join(", ")
@@ -137,6 +153,8 @@ pub fn installed(agent: &str, home: &Path, path: Option<&OsStr>) -> bool {
         "codex" => (".codex", Some("codex")),
         "opencode" => (".config/opencode", Some("opencode")),
         "pi" => (".pi/agent", None),
+        "grok" => (".grok", Some("grok")),
+        "cursor" => (".cursor", Some("cursor")),
         _ => return false,
     };
     home.join(folder).is_dir() || binary.is_some_and(|name| on_path(name, path).is_some())
@@ -400,7 +418,8 @@ fn file(path: &Path, what: &'static str, text: &str) -> Result<Change> {
     })
 }
 
-fn codex(path: &Path) -> Result<Change> {
+/// Codex and grok keep MCP servers in the same TOML table
+fn mcp_toml(path: &Path) -> Result<Change> {
     let what = "MCP server";
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -522,13 +541,22 @@ mod tests {
         assert!(installed("claude", home.path(), path));
         assert!(installed("codex", home.path(), path));
         assert!(installed("opencode", home.path(), path));
+        assert!(installed("grok", home.path(), path));
+        assert!(installed("cursor", home.path(), path));
         assert!(
             !installed("pi", home.path(), path),
             "a program named pi is not the agent"
         );
         assert!(!installed("claude", home.path(), None));
 
-        for folder in [".claude", ".codex", ".config/opencode", ".pi/agent"] {
+        for folder in [
+            ".claude",
+            ".codex",
+            ".config/opencode",
+            ".pi/agent",
+            ".grok",
+            ".cursor",
+        ] {
             fs::create_dir_all(home.path().join(folder)).unwrap();
         }
         for agent in AGENTS {
@@ -682,6 +710,8 @@ mod tests {
             ("codex", ".agents/skills/brain/SKILL.md"),
             ("opencode", ".config/opencode/skills/brain/SKILL.md"),
             ("pi", ".pi/agent/skills/brain/SKILL.md"),
+            ("grok", ".grok/skills/brain/SKILL.md"),
+            ("cursor", ".cursor/skills/brain/SKILL.md"),
         ] {
             setup(agent, home.path()).unwrap();
             assert_eq!(fs::read_to_string(home.path().join(file)).unwrap(), SKILL);
@@ -740,6 +770,28 @@ mod tests {
         assert_eq!(opencode["mcp"]["brain"]["command"][1], "mcp");
         let pi = json_at(&home.path().join(".pi/agent/mcp.json"));
         assert_eq!(pi["mcpServers"]["brain"]["command"], "brain");
+    }
+
+    #[test]
+    fn grok_and_cursor_get_the_server_in_their_own_files() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".grok/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "[ui]\nyolo = false\n").unwrap();
+        setup("grok", home.path()).unwrap();
+        setup("cursor", home.path()).unwrap();
+
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.starts_with("[ui]\nyolo = false\n"), "{text}");
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(doc["mcp_servers"]["brain"]["args"][0].as_str(), Some("mcp"));
+        let rules = fs::read_to_string(home.path().join(".grok/rules/brain.md")).unwrap();
+        assert_eq!(rules, format!("{HANDOFF_LINE}\n"));
+        assert!(!rules.contains(CODE_LINE));
+
+        let cursor = json_at(&home.path().join(".cursor/mcp.json"));
+        assert_eq!(cursor["mcpServers"]["brain"]["command"], "brain");
+        assert_eq!(cursor["mcpServers"]["brain"]["args"][0], "mcp");
     }
 
     #[test]

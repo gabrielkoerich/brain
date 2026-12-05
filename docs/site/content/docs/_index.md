@@ -14,7 +14,7 @@ brain is open source under the MIT license. The embedding model and the reranker
 
 - [Quickstart](@/docs/quickstart.md) runs brain on your own machine with three commands, or with Docker.
 - [Concepts](@/docs/concepts.md) explains the vault, sources, scopes, notes and sessions, and what search does.
-- [MCP](@/docs/mcp.md) connects Claude Code, Codex, opencode and pi.
+- [MCP](@/docs/mcp.md) connects Claude Code, Codex, opencode, pi, Grok and Cursor.
 
 ## Reference
 
