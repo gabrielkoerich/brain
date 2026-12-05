@@ -72,6 +72,12 @@ claude mcp add --transport http brain https://brain.example.com/mcp \
 
 A direct connection gets the same tools without the `code_*` ones. It does not spool writes or add the project.
 
+## Registry listing
+
+brain's entry in the [official MCP registry](https://registry.modelcontextprotocol.io) is `io.github.gabrielkoerich/brain`, and `server.json` at the repo root holds it, in the registry's schema of 2025-12-11. It names one `oci` package, the server image `ghcr.io/gabrielkoerich/brain`, which a client runs with Docker and reaches at `http://127.0.0.1:8787/mcp` with a bearer token. `docker exec <container> brain token add owner` prints the token.
+
+The registry accepts an image only when its `io.modelcontextprotocol.server.name` label holds the same name, and the `Dockerfile` sets it. The committed file holds version `0.0.0`, and each release writes its version and image tag into it before it builds the image. `tests/mcp_registry.rs` validates the file against a copy of the schema in `tests/fixtures/mcp-registry` and fails when the label and the name differ. A schema change means a new copy of the schema there.
+
 ## Stability
 
 The core tools are stable from v1: `search`, `get`, `related`, `context`, `remember`, `edit`, `forget`, `handoff` and `since`. Their names, their required arguments and the meaning of their fields do not change. A release may add optional arguments and fields. Every server lists them, under the token's grants.
