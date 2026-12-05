@@ -90,6 +90,8 @@ USER 1000:1000
 ENV HOME=/srv/data/brain
 ENV BRAIN_CONFIG=/etc/brain/brain.toml
 WORKDIR /srv/data/brain
+# The MCP registry checks that this label names the image's server.json entry
+LABEL io.modelcontextprotocol.server.name="io.github.gabrielkoerich/brain"
 ENTRYPOINT ["brain"]
 # No acl.toml in the image: every valid token has full access until one is mounted at /etc/brain/acl.toml
 CMD ["--config", "/etc/brain/brain.toml", "serve", "--listen", "0.0.0.0:8787"]

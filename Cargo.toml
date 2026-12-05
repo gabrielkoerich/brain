@@ -61,6 +61,8 @@ sandbox-jail = "0.4.0"
 # Run the editor's calc module in a test and check its gzip size
 wasmi = { version = "2", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
 flate2 = "1"
+# Validate server.json against the MCP registry schema
+jsonschema = { version = "0.63.2", default-features = false }
 
 # Fix a lint rather than silence it. Silence one only with #[expect(lint, reason = "...")] on the narrowest item
 [lints.rust]

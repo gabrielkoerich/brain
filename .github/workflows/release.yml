@@ -217,6 +217,7 @@ jobs:
           persist-credentials: false
 
       # The Dockerfile copies Cargo.toml and Cargo.lock from the context, so the stamp reaches the image
+      # server.json names the image this run pushes, for the MCP registry
       - name: Stamp the version
         env:
           VERSION: ${{ needs.check-release.outputs.version }}
@@ -224,6 +225,10 @@ jobs:
           export V="${VERSION#v}"
           perl -0pi -e 's/^version = .*$/version = "$ENV{V}"/m' Cargo.toml
           perl -0pi -e 's/^(name = "brain"\n)version = .*$/$1version = "$ENV{V}"/m' Cargo.lock
+          jq --arg v "$V" --arg image "ghcr.io/${GITHUB_REPOSITORY}:${VERSION}" \
+            '.version = $v | .packages[0].identifier = $image' server.json > server.json.tmp
+          mv server.json.tmp server.json
+          cat server.json
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
