@@ -1,7 +1,7 @@
 +++
 title = "HTTP API"
 description = "The routes a client calls, with a curl example each."
-weight = 8
+weight = 9
 +++
 
 ## Versions

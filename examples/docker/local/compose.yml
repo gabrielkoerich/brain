@@ -1,4 +1,4 @@
-# brain on the CPU, on this machine only. The README's quickstart walks through it.
+# brain on the CPU, on this machine only. The docs quickstart walks through it.
 # For a GPU host add compose.gpu.yml, see that file
 name: brain
 services:

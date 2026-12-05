@@ -1,0 +1,46 @@
+name: site
+# Builds the site in docs/site and deploys it to GitHub Pages on a push to main that changes it
+on:
+  push:
+    branches: [main]
+    paths: [docs/site/**, .github/workflows/site.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, and a running one finishes
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ZOLA: 0.23.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zola
+        run: curl -fsSL "https://github.com/getzola/zola/releases/download/v$ZOLA/zola-v$ZOLA-x86_64-unknown-linux-gnu.tar.gz" | sudo tar -xzf - -C /usr/local/bin
+      - name: Build and check
+        working-directory: docs/site
+        run: zola build && zola check --skip-external-links
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/site/public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

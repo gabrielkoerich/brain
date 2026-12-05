@@ -1,4 +1,4 @@
-# brain on your tailnet, see README.md. Copy .env.example to .env, then follow the steps there.
+# brain on your tailnet. Copy .env.example to .env, then follow the steps in the docs, under Operating it.
 # brain shares the tailscale container's network, so no port is published
 name: brain
 services:
