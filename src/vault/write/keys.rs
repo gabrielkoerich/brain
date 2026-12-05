@@ -27,43 +27,52 @@ pub struct Key {
 impl Key {
     /// True when an earlier write holds the key, so this one must not run
     pub fn taken(&self, index: &rusqlite::Connection) -> Result<bool> {
-        Ok(index
-            .query_row(
-                "SELECT 1 FROM idempotency WHERE key = ?1
-                 AND NOT (?2 AND result = '' AND created < datetime('now', ?3))",
-                params![self.id, self.retake, CLAIM_LOST],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        Ok(sqlite::run_schema(|| {
+            index
+                .query_row(
+                    "SELECT 1 FROM idempotency WHERE key = ?1
+                     AND NOT (?2 AND result = '' AND created < datetime('now', ?3))",
+                    params![self.id, self.retake, CLAIM_LOST],
+                    |_| Ok(()),
+                )
+                .optional()
+        })?
+        .is_some())
     }
 
     /// Stores the key with no result yet and the change it guards, committed before the file changes
     pub fn claim(&self, index: &rusqlite::Connection, change: &Claimed) -> Result<()> {
         if self.retake {
-            index.execute(
-                "DELETE FROM idempotency WHERE key = ?1 AND result = '' AND created < datetime('now', ?2)",
-                params![self.id, CLAIM_LOST],
-            )?;
+            sqlite::run_schema(|| {
+                index.execute(
+                    "DELETE FROM idempotency WHERE key = ?1 AND result = '' AND created < datetime('now', ?2)",
+                    params![self.id, CLAIM_LOST],
+                )
+            })?;
         }
 
         if self.taken(index)? {
             return Err(Replayed.into());
         }
 
-        index.execute(
-            "INSERT INTO idempotency (key, kind, result, created, claim) VALUES (?1, ?2, '', datetime('now'), ?3)",
-            params![self.id, self.kind, serde_json::to_string(change)?],
-        )?;
+        let body = serde_json::to_string(change)?;
+        sqlite::run_schema(|| {
+            index.execute(
+                "INSERT INTO idempotency (key, kind, result, created, claim) VALUES (?1, ?2, '', datetime('now'), ?3)",
+                params![self.id, self.kind, &body],
+            )
+        })?;
         Ok(())
     }
 
     /// Frees the claim of a write that failed before it changed a file, so a retry runs it
     pub fn release(&self, index: &rusqlite::Connection) {
-        if let Err(err) = index.execute(
-            "DELETE FROM idempotency WHERE key = ?1 AND result = ''",
-            [&self.id],
-        ) {
+        if let Err(err) = sqlite::run_schema(|| {
+            index.execute(
+                "DELETE FROM idempotency WHERE key = ?1 AND result = ''",
+                [&self.id],
+            )
+        }) {
             eprintln!("release idempotency key: {err:#}");
         }
     }
@@ -259,13 +268,14 @@ fn settled(config: &Config, key: &Key) -> Result<Settled> {
     let deadline = Instant::now() + PENDING_WAIT;
     let conn = sqlite::open_reader(&config.index_db())?;
     loop {
-        let row: Option<(String, String, bool, String)> = conn
-            .query_row(
+        let row: Option<(String, String, bool, String)> = sqlite::run_schema(|| {
+            conn.query_row(
                 "SELECT kind, result, created < datetime('now', ?2), claim FROM idempotency WHERE key = ?1",
                 params![key.id, CLAIM_LOST],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
-            .optional()?;
+            .optional()
+        })?;
         match row {
             None => return Ok(Settled::Free),
             Some((kind, ..)) if kind != key.kind => {
@@ -349,8 +359,12 @@ pub(super) fn store_key(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
-    use super::once;
+    use rusqlite::Connection;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    use super::{Claimed, Key, once};
     use crate::store::acl::Access;
     use crate::store::sqlite;
     use crate::vault::write::files::file_of;
@@ -432,5 +446,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(events, 1);
+    }
+
+    /// Past SQLite's own 50 reprepares the step returns `SQLITE_SCHEMA`, which the claim prepares again after
+    #[test]
+    fn a_claim_succeeds_when_the_schema_changes_between_prepare_and_step() {
+        let tree = Tree::new();
+        let mut conn = Connection::open(tree.config.index_db()).unwrap();
+        let other = Connection::open(tree.config.index_db()).unwrap();
+        let mut bumps = 0;
+        // Each compile of the claim's insert changes the schema before its step checks it
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Insert {
+                table_name: "idempotency",
+            } = ctx.action
+                && bumps < 60
+            {
+                bumps += 1;
+                other
+                    .execute_batch(&format!("CREATE TABLE schema_bump_{bumps} (x)"))
+                    .unwrap();
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        let key = Key {
+            id: "schema-claim".into(),
+            kind: "task_add".into(),
+            retake: false,
+        };
+        let claimed = Claimed::new(Path::new("a.md"), None, b"hello\n");
+        key.claim(&conn, &claimed).unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM idempotency WHERE key = 'schema-claim' AND result = ''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }

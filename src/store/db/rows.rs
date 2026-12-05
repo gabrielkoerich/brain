@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::{Checkpoint, Chunk, Doc, Link, Upsert};
-use crate::store::sqlite::{MIGRATIONS, open_reader};
+use crate::store::sqlite::{MIGRATIONS, open_reader, run_schema};
 use crate::store::tasks::{self, Tasks};
 use crate::text::props;
 
@@ -391,12 +391,14 @@ pub(super) fn set_checkpoint(
 }
 
 pub(super) fn get_key(conn: &Connection, key: &str) -> Result<Option<(String, String)>> {
-    conn.query_row(
-        "SELECT kind, result FROM idempotency WHERE key = ?1",
-        [key],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .optional()
+    run_schema(|| {
+        conn.query_row(
+            "SELECT kind, result FROM idempotency WHERE key = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    })
     .map_err(Into::into)
 }
 
@@ -410,22 +412,26 @@ pub(super) const PRUNE_EVERY: Duration = Duration::from_secs(60);
 /// at most once per `PRUNE_EVERY`, never inside a write
 pub(crate) fn prune_keys(conn: &Connection) -> Result<()> {
     // Filtered before the limit, so abandoned claims at the head never hide the settled keys behind them
-    conn.execute(
-        "DELETE FROM idempotency WHERE rowid IN (SELECT rowid FROM idempotency
-         WHERE result != '' AND created < datetime('now', ?1) ORDER BY rowid LIMIT 100)",
-        [KEY_KEPT],
-    )?;
+    run_schema(|| {
+        conn.execute(
+            "DELETE FROM idempotency WHERE rowid IN (SELECT rowid FROM idempotency
+             WHERE result != '' AND created < datetime('now', ?1) ORDER BY rowid LIMIT 100)",
+            [KEY_KEPT],
+        )
+    })?;
     Ok(())
 }
 
 // A claim from the write's own job holds an empty result, and the result fills it in after
 pub(super) fn put_key(conn: &Connection, key: &str, kind: &str, result: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO idempotency (key, kind, result, created) VALUES (?1, ?2, ?3, datetime('now'))
-         ON CONFLICT (key) DO UPDATE SET result = excluded.result, claim = ''
-         WHERE idempotency.result = '' AND idempotency.kind = excluded.kind",
-        rusqlite::params![key, kind, result],
-    )?;
+    run_schema(|| {
+        conn.execute(
+            "INSERT INTO idempotency (key, kind, result, created) VALUES (?1, ?2, ?3, datetime('now'))
+             ON CONFLICT (key) DO UPDATE SET result = excluded.result, claim = ''
+             WHERE idempotency.result = '' AND idempotency.kind = excluded.kind",
+            rusqlite::params![key, kind, result],
+        )
+    })?;
     Ok(())
 }
 

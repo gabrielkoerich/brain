@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 #[cfg(test)]
 use rusqlite::ffi;
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::config::Config;
 use crate::store::acl::{Access, AclDeny};
@@ -146,6 +146,24 @@ pub fn open_reader(path: &Path) -> Result<Connection> {
         },
     )?;
     Ok(conn)
+}
+
+/// How many times a statement prepares again after `SQLITE_SCHEMA`
+const SCHEMA_TRIES: u8 = 8;
+
+pub(crate) fn schema_changed(err: &rusqlite::Error) -> bool {
+    err.sqlite_error_code() == Some(ErrorCode::SchemaChanged)
+}
+
+/// Runs `op` again when SQLite returns `SQLITE_SCHEMA`
+pub(crate) fn run_schema<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let mut left = SCHEMA_TRIES;
+    loop {
+        match op() {
+            Err(err) if left > 1 && schema_changed(&err) => left -= 1,
+            other => return other,
+        }
+    }
 }
 
 /// Lowercase with the accents of the Latin-1 letters removed, as the `remove_diacritics` of the
