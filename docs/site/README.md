@@ -10,7 +10,7 @@ zola serve --port 1111                        # serves it at http://127.0.0.1:11
 zola check --skip-external-links              # checks every internal link and anchor
 ```
 
-The `site` workflow builds and deploys it to GitHub Pages on a push to main that changes this folder.
+The `site` workflow builds and deploys it to GitHub Pages on a push to main that changes this folder. It then purges the site's pages from the Cloudflare cache, which needs the `CF_API_TOKEN` secret.
 
 `zola serve` writes to `public/` too, so a `zola build` beside it overwrites what it serves. Stop one before you run the other.
 
