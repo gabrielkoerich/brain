@@ -38,8 +38,7 @@ Every change must keep these.
 
 ## Tests and commits
 
-- The `linux` workflow on GitHub Actions checks every pull request. It runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run --profile ci` and `cargo test --doc` on every pull request.
-- Run the same commands before you push. The `use_in_fn` lint also needs `cargo dylint --all -- --all-targets`, and the site needs `zola build` and `zola check` in `docs/site`.
-- [shipcheck](https://shipcheck.run) runs all of these locally from `shipcheck.toml`, each check in its own clone of the tree: `shipcheck run`, then `shipcheck commit -m "<subject>"` to commit exactly the tree that passed. It is optional.
+- The `linux` workflow on GitHub Actions checks every pull request in four jobs. `linux` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run --profile ci` and `cargo test --doc`. `dylint` runs the `use_in_fn` lint with `cargo dylint --all -- --all-targets`. `gitleaks` scans the files for secrets. `site` runs `zola build` and `zola check` in `docs/site`.
+- Run the same commands before you push.
 - Work in small steps, one change per commit. Delete scratch files before you commit.
-- Never edit `.github/workflows/` or `shipcheck.toml` to get a pass.
+- Never edit `.github/workflows/` to get a pass.

@@ -1,5 +1,5 @@
 name: linux
-# On every push to main and every pull request, and before each release. shipcheck runs the same job locally through act
+# On every push to main and every pull request, and before each release
 on:
   push:
     branches: [main]
@@ -29,3 +29,48 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo nextest run --profile ci && cargo test --doc
+
+  # The use_in_fn lint from Cargo.toml [workspace.metadata.dylint], built on the nightly the lint pins
+  dylint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DYLINT_VERSION: 6.3.2
+      DYLINT_RUSTFLAGS: "-D warnings"
+      RUSTUP_AUTO_INSTALL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-dylint@${{ env.DYLINT_VERSION }},dylint-link@${{ env.DYLINT_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.dylint_drivers
+          key: dylint-drivers-${{ env.DYLINT_VERSION }}-${{ hashFiles('Cargo.toml') }}
+      - run: cargo dylint --all -- --all-targets
+
+  # Scans the files of the commit, as a push would carry them
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS: 8.30.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gitleaks
+        run: curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS/gitleaks_${GITLEAKS}_linux_x64.tar.gz" | sudo tar -xzf - -C /usr/local/bin gitleaks
+      - run: d=$(mktemp -d) && git archive HEAD | tar -x -C "$d" && gitleaks dir --redact --no-banner "$d"
+
+  # The docs site builds with no warning and has no broken internal link or anchor
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ZOLA: 0.23.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zola
+        run: curl -fsSL "https://github.com/getzola/zola/releases/download/v$ZOLA/zola-v$ZOLA-x86_64-unknown-linux-gnu.tar.gz" | sudo tar -xzf - -C /usr/local/bin
+      - working-directory: docs/site
+        run: zola build && zola check --skip-external-links
