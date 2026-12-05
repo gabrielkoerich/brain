@@ -6,7 +6,7 @@ A knowledge base that you and your coding agents share. Your agents read and wri
 
 ## Install and run
 
-On a Mac with Apple Silicon or a Linux x86_64 machine:
+On a Mac with Apple Silicon or a Linux machine (x86_64 or arm64):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh

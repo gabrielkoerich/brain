@@ -15,9 +15,14 @@ class Brain < Formula
   end
 
   on_linux do
-    depends_on arch: :x86_64
-    url "URL_LINUX"
-    sha256 "SHA_LINUX"
+    on_intel do
+      url "URL_LINUX"
+      sha256 "SHA_LINUX"
+    end
+    on_arm do
+      url "URL_LINUX_ARM"
+      sha256 "SHA_LINUX_ARM"
+    end
   end
 
   head do
