@@ -14,17 +14,48 @@ use serde_json::Value;
 /// plugin that runs the hook may leave stdin open and write nothing
 pub const HOOK_INPUT_WAIT: Duration = Duration::from_millis(200);
 
+/// What a `SessionStart` hook's JSON names: the session that is starting, and whether this start
+/// follows a compaction
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookStart {
+    pub session: Option<String>,
+    pub compact: bool,
+}
+
 /// The `session_id` of a hook's JSON, None for bad input or an empty id
 pub fn session_of(input: &str) -> Option<String> {
-    let input: Value = serde_json::from_str(input).ok()?;
-    let session = input["session_id"].as_str().filter(|id| !id.is_empty())?;
-    Some(session.to_string())
+    start_of(input).session
+}
+
+/// The session and `source` of a `SessionStart` hook's JSON
+pub fn start_of(input: &str) -> HookStart {
+    let Ok(input) = serde_json::from_str::<Value>(input) else {
+        return HookStart::default();
+    };
+    let session = input["session_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let compact = input["source"].as_str() == Some("compact");
+    HookStart { session, compact }
+}
+
+/// The line a compact `SessionStart` adds, so the agent can search the turns it just lost
+pub fn compact_line(session: &str) -> String {
+    format!(
+        "This session's full transcript is in brain as {session}. Search it with source: \"sessions\"."
+    )
 }
 
 /// The session a `SessionStart` hook starts, read from its JSON on stdin within `wait`
 pub fn starting_session(wait: Duration) -> Option<String> {
+    starting_hook(wait).session
+}
+
+/// The `SessionStart` hook's JSON on stdin within `wait`
+pub fn starting_hook(wait: Duration) -> HookStart {
     if io::stdin().is_terminal() {
-        return None;
+        return HookStart::default();
     }
 
     let (send, receive) = mpsc::channel();
@@ -35,7 +66,7 @@ pub fn starting_session(wait: Duration) -> Option<String> {
             let _ = send.send(input);
         }
     });
-    session_of(&receive.recv_timeout(wait).ok()?)
+    start_of(&receive.recv_timeout(wait).ok().unwrap_or_default())
 }
 
 /// Where the spool, the tool list and the logs live. None when no home is known
@@ -185,9 +216,34 @@ mod tests {
             "source": "startup",
         })
         .to_string();
+        assert_eq!(
+            start_of(&input),
+            HookStart {
+                session: Some("s3".into()),
+                compact: false,
+            }
+        );
         assert_eq!(session_of(&input).as_deref(), Some("s3"));
         assert_eq!(session_of("{\"session_id\": \"\"}"), None);
         assert_eq!(session_of(""), None);
+        assert_eq!(start_of(""), HookStart::default());
+    }
+
+    #[test]
+    fn a_compact_start_names_the_session_to_search() {
+        let input = serde_json::json!({
+            "session_id": "abc-123",
+            "hook_event_name": "SessionStart",
+            "source": "compact",
+        })
+        .to_string();
+        let start = start_of(&input);
+        assert_eq!(start.session.as_deref(), Some("abc-123"));
+        assert!(start.compact, "{start:?}");
+        let line = compact_line("abc-123");
+        assert!(line.contains("abc-123"), "{line}");
+        assert!(line.contains(r#"source: "sessions""#), "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
     }
 
     #[test]

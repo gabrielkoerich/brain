@@ -772,12 +772,16 @@ fn main() -> anyhow::Result<()> {
             codex,
             session,
         } => {
-            let session = session.or_else(|| hook::starting_session(hook::HOOK_INPUT_WAIT));
+            let parsed = hook::starting_hook(hook::HOOK_INPUT_WAIT);
+            let start = hook::HookStart {
+                session: session.or(parsed.session),
+                compact: parsed.compact,
+            };
             context_hook(
                 &config,
                 project,
                 cwd.as_deref(),
-                session.as_deref(),
+                &start,
                 if json { Output::Json } else { Output::Text },
                 if codex {
                     HookFormat::Codex
