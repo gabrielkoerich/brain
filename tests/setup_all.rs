@@ -3,15 +3,17 @@ use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Instant;
+use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use brain::client::discover::{self, PROBE_CAP};
 use brain::client::setup::AGENTS_LINE;
 use brain::serve::http::{self, Server};
 use brain::store::db::Writer;
-use brain::testing::NO_WAIT;
+use brain::testing::{BLOCKED, NO_WAIT, warm_up};
 use brain::{config, serve::token, upkeep::ingest};
 
 /// A running server with one client, `agent`, and its `brain.toml` on disk
@@ -174,6 +176,35 @@ impl Machine {
             }
         }
         files
+    }
+}
+
+/// A TCP port that accepts and never answers, until the guard drops
+struct Silent {
+    addr: String,
+    _stop: Sender<()>,
+}
+
+impl Silent {
+    fn bind() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (stop, stopped) = mpsc::channel();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            let deadline = Instant::now() + BLOCKED;
+            while matches!(stopped.try_recv(), Err(TryRecvError::Empty))
+                && Instant::now() < deadline
+            {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                held.push(stream);
+            }
+        });
+        Self { addr, _stop: stop }
     }
 }
 
@@ -540,13 +571,19 @@ fn a_saved_login_with_no_token_is_reported_once_the_server_asks_for_one() {
 
 #[test]
 fn tailnet_devices_that_do_not_answer_end_the_search_within_the_bound() {
+    let silent = Silent::bind();
+    let other = Silent::bind();
     let machine = Machine::new();
-    // 192.0.2.0/24 is reserved for documentation and `.invalid` never resolves, so nothing answers
+    // Local listeners that never answer, so this machine's Tailscale, DNS and network are not probed
     machine.tailscale(
-        r#"{"Self":{"DNSName":"192.0.2.1.","Online":true},"Peer":{"nodekey:a":{"DNSName":"192.0.2.2.","Online":true}}}"#,
-        r#"{"SplitDNSRoutes":{"home.invalid.":[{"Addr":"192.0.2.3"}]},"SearchDomains":["lan.invalid"]}"#,
+        &format!(
+            r#"{{"Self":{{"DNSName":"{}.","Online":true}},"Peer":{{"nodekey:a":{{"DNSName":"{}.","Online":true}}}}}}"#,
+            silent.addr, other.addr
+        ),
+        "{}",
     );
 
+    warm_up(Path::new(env!("CARGO_BIN_EXE_brain")));
     let start = Instant::now();
     let out = machine.brain(&["setup"], None);
     assert!(
