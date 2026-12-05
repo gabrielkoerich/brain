@@ -445,7 +445,8 @@ fn print_hits(hits: &[Hit]) {
     }
 
     for hit in hits {
-        println!("{}  {:.4}  {}", hit.id, hit.score, hit.path);
+        let line = hit.line.map(|line| format!(":{line}")).unwrap_or_default();
+        println!("{}  {:.4}  {}{line}", hit.id, hit.score, hit.path);
         println!("  {}", hit.title);
         if let Some(heading) = hit.heading.as_deref().filter(|h| *h != hit.title) {
             println!("  {heading}");

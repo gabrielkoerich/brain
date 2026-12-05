@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -922,4 +924,66 @@ fn related_scans_the_vectors_once_per_db_for_a_twenty_chunk_note() {
     assert_eq!(vector::scans() - before, 2, "one pass per database");
     let paths: Vec<&str> = found.similar.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(paths[..2], ["notes/diary.md", "vault/near.md"], "{paths:?}");
+}
+
+#[test]
+fn a_note_hit_carries_the_line_its_chunk_starts_at() {
+    // Every line is unique, so a chunk's first line names one line of the file
+    let mut content =
+        String::from("---\nname: lines\ntitle: Lines\nscope: global\n---\n\n# Lines\n");
+    let words = ["quokka", "narwhal", "axolotl", "pangolin"];
+    let mut row = 0;
+    for word in words {
+        let _ = write!(content, "\n## About the {word}\n\n");
+        for _ in 0..60 {
+            row += 1;
+            let _ = writeln!(
+                content,
+                "Row {row} says the {word} walks past the old harbour before the tide turns."
+            );
+        }
+    }
+    let tree = notes_only(&[("global/lines.md", &content)]);
+    let conn = sqlite::open_reader(&tree.config.index_db()).unwrap();
+    let chunks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chunks c JOIN docs d ON d.id = c.doc_id
+             WHERE d.path = 'vault/global/lines.md'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(chunks > 2, "{chunks} chunks");
+
+    let mut lines = HashSet::new();
+    for word in words {
+        let hits = tree.search(word);
+        let hit = hits
+            .iter()
+            .find(|hit| hit.path == "vault/global/lines.md")
+            .unwrap();
+        let text: String = conn
+            .query_row(
+                "SELECT text FROM chunks WHERE id = ?1",
+                [hit.chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let first = text.trim_start().lines().next().unwrap();
+        let at = content.find(first).unwrap();
+        assert_eq!(content.matches(first).count(), 1, "{first}");
+        let line = 1 + content[..at].matches('\n').count();
+        assert_eq!(hit.line, Some(line), "{word}: {first}");
+        lines.insert(line);
+    }
+    assert!(lines.len() > 1, "{lines:?}");
+
+    // A file that changed since the index holds another text at the offset, so the hit has no line
+    fs::write(
+        tree.config.vault.join("global/lines.md"),
+        content.replace("Row", "Entry"),
+    )
+    .unwrap();
+    let hits = tree.search("pangolin");
+    assert_eq!(hits[0].line, None);
 }

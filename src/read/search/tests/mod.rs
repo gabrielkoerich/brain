@@ -696,6 +696,7 @@ fn budget_hit(n: usize, title: &str, snippet: &str) -> Hit {
         score: 1.0,
         url: None,
         date: None,
+        line: None,
         evidence: None,
         role: None,
         parent: None,

@@ -87,7 +87,7 @@ Write tools take an optional `idempotency_key`: a retry with the same key return
 
 ### search
 
-Search notes and past agent sessions. Each hit has an id, a title, a date and a snippet. A session hit shows the turn that matched, and the first hits add the turns around it. A sub-agent's hit names the session that started it in `parent`, and `reruns` counts the sessions with the same title that the search folded into the hit.
+Search notes and past agent sessions. Each hit has an id, a title, a date and a snippet. A note hit has `line`, the line of its file where the matching chunk starts, so you can cite `path:line`. The hit has no `line` when the file changed since it was indexed, or when a secret was redacted above the chunk. A session hit has no `line`: it shows the turn that matched, and the first hits add the turns around it. A sub-agent's hit names the session that started it in `parent`, and `reruns` counts the sessions with the same title that the search folded into the hit.
 
 | Argument | What it does |
 |---|---|

@@ -14,8 +14,8 @@ use anyhow::{Error, Result, anyhow};
 use rusqlite::Connection;
 
 use super::evidence::{
-    TurnWeights, answer_only, best_turns, evidence_for, hit_from, parent_of, reads_session,
-    serve_pick, serving, session_chunks, trim_budget, turn_snippet,
+    TurnWeights, answer_only, best_turns, evidence_for, hit_from, note_line, parent_of,
+    reads_session, serve_pick, serving, session_chunks, trim_budget, turn_snippet,
 };
 use super::period::{named_period, named_span};
 use super::rank::{
@@ -1190,7 +1190,12 @@ pub(super) fn search_fts(
         }
         let db = row.db;
         let parent = row.parent.take();
+        let line = match conns.get(&db) {
+            Some(conn) if !config::is_session_archive(&row.path) => note_line(config, conn, &row)?,
+            _ => None,
+        };
         let mut hit = hit_from(config, row);
+        hit.line = line;
         hit.parent = match (conns.get(&db), parent) {
             (Some(conn), Some(source)) => parent_of(conn, db, &source, access)?,
             _ => None,

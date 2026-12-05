@@ -66,7 +66,7 @@ Search notes and sessions. It answers `hits`, `reranked`, and `vectors: "skipped
 | `detail` | `full` shows the turns around every session hit |
 | `trace` | `true` adds why each hit ranked. Owner only |
 
-Each hit has `id`, `path`, `title`, `type`, `scope`, `project`, `status`, `heading`, `snippet`, `score`, `url` and `date`, and `evidence` for a session hit.
+Each hit has `id`, `path`, `title`, `type`, `scope`, `project`, `status`, `heading`, `snippet`, `score`, `url` and `date`. A note hit also has `line`, the line of the file where its chunk starts, as the [search tool](@/docs/mcp.md#search) describes. A session hit has `evidence` and no `line`.
 
 ```sh
 curl -G -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/search" \
