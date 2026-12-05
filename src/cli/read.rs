@@ -258,14 +258,15 @@ pub(crate) enum HookFormat {
 
 /**
  * The `SessionStart` hook: the session context, then the repo map of the cwd. The map starts first
- * and runs beside the context call, and the hook waits for it only until its own limit. Nothing
- * here fails or prints an error, so a session always starts
+ * and runs beside the context call, and the hook waits for it only until its own limit. A compact
+ * start prepends one line that names the session to search. Nothing here fails or prints an error,
+ * so a session always starts
  **/
 pub(crate) fn context_hook(
     config_path: &Path,
     project: Option<String>,
     cwd: Option<&Path>,
-    session: Option<&str>,
+    start: &hook::HookStart,
     output: Output,
     format: HookFormat,
 ) {
@@ -274,7 +275,8 @@ pub(crate) fn context_hook(
         .or_else(|| env::current_dir().ok())
         .filter(|_| output == Output::Text && Mode::from_env().map())
         .map(code::start_map);
-    let mut text = context_text(config_path, project, cwd, session, output).unwrap_or_default();
+    let mut text = context_text(config_path, project, cwd, start.session.as_deref(), output)
+        .unwrap_or_default();
     if let Some(map) = map.and_then(StartMap::finish) {
         if !text.is_empty() {
             if !text.ends_with('\n') {
@@ -287,6 +289,19 @@ pub(crate) fn context_hook(
         text.push_str("# Code map\n\n");
         text.push_str(&map);
         text.push('\n');
+    }
+
+    if start.compact
+        && let Some(session) = start.session.as_deref()
+    {
+        let mut combined = hook::compact_line(session);
+        combined.push('\n');
+        if !text.is_empty() {
+            combined.push('\n');
+            combined.push_str(&text);
+        }
+
+        text = combined;
     }
 
     if format == HookFormat::Codex {

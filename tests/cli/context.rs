@@ -1,7 +1,8 @@
 use std::fs;
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use brain::{config, upkeep::ingest};
 
@@ -137,4 +138,59 @@ fn context_exits_0_with_one_line_when_brain_is_down() {
             "brain is unreachable, writes are queued locally"
         );
     }
+}
+
+fn hook_start(dir: &Path, input: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_brain"))
+        .args(["context", "--hook", "--project", "infra"])
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("BRAIN_STATE_DIR", dir.join("state"))
+        .env("BRAIN_CODE_MAP", "off")
+        .env_remove("BRAIN_URL")
+        .env_remove("BRAIN_TOKEN")
+        .env_remove("BRAIN_PROJECT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "status {}\nstdout {stdout}\nstderr {stderr}",
+        output.status
+    );
+    stdout
+}
+
+#[test]
+fn a_compact_start_names_the_session_to_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdout = hook_start(
+        dir.path(),
+        r#"{"session_id":"abc-123","hook_event_name":"SessionStart","source":"compact"}"#,
+    );
+    assert!(stdout.contains("abc-123"), "{stdout}");
+    assert!(stdout.contains(r#"source: "sessions""#), "{stdout}");
+}
+
+#[test]
+fn a_normal_start_does_not_name_the_session_to_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdout = hook_start(
+        dir.path(),
+        r#"{"session_id":"abc-123","hook_event_name":"SessionStart","source":"startup"}"#,
+    );
+    assert!(!stdout.contains("abc-123"), "{stdout}");
+    assert!(!stdout.contains(r#"source: "sessions""#), "{stdout}");
 }

@@ -49,6 +49,14 @@ The MCP entry runs `brain mcp`, the bridge. It does six things a direct connecti
 
 With the Claude Code hooks, a session that stops or compacts is pushed to the server, which distills it into learnings and the project's handoff. The hook starts the save in the background and returns at once.
 
+After a compaction, Claude Code runs `SessionStart` again with `source` set to `compact`. The hook adds one line that names the session id and says to search it with `source: "sessions"`:
+
+```text
+This session's full transcript is in brain as <session_id>. Search it with source: "sessions".
+```
+
+A startup, resume or clear start gets no such line.
+
 A session's project comes from the directory it ran in, which each transcript records. In a worktree it is the folder after `worktrees` or `.worktrees`, or the repo that holds `.claude/worktrees`. Anywhere else it is the git repo of that directory, named by its main checkout, or outside git the directory's own name. brain saves no session from a temp folder, the home, a hidden folder or a folder that holds repos. Nothing needs configuring.
 
 When a pushed Claude session holds a compaction summary that is newer than the project's handoff, the server replaces the handoff with that summary, with no model call. Its first line is `# Handoff from a compacted session`, its agent is `compaction`, its `source` is the session and its `updated` is the summary time. Its last line points at Recent sessions for the turns after the summary, which are newer. A handoff an agent wrote after the summary stays, and an agent can still replace this one with `handoff`.
