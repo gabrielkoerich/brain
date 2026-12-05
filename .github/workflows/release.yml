@@ -88,6 +88,9 @@ jobs:
           # Not ubuntu-latest: the binary needs the glibc it was built on, and 24.04 has 2.39, which Debian 13 also runs
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+          # Native arm64, same Ubuntu 24.04 glibc 2.39 as the x86_64 job
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
           # Apple silicon, built natively on the M1 runner, since the hosted arm64 runners went a day without capacity
           - target: aarch64-apple-darwin
             os: [self-hosted, macOS, ARM64, m1]
@@ -334,6 +337,7 @@ jobs:
             --title "$VERSION" \
             --notes-file release_notes.md \
             dist/brain-x86_64-unknown-linux-gnu \
+            dist/brain-aarch64-unknown-linux-gnu \
             dist/brain-aarch64-apple-darwin \
             checksums.txt
 
@@ -357,7 +361,8 @@ jobs:
 
           for pair in \
             "MACOS_ARM:aarch64-apple-darwin" \
-            "LINUX:x86_64-unknown-linux-gnu"; do
+            "LINUX:x86_64-unknown-linux-gnu" \
+            "LINUX_ARM:aarch64-unknown-linux-gnu"; do
             key="${pair%%:*}"
             target="${pair#*:}"
             sum=$(awk -v f="brain-${target}" '$2 == f {print $1}' checksums.txt)
@@ -366,8 +371,9 @@ jobs:
               exit 1
             fi
 
-            sed -i "s|URL_${key}|${base}/brain-${target}|" formula.rb
-            sed -i "s|SHA_${key}|${sum}|" formula.rb
+            # The closing quote, so URL_LINUX does not rewrite URL_LINUX_ARM
+            sed -i "s|URL_${key}\"|${base}/brain-${target}\"|" formula.rb
+            sed -i "s|SHA_${key}\"|${sum}\"|" formula.rb
           done
 
           if grep -q 'URL_\|SHA_\|"0.0.0"' formula.rb; then

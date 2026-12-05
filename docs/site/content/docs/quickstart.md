@@ -6,7 +6,7 @@ weight = 1
 
 ## On your machine
 
-On a Mac with Apple Silicon or a Linux x86_64 machine:
+On a Mac with Apple Silicon or a Linux machine (x86_64 or arm64):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh
@@ -106,7 +106,15 @@ Each release pushes both images to GHCR, so you can pull one in place of a build
 
 ### From a release
 
-The release binary is for x86_64 Linux with glibc 2.39 or newer, such as Debian 13 and Ubuntu 24.04. It needs `libstdc++6` and `libgomp1`. Download it, check its SHA-256 and put it on your `PATH`:
+| File | Machine |
+|---|---|
+| `brain-aarch64-apple-darwin` | macOS on Apple silicon |
+| `brain-x86_64-unknown-linux-gnu` | Linux x86_64, glibc 2.39 or newer (Debian 13, Ubuntu 24.04) |
+| `brain-aarch64-unknown-linux-gnu` | Linux arm64, glibc 2.39 or newer (Debian 13, Ubuntu 24.04) |
+
+On Linux they also need `libstdc++6` and `libgomp1`. Alpine and other musl systems build from source.
+
+Download one, check its SHA-256 and put it on your `PATH`:
 
 ```sh
 curl -fsSLO https://github.com/gabrielkoerich/brain/releases/latest/download/brain-x86_64-unknown-linux-gnu
@@ -115,7 +123,7 @@ sha256sum -c --ignore-missing checksums.txt
 sudo install -m 755 brain-x86_64-unknown-linux-gnu /usr/local/bin/brain
 ```
 
-`curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh` installs the right binary for a Mac (arm64) or Linux (x86_64).
+`curl -fsSL https://raw.githubusercontent.com/gabrielkoerich/brain/main/install.sh | sh` installs the matching binary for macOS arm64, Linux x86_64 and Linux arm64.
 
 Then continue at step 1 below with `brain models fetch` alone.
 

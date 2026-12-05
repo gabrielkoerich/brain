@@ -14,6 +14,11 @@ fail() {
 
 os=$(uname -s)
 arch=$(uname -m)
+if [ "$os" = Linux ]; then
+    if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+        fail "no musl binary, this release needs glibc, build from source: https://github.com/$REPO"
+    fi
+fi
 case "$os/$arch" in
     Darwin/arm64)
         target="aarch64-apple-darwin"
@@ -21,10 +26,19 @@ case "$os/$arch" in
     Linux/x86_64)
         target="x86_64-unknown-linux-gnu"
         ;;
+    Linux/aarch64)
+        target="aarch64-unknown-linux-gnu"
+        ;;
     *)
         fail "no release binary for $os $arch, build from source: https://github.com/$REPO"
         ;;
 esac
+
+# BRAIN_INSTALL_PRINT_TARGET=1 prints the target and stops, for tests
+if [ "${BRAIN_INSTALL_PRINT_TARGET:-}" = 1 ]; then
+    echo "$target"
+    exit 0
+fi
 
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$1" | cut -d ' ' -f 1; }
