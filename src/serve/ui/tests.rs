@@ -136,6 +136,7 @@ fn every_page_uses_the_shared_layout() {
         ran_at: "2026-10-30".into(),
         reports: Vec::new(),
         failures: vec!["recall below 0.9".into()],
+        newest: None,
     };
     let pages = [
         (

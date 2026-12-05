@@ -8,6 +8,7 @@ pub mod locomo;
 pub mod longmemeval;
 pub mod lost;
 pub mod memory;
+pub mod newest;
 pub mod preflight;
 pub mod protocol;
 pub mod queries;
@@ -24,6 +25,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::clock;
 use crate::config::Config;
+use crate::eval::newest::Pair;
 use crate::read::search::search_with;
 use crate::store::acl::Access;
 use crate::store::db::Writer;
@@ -46,6 +48,9 @@ pub struct Suite {
     pub thresholds: Thresholds,
     #[serde(default, rename = "queries")]
     pub cases: Vec<Case>,
+    /// Old and new statements with a question, which `newest` runs on a fresh index
+    #[serde(default)]
+    pub pairs: Vec<Pair>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -54,6 +59,8 @@ pub struct Thresholds {
     pub recall: Option<f64>,
     pub mrr: Option<f64>,
     pub p95_ms: Option<f64>,
+    /// The least share of the pairs whose new statement must rank first
+    pub newest_first: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,6 +105,9 @@ pub struct Outcome {
     pub ran_at: String,
     pub reports: Vec<Report>,
     pub failures: Vec<String>,
+    /// The pairs of the file, which the CLI runs on a fresh index of its own
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<newest::Report>,
 }
 
 impl Case {
@@ -133,10 +143,14 @@ pub fn run_with(config: &Config, writer: &Writer, file: &Path) -> Result<Outcome
     run_text(config, writer, &file.display().to_string(), &text)
 }
 
-/// `run_with` on a query file the caller already read, `name` naming it in errors
+pub fn parse(name: &str, text: &str) -> Result<Suite> {
+    toml::from_str(text).with_context(|| format!("invalid query file {name}"))
+}
+
+/// `run_with` on a query file the caller already read, `name` naming it in errors. It runs the
+/// queries and leaves the pairs to `newest::run`, which needs no index of the caller
 pub fn run_text(config: &Config, writer: &Writer, name: &str, text: &str) -> Result<Outcome> {
-    let suite: Suite =
-        toml::from_str(text).with_context(|| format!("invalid query file {name}"))?;
+    let suite = parse(name, text)?;
     if suite.cases.is_empty() {
         bail!("{name} has no queries");
     }
@@ -154,6 +168,7 @@ pub fn run_text(config: &Config, writer: &Writer, name: &str, text: &str) -> Res
         ran_at: clock::now_utc(),
         reports,
         failures,
+        newest: None,
     };
     save(config, &outcome)?;
     Ok(outcome)

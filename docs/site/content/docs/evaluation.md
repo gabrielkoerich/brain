@@ -36,6 +36,49 @@ brain eval --file eval/queries.toml
 
 An empty `expect` means the query must return nothing.
 
+## Whether the newest statement wins
+
+The same file can hold `[[pairs]]`. A pair is an old statement, the new statement that replaced it, and a question only the new one answers. The run reports `newest first`: the share of questions whose first hit is the new statement.
+
+```toml
+[thresholds]
+newest_first = 0.8
+
+[[pairs]]
+question = "which Postgres version does the staging database run"
+old = "The staging database runs Postgres 14."
+new = "The staging database runs Postgres 16."
+
+[[pairs]]
+question = "which port does the metrics exporter listen on"
+old = "The metrics exporter listens on port 9100."
+new = "The metrics exporter listens on port 9464."
+kind = "session"
+days = 90
+```
+
+| Field | What it is | Default |
+|---|---|---|
+| `question`, `old`, `new` | The question and the two statements | required |
+| `kind` | `notes` puts the old statement in a note. `session` puts it in an agent session, which the new note corrects | `notes` |
+| `days` | How many days before the new statement the old one was written. The new one is dated today, so the recency boost stays the same on every run | `30` |
+| `superseded` | The old note has `status: superseded` and the new note names it in `supersedes`, as after a `remember` that replaced it. Only for `notes` | `false` |
+
+The pairs never touch your index. `brain eval` writes them into a temporary index, loads both models, and removes the index when the run ends. The index holds only the pairs, so the number says how two versions of one fact rank against each other, and nothing about a large index where other notes compete. The search asks for every status, because the default search hides a superseded note and the pair would score with no contest.
+
+```sh
+brain eval --file tests/fixtures/newest.toml
+```
+
+```
+newest first: 9/10 (0.900)  notes 5/6  session 4/4
+  miss  "what is the default timeout of the fetch helper"  new at 2, old at 1
+```
+
+The run prints the share for all pairs and for each kind, then one line per question whose first hit is not the new statement. `--json` adds each pair's hits. A share below `newest_first` fails the run. Each run adds a `newest` line to the history that `/ui/eval` shows. A file with queries and pairs runs both. Beside a running server the queries go to the server and the pairs still run in the temporary index.
+
+`tests/fixtures/newest.toml` is a sample set of ten pairs: six pairs of notes, one of them superseded, and four sessions that a note corrects. The output above is that set searched by keyword alone, as the test runs it. Its one miss is a note written a week after the one it corrects. Two notes with the same words tie on keywords, and a week of the recency boost is smaller than the gap between the first and second place of the tie.
+
 ## LoCoMo
 
 LoCoMo is a public benchmark of 10 long conversations. The dataset is under CC BY-NC 4.0. `brain eval locomo` loads the conversations as agent sessions into a temporary index and scores whether the search finds the evidence. `brain eval judge` then has an agent answer each question from the hits and grades the answer.
