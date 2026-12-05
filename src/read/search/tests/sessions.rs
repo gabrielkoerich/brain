@@ -1395,3 +1395,32 @@ fn a_sub_agent_hit_names_its_parent_session_to_a_caller_that_may_read_it() {
     .access_for("agent");
     assert!(find(&webapp).parent.is_none());
 }
+
+#[test]
+fn a_session_hit_carries_no_line_and_the_note_beside_it_does() {
+    let tree = session_and_note();
+    let hits = search(
+        &tree.config,
+        "session-archive-target-term",
+        &Filters::default(),
+    )
+    .unwrap()
+    .hits;
+    let session = hits
+        .iter()
+        .find(|hit| hit.path.starts_with("sessions/"))
+        .unwrap();
+    assert_eq!(session.line, None);
+    let served = served_json(session.clone()).unwrap();
+    assert!(!served.contains("\"line\""), "{served}");
+    let full = serde_json::to_string(session).unwrap();
+    assert!(!full.contains("\"line\""), "{full}");
+
+    let note = hits
+        .iter()
+        .find(|hit| hit.path == "vault/global/live.md")
+        .unwrap();
+    assert_eq!(note.line, Some(5));
+    let served = served_json(note.clone()).unwrap();
+    assert!(served.contains("\"line\":5"), "{served}");
+}

@@ -95,6 +95,9 @@ pub struct Hit {
     /// The day the doc was last updated, so a reader can place it in time and prefer the newer of two
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
+    /// The line of the file the hit's chunk starts at, on a note hit only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
     /// Set on a raw session hit only
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,

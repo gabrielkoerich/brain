@@ -270,11 +270,47 @@ pub(super) fn hit_from(config: &Config, row: Pooled) -> Hit {
         heading: row.heading,
         snippet: row.snippet,
         score: row.score,
+        line: None,
         evidence: None,
         role: None,
         parent: None,
         reruns: row.reruns,
     }
+}
+
+/**
+ * The line of a note chunk's first text in its file, counted from 1. The stored offset points into
+ * the text as it was indexed, so a file that changed since, or one with a secret redacted above
+ * the chunk, no longer holds the chunk's first line there and the hit carries no line
+ **/
+pub(super) fn note_line(config: &Config, conn: &Connection, row: &Pooled) -> Result<Option<usize>> {
+    let start: Option<i64> = conn
+        .query_row(
+            "SELECT byte_start FROM chunks WHERE id = ?",
+            [row.chunk_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let text = row.text.trim_start();
+    let (Some(start), Some(first)) = (start, text.lines().next()) else {
+        return Ok(None);
+    };
+    let Ok(start) = usize::try_from(start) else {
+        return Ok(None);
+    };
+    let at = start + (row.text.len() - text.len());
+    let Ok(file) = session_file(config, &row.path).and_then(|path| Ok(fs::File::open(path)?))
+    else {
+        return Ok(None);
+    };
+    let mut head = Vec::new();
+    let wanted = u64::try_from(at + first.len()).unwrap_or(u64::MAX);
+    if file.take(wanted).read_to_end(&mut head).is_err() {
+        return Ok(None);
+    }
+    let found = head.get(at..).is_some_and(|rest| rest == first.as_bytes());
+    Ok(found.then(|| head[..at].split(|byte| *byte == b'\n').count()))
 }
 
 /// The session a sub-agent's frontmatter names as its parent, when the caller may read it

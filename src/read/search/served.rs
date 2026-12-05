@@ -19,6 +19,8 @@ pub(crate) struct SearchHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     heading: Option<String>,
     snippet: String,
     score: f64,
@@ -101,6 +103,7 @@ impl From<Hit> for SearchHit {
         Self {
             id: hit.id,
             title: hit.title,
+            line: hit.line,
             path: (!is_session_archive(&hit.path)).then_some(hit.path),
             heading,
             snippet: hit.snippet,
@@ -146,6 +149,7 @@ mod tests {
             score: 0.016_393_442_622_950_82,
             url: None,
             date: Some("2026-11-09".into()),
+            line: None,
             evidence: Some(Evidence::default()),
             role: None,
             parent: None,
@@ -224,7 +228,9 @@ mod tests {
         note.title = "Search".into();
         note.heading = Some("Search / Budget".into());
         note.evidence = None;
+        note.line = Some(12);
         let served: Value = serde_json::from_str(&served_json(note).unwrap()).unwrap();
+        assert_eq!(served["line"], json!(12));
         assert_eq!(served["path"], json!("vault/projects/brain/search.md"));
         assert_eq!(served["heading"], json!("Search / Budget"));
         assert!(served.get("evidence").is_none(), "{served}");
