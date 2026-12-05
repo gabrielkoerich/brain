@@ -38,7 +38,11 @@ An empty `expect` means the query must return nothing.
 
 ## LoCoMo
 
-LoCoMo is a public benchmark of 10 long conversations with 1,536 answerable questions. `brain eval locomo` loads the conversations as agent sessions into a temporary index and scores whether the search finds the evidence turns. `brain eval judge` then has an agent answer each question from the hits and grades the answer.
+LoCoMo is a public benchmark of 10 long conversations. The dataset is under CC BY-NC 4.0. `brain eval locomo` loads the conversations as agent sessions into a temporary index and scores whether the search finds the evidence. `brain eval judge` then has an agent answer each question from the hits and grades the answer.
+
+The eval scores categories 1 to 4, 1,536 questions. Category 5 is adversarial and has no gold answer, so the eval leaves it out. An [audit](https://github.com/snap-research/locomo/issues/27) found 99 of 1,540 gold answers wrong, so 0.936 is the most a correct system can score on the judge.
+
+The recall numbers count turns or sessions. `turn@5`, `turn@10`, `served@5` and `served@10` count evidence turns: the share of those turns a hit's chunk shows, or that the hit serves in its snippet and the turns around it. `session@10` counts evidence sessions: the share of those sessions among the top 10 hits' archives. `all@10` is the share of questions whose every evidence turn shows in the top 10.
 
 1. Download `locomo10.json` from the [LoCoMo repository](https://github.com/snap-research/locomo). brain checks the file against a pinned sha256.
 
