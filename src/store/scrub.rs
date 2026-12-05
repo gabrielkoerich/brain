@@ -242,7 +242,12 @@ fn run(target: &mut Target, conn: &Connection) -> Result<Outcome> {
 fn busy(err: &anyhow::Error) -> bool {
     err.downcast_ref::<rusqlite::Error>()
         .and_then(rusqlite::Error::sqlite_error_code)
-        .is_some_and(|code| matches!(code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+        .is_some_and(|code| {
+            matches!(
+                code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::SchemaChanged
+            )
+        })
 }
 
 fn step(target: &mut Target, conn: &Connection) -> Result<Outcome> {
