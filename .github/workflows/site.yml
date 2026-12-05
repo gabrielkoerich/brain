@@ -1,5 +1,6 @@
 name: site
-# Builds the site in docs/site and deploys it to GitHub Pages on a push to main that changes it
+# Builds the site in docs/site, deploys it to GitHub Pages and purges its pages from the Cloudflare cache,
+# on a push to main that changes it
 on:
   push:
     branches: [main]
@@ -8,6 +9,8 @@ on:
 
 permissions:
   contents: read
+  pages: write
+  id-token: write
 
 # One deploy at a time, and a running one finishes
 concurrency:
@@ -15,32 +18,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      ZOLA: 0.23.6
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Zola
-        run: curl -fsSL "https://github.com/getzola/zola/releases/download/v$ZOLA/zola-v$ZOLA-x86_64-unknown-linux-gnu.tar.gz" | sudo tar -xzf - -C /usr/local/bin
-      - name: Build and check
-        working-directory: docs/site
-        run: zola build && zola check --skip-external-links
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: docs/site/public
-
   deploy:
-    needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
+    timeout-minutes: 15
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page-url }}
     steps:
+      - uses: actions/checkout@v4
+      # The site has its own templates, so the action's theme is installed and unused
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: gabrielkoerich/zola-docs-action@v1
+        with:
+          path: docs/site
+          zola-version: "0.23.6"
+          build-command: zola build && zola check --skip-external-links
+          deploy: "true"
+          cloudflare-token: ${{ secrets.CF_API_TOKEN }}
