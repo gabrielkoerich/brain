@@ -1,0 +1,52 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.gabrielkoerich/brain",
+  "title": "brain",
+  "description": "A knowledge base that you and your coding agents share, with notes, learnings, sessions and search",
+  "version": "0.0.0",
+  "repository": {
+    "url": "https://github.com/gabrielkoerich/brain",
+    "source": "github"
+  },
+  "websiteUrl": "https://brain.gabrielkoerich.com/docs/",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/gabrielkoerich/brain:v0.0.0",
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "-p",
+          "value": "127.0.0.1:8787:8787"
+        },
+        {
+          "type": "named",
+          "name": "-v",
+          "description": "The volume that holds the vault and the index",
+          "value": "brain-data:/srv/data/brain"
+        }
+      ],
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:8787/mcp",
+        "headers": [
+          {
+            "name": "Authorization",
+            "description": "A brain token, from brain token add inside the container",
+            "value": "Bearer {token}",
+            "isRequired": true,
+            "isSecret": true,
+            "variables": {
+              "token": {
+                "description": "A brain token",
+                "isRequired": true,
+                "isSecret": true
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
