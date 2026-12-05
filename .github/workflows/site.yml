@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
       # The site has its own templates, so the action's theme is installed and unused
       - id: deployment
-        uses: gabrielkoerich/zola-docs-action@v1
+        uses: gabrielkoerich/zola-docs-action@e1ec41316383ce777846abbdb0c9ba9ab6109b0a # v1
         with:
           path: docs/site
           zola-version: "0.23.6"
