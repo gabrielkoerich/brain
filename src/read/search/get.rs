@@ -38,6 +38,22 @@ pub struct Part<'a> {
     pub turns: Option<&'a str>,
 }
 
+impl<'a> Part<'a> {
+    pub fn lines(range: &'a str) -> Self {
+        Self {
+            lines: Some(range),
+            ..Self::default()
+        }
+    }
+
+    pub fn turns(range: &'a str) -> Self {
+        Self {
+            turns: Some(range),
+            ..Self::default()
+        }
+    }
+}
+
 pub fn get(config: &Config, id: &str) -> Result<Note> {
     get_local(config, id, Part::default())
 }
