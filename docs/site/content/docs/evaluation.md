@@ -102,6 +102,24 @@ The recall numbers count turns or sessions. `turn@5`, `turn@10`, `served@5` and 
      --command "claude -p --no-session-persistence" --cache judge-cache
    ```
 
+### Search loop
+
+`--served` measures an agent that searches once. `--loop` measures what it gains when it may search again. The reader gets the served hits of the first search from the report. Each later call is one line: `SEARCH: <query>`, `GET: <id>` with an optional `turns=40-60` or `lines=3-5`, or `ANSWER: <answer>`. The searches and gets go to the running brain at `--url`, so the reader and the search can run on different machines. The token is `BRAIN_TOKEN`, else the credentials file.
+
+```sh
+brain eval locomo locomo10.json --index eval-index --out locomo.json
+# on the machine that serves search, with vault and data_dir set to eval-index/vault and eval-index/data
+brain --config eval.toml serve --listen 0.0.0.0:8787
+brain eval judge locomo.json --all --loop --url http://gpu-box:8787 --steps 4 \
+  --command "claude -p --no-session-persistence" --cache judge-cache
+```
+
+- The brain at `--url` must serve the index the report searched, since a `get` uses the hit ids of the report. Each search filters on the question's conversation, like the first.
+- `--steps` caps the reader calls per question, the answer included, at 4 by default. A reader that uses every step without an answer counts as a refusal and as wrong.
+- The reader sees each hit's id as `h1`, `h2` and on, and no score, so a rebuilt index with new ids still hits the reply cache.
+- The table adds `steps` and `searches`, the means per question, and `wall_ms`, the mean time from the first reader call to the answer. `context_tokens` sums every search and get result the reader read, counted as the MCP tools serve them.
+- A search or get that fails, or that runs past 10 s, ends the run with an error. A get the server refuses, such as a range past the end, goes back to the reader as its result.
+
 Some options matter for numbers you want to compare:
 
 - `--index <folder>` keeps the eval's index and reuses it, so a second run skips the ingest and the embedding.
