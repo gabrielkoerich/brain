@@ -140,6 +140,12 @@ Operators narrow a query, and an operator alone is a valid query:
 | `handoff` | One project's handoff note, when called with no `body`. See [Writing](#writing) | `project` (required) |
 | `since` | Notes written and agent sessions saved since a time, oldest first. A session is one row with kind `session` at its last update. When more changed than `limit`, the newest are kept and a second text says how many older ones were left out | `since` (required, UTC, such as `2026-10-29T08:00:00Z`), `project`, `source`, `limit` (50 by default, at most 500) |
 
+### The start context
+
+`context`, the `SessionStart` hook and `brain context` return the same text: the always-rules, the profile, the project's memory index, its handoff and its recent sessions. A profile note over 900 characters is cut at a paragraph end, and a line after it names the `get` call that returns the whole note.
+
+With `[context] budget_tokens` set, the profile notes and the entries of the memory index share that many tokens. An entry is a profile note or a line of the index that links a note. The entries are ranked by the newest of the note's `updated` date and the last time it was used, by a `get` or a restore. The newest print whole. Each older one prints as a short line with the note's title, its date and its id, such as ``- Deploy order (2026-11-02, `get index:12`)``. The short line means the note exists and was not read into the context: call `get` with the id when it matters. When the short lines do not fit either, one last line says how many entries were left out and names the `get` call that lists them. A line of the index that links no note always prints and counts against the budget. The budget uses no model, so it adds no wait to a session start.
+
 ### Writing
 
 | Tool | What it does | Arguments |

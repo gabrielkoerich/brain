@@ -144,7 +144,14 @@ Which optional tool groups the MCP server lists. The core tools are always on. S
 
 A tool of a group that is off is not listed, and a call to it answers `tool not found`.
 
-### `[extract]`
+### `[context]`
+
+What a session gets at its start. See [MCP](@/docs/mcp.md#the-start-context).
+
+| Key | Default | What it does |
+|---|---|---|
+| `budget_tokens` | unset | The tokens the profile notes and the entries of the memory index share. The newest entries print whole until the budget is spent, each older one prints as one short line, and one last line counts what does not fit. Always-rules, the handoff and recent sessions keep their own caps outside it. Unset prints the profile and the index whole. Commented out in the example |
+
 
 How brain reads files dropped in the inbox.
 
