@@ -25,7 +25,8 @@ use self::evidence::SessionParts;
 pub(crate) use self::get::BACKREFS;
 pub(crate) use self::get::RELATED_DEFAULT;
 pub use self::get::{
-    Related, RelatedQuery, Similar, get, get_section, get_with, related, similar_with,
+    MAX_TURNS, Part, Related, RelatedQuery, Similar, get, get_local, get_part, get_section,
+    get_with, related, similar_with,
 };
 use self::lanes::{LaneSwitch, rarest, search_fts};
 use self::period::named_period;
@@ -210,6 +211,15 @@ pub struct Note {
     /// The section `body` holds, when the caller asked for one
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
+    /// The lines of the file `body` holds, such as 3-5, when the caller asked for a line range
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<String>,
+    /// The turns of the session `body` holds, such as 2-3, when the caller asked for a turn range
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<String>,
+    /// How many lines or turns the whole doc has, beside `lines` or `turns`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
     /// The wikilink to paste to link here, `[[path#section]]`
     #[serde(default)]
     pub cite: String,

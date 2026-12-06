@@ -561,7 +561,7 @@ fn edit_error(err: anyhow::Error) -> Response {
     }
 
     if err.downcast_ref::<Exists>().is_some() {
-        return ApiError(StatusCode::CONFLICT, "exists").into_response();
+        return ApiError(StatusCode::CONFLICT, "exists".into()).into_response();
     }
 
     classify(err).into_response()

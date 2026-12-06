@@ -14,7 +14,7 @@ use super::auth::{
 use super::{ApiError, AppState, classify};
 use crate::read::context::{SessionActivity, SessionContext, load_with};
 use crate::read::search::trace::TOP;
-use crate::read::search::{Note, SearchResponse, get_with, search_with};
+use crate::read::search::{Note, Part, SearchResponse, search_with};
 use crate::store::acl::Access;
 use crate::store::db::Written;
 use crate::store::filters::{Ask, Asker, Filters, QUERY_VECTOR_WAIT};
@@ -282,6 +282,8 @@ pub(super) async fn session_activity(
 #[derive(Deserialize)]
 pub(super) struct DocParams {
     section: Option<String>,
+    lines: Option<String>,
+    turns: Option<String>,
 }
 
 pub(super) async fn doc(
@@ -295,13 +297,12 @@ pub(super) async fn doc(
     };
     let note = spawn_blocking(move || {
         let access = authed(&state, &token)?;
-        match params.section.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(section) => {
-                search::get_section(&state.config, &state.writer, &id, section, &access)
-            }
-            None => get_with(&state.config, &state.writer, &id, &access),
-        }
-        .map_err(classify)
+        let part = Part {
+            section: params.section.as_deref(),
+            lines: params.lines.as_deref(),
+            turns: params.turns.as_deref(),
+        };
+        search::get_part(&state.config, &state.writer, &id, part, &access).map_err(classify)
     })
     .await
     .map_err(|err| {
@@ -540,7 +541,7 @@ pub(super) async fn store_inbox(
     };
     auth?;
     let name = name.ok_or_else(ApiError::bad_request)?;
-    let too_big = || ApiError(StatusCode::PAYLOAD_TOO_LARGE, "file too large");
+    let too_big = || ApiError(StatusCode::PAYLOAD_TOO_LARGE, "file too large".into());
     let declared = req
         .headers()
         .get(CONTENT_LENGTH)
