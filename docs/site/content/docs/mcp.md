@@ -134,7 +134,7 @@ Operators narrow a query, and an operator alone is a valid query:
 
 | Tool | What it does | Arguments |
 |---|---|---|
-| `get` | A note by id with its body, `rev` and links. `cite` is the `[[path#section]]` link to paste | `id` (required), `section`: a heading or a `^block` id |
+| `get` | A note by id with its body, `rev` and links. `cite` is the `[[path#section]]` link to paste | `id` (required), and one of `section`: a heading or a `^block` id, `lines`: lines of a note such as `120-180`, `turns`: turns of a session such as `40-60`, at most 60. A range uses the line and turn numbers a search hit reports, and the answer names the range served and the `total` |
 | `related` | A note's linked notes and its most similar notes | `id` (required), `project`, `source`, `limit` (8 by default) |
 | `context` | The session context: always-rules, the profile, the project's memory index and its handoff | `project`, `source` |
 | `handoff` | One project's handoff note, when called with no `body`. See [Writing](#writing) | `project` (required) |

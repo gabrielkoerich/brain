@@ -75,10 +75,12 @@ curl -G -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/search" \
 
 ### `GET /api/v1/docs/{id}`
 
-One note with its body, `rev` and links. `section` returns one heading's section or one `^block`.
+One note with its body, `rev` and links. `section` returns one heading's section or one `^block`. `lines`, such as `120-180`, returns those lines of a note's file, the line numbers a search hit reports. `turns`, such as `40-60`, returns those turns of a session, numbered as a search hit numbers them, at most 60 per read. A ranged answer sets `lines` or `turns` to the range it holds and `total` to the doc's count. A range that starts past the end answers `400` with the valid range, a range that ends past it stops at the end, and `lines` on a session or `turns` on a note answers `400`. Pass one of the three.
 
 ```sh
 curl -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/docs/index:12?section=Steps"
+curl -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/docs/index:12?lines=120-180"
+curl -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/docs/index:40?turns=40-60"
 ```
 
 ### `GET /api/v1/context`
