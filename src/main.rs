@@ -17,6 +17,7 @@ use brain::{
 };
 use clap::{Parser, Subcommand};
 
+use self::cli::brain_token;
 use self::cli::eval::{
     EvalAction, MemoryAction, codemap, finish_debug, kept_options, record_history,
 };
@@ -606,6 +607,9 @@ fn main() -> anyhow::Result<()> {
                     jobs,
                     served,
                     two_step,
+                    search_loop,
+                    url,
+                    steps,
                     base,
                     part,
                     no_debug,
@@ -617,6 +621,11 @@ fn main() -> anyhow::Result<()> {
                 None
             } else {
                 eval::debug::debug_path(out.as_deref(), state.as_deref(), "judge")
+            };
+            let token = if search_loop {
+                brain_token()?
+            } else {
+                String::new()
             };
             let verdicts = eval::judge::run(&eval::judge::Args {
                 report: &report,
@@ -630,6 +639,15 @@ fn main() -> anyhow::Result<()> {
                 jobs,
                 served,
                 two_step,
+                search_loop: url
+                    .as_deref()
+                    .filter(|_| search_loop)
+                    .map(|url| eval::judge::Loop {
+                        url,
+                        token: &token,
+                        steps,
+                        timeout: eval::judge::SERVER_TIMEOUT,
+                    }),
                 part: part.part(),
                 base: base.as_deref(),
                 debug: debug.as_deref(),

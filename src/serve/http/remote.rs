@@ -94,8 +94,19 @@ pub fn remote_search(
     query: &str,
     filters: &Filters,
 ) -> Result<SearchResponse> {
+    remote_search_within(base, token, query, filters, HTTP_TIMEOUT)
+}
+
+/// A search that gives up after `timeout`, for a caller that runs many against another host
+pub fn remote_search_within(
+    base: &str,
+    token: &str,
+    query: &str,
+    filters: &Filters,
+    timeout: Duration,
+) -> Result<SearchResponse> {
     let url = format!("{}/api/search", base.trim_end_matches('/'));
-    let agent = http_agent();
+    let agent = agent_within(timeout);
     let mut req = session::with_token(agent.get(&url), token).query("q", query);
     if let Some(scope) = &filters.scope {
         req = req.query("scope", scope);
@@ -167,8 +178,19 @@ pub fn remote_session_activity(
 }
 
 pub fn remote_get(base: &str, token: &str, id: &str, part: Part<'_>) -> Result<Note> {
+    remote_get_within(base, token, id, part, HTTP_TIMEOUT)
+}
+
+/// A get that gives up after `timeout`
+pub fn remote_get_within(
+    base: &str,
+    token: &str,
+    id: &str,
+    part: Part<'_>,
+    timeout: Duration,
+) -> Result<Note> {
     let url = format!("{}/api/docs/{id}", base.trim_end_matches('/'));
-    let agent = http_agent();
+    let agent = agent_within(timeout);
     let mut req = session::with_token(agent.get(&url), token);
     for (key, value) in [
         ("section", part.section),
@@ -263,6 +285,9 @@ fn post_json(
     Ok((status, text))
 }
 
+/// How long a read from the CLI waits for the server
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What a read says when this machine's login has no token and the server asks for one
 const NO_TOKEN: &str = "brain server returned 401: this machine has no token, and the server asks for one from this address. Set BRAIN_TOKEN, or pipe a token to `brain login --url <URL>`";
 
@@ -283,9 +308,13 @@ fn status_error(status: u16, body: &str, token: &str) -> anyhow::Error {
 }
 
 pub(super) fn http_agent() -> ureq::Agent {
+    agent_within(HTTP_TIMEOUT)
+}
+
+fn agent_within(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_global(Some(timeout))
         .build()
         .into()
 }

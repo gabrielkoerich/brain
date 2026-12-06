@@ -101,4 +101,4 @@ These two need the index to themselves. Stop the server first: they refuse to ru
 | `eval` | Measure search quality and speed. Without a subcommand it runs a query file. See [Evaluation](@/docs/evaluation.md) | `brain eval --file eval/queries.toml` |
 | `eval locomo` | Score recall on the LoCoMo conversations, loaded as agent sessions into a temporary index | `brain eval locomo locomo10.json --out locomo.json` |
 | `eval longmemeval` | Score recall on LongMemEval-S, each question's haystack loaded as agent sessions | `brain eval longmemeval longmemeval_s --out lme.json` |
-| `eval judge` | Answer each question of a report from its hits with an agent, and grade the answers | `brain eval judge locomo.json --command "claude -p" --all --served` |
+| `eval judge` | Answer each question of a report from its hits with an agent, and grade the answers. `--loop` lets the agent search again or `get` a range first | `brain eval judge locomo.json --command "claude -p" --all --served` |

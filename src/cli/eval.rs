@@ -342,8 +342,19 @@ pub(crate) enum EvalAction {
         served: bool,
         /// Show each hit in a compact form, let the reader open up to two, and answer from what
         /// `get` returns for them. Takes a `LoCoMo` report with `opened` and reads served hits
-        #[arg(long)]
+        #[arg(long, conflicts_with = "search_loop")]
         two_step: bool,
+        /// Show the served hits, then let the reader search again or get a range from the brain at
+        /// `--url`, up to `--steps` calls, before it answers. Takes a report with served hits
+        #[arg(long = "loop", requires = "url")]
+        search_loop: bool,
+        /// The running brain the loop searches, which serves the index the report searched. The
+        /// token is `BRAIN_TOKEN`, else the credentials file
+        #[arg(long)]
+        url: Option<String>,
+        /// Reader calls per question in the loop, the answer included
+        #[arg(long, default_value_t = eval::judge::STEPS)]
+        steps: usize,
         /// The verdicts of an earlier run (`--out`): count the questions right now and wrong then, and the reverse
         #[arg(long)]
         base: Option<PathBuf>,
