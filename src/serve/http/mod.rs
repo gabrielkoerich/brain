@@ -6,6 +6,7 @@ mod remote;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -81,27 +82,27 @@ const MAX_BLOCKING: usize = 32;
 /// statements die with it, and tokio's 10 s made a search a minute open and prepare them all again
 const BLOCKING_KEEP_ALIVE: Duration = Duration::from_hours(1);
 
-struct ApiError(StatusCode, &'static str);
+struct ApiError(StatusCode, Cow<'static, str>);
 
 impl ApiError {
     fn unauthorized() -> Self {
-        Self(StatusCode::UNAUTHORIZED, "unauthorized")
+        Self(StatusCode::UNAUTHORIZED, "unauthorized".into())
     }
 
     fn forbidden() -> Self {
-        Self(StatusCode::FORBIDDEN, "forbidden")
+        Self(StatusCode::FORBIDDEN, "forbidden".into())
     }
 
     fn not_found() -> Self {
-        Self(StatusCode::NOT_FOUND, "not found")
+        Self(StatusCode::NOT_FOUND, "not found".into())
     }
 
     fn bad_request() -> Self {
-        Self(StatusCode::BAD_REQUEST, "bad request")
+        Self(StatusCode::BAD_REQUEST, "bad request".into())
     }
 
     fn internal() -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
     }
 }
 
@@ -123,12 +124,15 @@ fn classify(err: anyhow::Error) -> ApiError {
         || err.downcast_ref::<TaskStale>().is_some()
         || err.downcast_ref::<PushConflict>().is_some()
     {
-        return ApiError(StatusCode::CONFLICT, "conflict");
+        return ApiError(StatusCode::CONFLICT, "conflict".into());
     }
     if err.downcast_ref::<DocMissing>().is_some() {
         return ApiError::not_found();
     }
-    if err.downcast_ref::<BadQuery>().is_some() || err.downcast_ref::<BadPush>().is_some() {
+    if let Some(bad) = err.downcast_ref::<BadQuery>() {
+        return ApiError(StatusCode::BAD_REQUEST, bad.0.clone().into());
+    }
+    if err.downcast_ref::<BadPush>().is_some() {
         return ApiError::bad_request();
     }
     eprintln!("request: {err:#}");

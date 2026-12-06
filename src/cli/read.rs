@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Context;
 use brain::config::Config;
 use brain::read::code::{CodeIndex, Mode, StartMap};
-use brain::read::search::{self, Hit, Note, Ref, trace};
+use brain::read::search::{self, Hit, Note, Part, Ref, trace};
 use brain::serve::http::LocalServer;
 use brain::store::filters::{Ask, DETAILED_HITS, Filters, QUERY_VECTOR_WAIT};
 use brain::store::sqlite::{self, WriterBusy};
@@ -164,13 +164,18 @@ pub(crate) fn search(
     Ok(())
 }
 
-pub(crate) fn get(config_path: &Path, id: &str, output: Output) -> anyhow::Result<()> {
+pub(crate) fn get(
+    config_path: &Path,
+    id: &str,
+    part: Part<'_>,
+    output: Output,
+) -> anyhow::Result<()> {
     let note = match brain_url()? {
-        Some(base) => reachable(http::remote_get(&base, &brain_token()?, id))?,
+        Some(base) => reachable(http::remote_get(&base, &brain_token()?, id, part))?,
         None => read_here(
             config_path,
-            |base, token| http::remote_get(base, token, id),
-            |config| search::get(config, id),
+            |base, token| http::remote_get(base, token, id, part),
+            |config| search::get_local(config, id, part),
         )?,
     };
     if output == Output::Json {

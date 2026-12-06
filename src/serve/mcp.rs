@@ -22,7 +22,7 @@ use tokio::task::spawn_blocking;
 
 use crate::config::{Config, ToolGroup};
 use crate::read::code::TOOLS as CODE_TOOLS;
-use crate::read::search::{self, RELATED_DEFAULT, RelatedQuery, SearchHit};
+use crate::read::search::{self, Part, RELATED_DEFAULT, RelatedQuery, SearchHit};
 use crate::read::since::SINCE_LIMIT;
 use crate::store::acl::{Access, AclDeny, refused_line};
 use crate::store::db::{Writer, Written};
@@ -63,7 +63,7 @@ pub const GROUPS: &[(ToolGroup, &[&str])] = &[
 pub const SEARCH_DESCRIPTION: &str = "Search notes and past agent sessions. Each hit has an id, a title, a date and a snippet. A session hit shows the turn that matched, and the first hits add the turns around it in evidence. A sub-agent's hit names its parent session in parent, and reruns counts the sessions with the same title folded into the hit. Answer from the hits when they state the answer or support a conclusion, and prefer the newer of two hits that disagree. Pass detail: \"full\" for the turns around every hit, or call get for a whole body. The query takes Obsidian operators such as tag:work path:projects/ [status:done] -file:draft section:\"Next steps\" task-todo:, and an operator alone is a valid query";
 
 /// What an agent reads of the `get` tool, which the two-step answer judge reads too
-pub const GET_DESCRIPTION: &str = "Get a note by id with its body, rev and links. With section, the body is only that heading's section or ^id block. cite is the [[path#section]] link to paste";
+pub const GET_DESCRIPTION: &str = "Get a note by id with its body, rev and links. With section, the body is only that heading's section or ^id block. With lines, such as 120-180, it is only those lines of a note, and with turns, such as 40-60, only those turns of a session, at most 60. A ranged get reports the range served and the total. cite is the [[path#section]] link to paste";
 
 /// The `_meta` key of `initialize` and `tools/list` that names the groups this server has on
 pub const GROUPS_META: &str = "brain/groups";
@@ -154,6 +154,10 @@ pub struct GetArgs {
     pub id: String,
     /// Return only this part of the body: a heading's text, such as Setup, or a block id, such as ^key
     pub section: Option<String>,
+    /// Return only these lines of a note's file, such as 120-180, the line numbers a search hit reports
+    pub lines: Option<String>,
+    /// Return only these turns of a session, such as 40-60, the turn numbers a search hit reports. At most 60 turns per read
+    pub turns: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -428,12 +432,12 @@ impl Brain {
         Parameters(args): Parameters<GetArgs>,
     ) -> ToolResult {
         self.run(&parts, move |config, writer, caller| {
-            let note = match args.section.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(section) => {
-                    search::get_section(config, writer, &args.id, section, &caller.access)?
-                }
-                None => search::get_with(config, writer, &args.id, &caller.access)?,
+            let part = Part {
+                section: args.section.as_deref(),
+                lines: args.lines.as_deref(),
+                turns: args.turns.as_deref(),
             };
+            let note = search::get_part(config, writer, &args.id, part, &caller.access)?;
             Ok(serde_json::to_string(&note)?)
         })
         .await

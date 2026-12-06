@@ -29,7 +29,7 @@ On the server's host, `remember`, `edit`, `forget`, `handoff`, `rule approve`, `
 | Command | What it does | Example |
 |---|---|---|
 | `search` | Find notes and sessions. Filters: `--scope`, `--project`, `--source`, `--type`, `--status`. `--boost-project` ranks one project higher, `--no-rerank` skips the reranker, `--trace` shows why each hit ranked. A note hit prints as `path:line` | `brain search "deploy order" --project shop --limit 5` |
-| `get` | Print one note with its links and backlinks | `brain get index:12` |
+| `get` | Print one note with its links and backlinks. `--section` prints one heading's section, `--lines 120-180` those lines of a note, `--turns 40-60` those turns of a session, at most 60 | `brain get index:12 --lines 120-180` |
 | `context` | Print the always-rules, the profile, the project's memory index and its handoff | `brain context --project shop` |
 | `handoff` | With no `--body`, print the project's handoff note with its `rev` and dates, and write nothing | `brain handoff --project shop` |
 

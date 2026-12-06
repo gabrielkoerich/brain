@@ -18,14 +18,150 @@ use crate::store::errors::{BadQuery, DocMissing};
 use crate::store::filters::{Filters, filter_sql, source_prefix};
 use crate::store::sqlite::Db;
 use crate::text::entries::{jaccard, tokens};
+use crate::text::scan;
 use crate::{
     store::{catalog, vector},
     text::{frontmatter, section},
 };
 
+/// The most turns one get returns, so a long session is read in parts
+pub const MAX_TURNS: usize = 60;
+
+/// The part of a doc a get returns, the whole body when all three are absent
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Part<'a> {
+    /// A heading's text or a `^id` block
+    pub section: Option<&'a str>,
+    /// Lines of a note's file, such as 120-180, counted from 1 like a search hit's line
+    pub lines: Option<&'a str>,
+    /// Turns of a session, such as 40-60, numbered like a search hit's turns
+    pub turns: Option<&'a str>,
+}
+
+impl<'a> Part<'a> {
+    pub fn lines(range: &'a str) -> Self {
+        Self {
+            lines: Some(range),
+            ..Self::default()
+        }
+    }
+
+    pub fn turns(range: &'a str) -> Self {
+        Self {
+            turns: Some(range),
+            ..Self::default()
+        }
+    }
+}
+
 pub fn get(config: &Config, id: &str) -> Result<Note> {
+    get_local(config, id, Part::default())
+}
+
+/// `get_part` with the owner's access, on a local index
+pub fn get_local(config: &Config, id: &str, part: Part<'_>) -> Result<Note> {
     let writer = local_writer(config)?;
-    get_with(config, &writer, id, &Access::all())
+    get_part(config, &writer, id, part, &Access::all())
+}
+
+/// The note with only the part `part` names in its body
+pub fn get_part(
+    config: &Config,
+    writer: &Writer,
+    id: &str,
+    part: Part<'_>,
+    access: &Access,
+) -> Result<Note> {
+    match (given(part.section), given(part.lines), given(part.turns)) {
+        (None, None, None) => get_with(config, writer, id, access),
+        (Some(section), None, None) => get_section(config, writer, id, section, access),
+        (None, Some(lines), None) => {
+            let range = parse_range("lines", lines)?;
+            let mut note = get_with(config, writer, id, access)?;
+            if note.doc_type == "session" {
+                return Err(BadQuery(format!(
+                    "{} is a session, read its turns with turns, not lines",
+                    note.id
+                ))
+                .into());
+            }
+            note_lines(&mut note, range)?;
+            Ok(note)
+        }
+        (None, None, Some(turns)) => {
+            let range = parse_range("turns", turns)?;
+            let mut note = get_with(config, writer, id, access)?;
+            if note.doc_type != "session" {
+                return Err(BadQuery(format!(
+                    "{} is a note, read its lines with lines, not turns",
+                    note.id
+                ))
+                .into());
+            }
+            session_turns(&mut note, range)?;
+            Ok(note)
+        }
+        _ => Err(BadQuery("pass one of section, lines and turns".into()).into()),
+    }
+}
+
+fn given(arg: Option<&str>) -> Option<&str> {
+    arg.filter(|text| !text.trim().is_empty())
+}
+
+/// `first-last` or one number, both counted from 1
+fn parse_range(what: &str, text: &str) -> Result<(usize, usize)> {
+    let bad = || BadQuery(format!("{what} is a range such as 3-5, not {text}"));
+    let (first, last) = text.split_once('-').unwrap_or((text, text));
+    let first: usize = first.trim().parse().map_err(|_| bad())?;
+    let last: usize = last.trim().parse().map_err(|_| bad())?;
+    if first == 0 || last < first {
+        return Err(bad().into());
+    }
+    Ok((first, last))
+}
+
+/// Keeps lines `first` to `last` of the file in the body. A range that ends past the last line
+/// stops there, and one that starts past it is an error
+fn note_lines(note: &mut Note, (first, last): (usize, usize)) -> Result<()> {
+    let lines: Vec<&str> = note.body.split_inclusive('\n').collect();
+    let total = lines.len();
+    if first > total {
+        return Err(BadQuery(format!(
+            "{} has {total} lines, lines 1-{total} are valid",
+            note.id
+        ))
+        .into());
+    }
+    let last = last.min(total);
+    note.body = lines[first - 1..last].concat();
+    note.lines = Some(format!("{first}-{last}"));
+    note.total = Some(total);
+    Ok(())
+}
+
+/// Keeps turns `first` to `last` of the session in the body, at most `MAX_TURNS` of them. A turn
+/// starts at a level 2 `## user` or `## assistant` heading, the turns search numbers from 1
+fn session_turns(note: &mut Note, (first, last): (usize, usize)) -> Result<()> {
+    let starts: Vec<usize> = scan::headings(&note.body)
+        .iter()
+        .filter(|heading| heading.level == 2 && matches!(heading.text.trim(), "user" | "assistant"))
+        .map(|heading| heading.offset)
+        .collect();
+    let total = starts.len();
+    if first > total {
+        return Err(BadQuery(format!(
+            "{} has {total} turns, turns 1-{total} are valid",
+            note.id
+        ))
+        .into());
+    }
+    let last = last.min(total).min(first + MAX_TURNS - 1);
+    let end = starts.get(last).copied().unwrap_or(note.body.len());
+    note.body = note.body[starts[first - 1]..end].to_string();
+    note.turns = Some(format!("{first}-{last}"));
+    note.total = Some(total);
+    Ok(())
 }
 
 pub fn get_with(config: &Config, writer: &Writer, id: &str, access: &Access) -> Result<Note> {
@@ -134,6 +270,9 @@ pub fn get_with(config: &Config, writer: &Writer, id: &str, access: &Access) -> 
         backlinks,
         body,
         section: None,
+        lines: None,
+        turns: None,
+        total: None,
         cite: link,
     })
 }

@@ -13,7 +13,7 @@ use ureq::typestate::WithoutBody;
 
 use crate::config::Config;
 use crate::read::context::{SessionActivity, SessionContext};
-use crate::read::search::{Note, SearchResponse};
+use crate::read::search::{Note, Part, SearchResponse};
 use crate::store::db::Written;
 use crate::store::filters::Filters;
 use crate::vault::session;
@@ -166,10 +166,19 @@ pub fn remote_session_activity(
     Ok(serde_json::from_str(&body)?)
 }
 
-pub fn remote_get(base: &str, token: &str, id: &str) -> Result<Note> {
+pub fn remote_get(base: &str, token: &str, id: &str, part: Part<'_>) -> Result<Note> {
     let url = format!("{}/api/docs/{id}", base.trim_end_matches('/'));
     let agent = http_agent();
-    let req = session::with_token(agent.get(&url), token);
+    let mut req = session::with_token(agent.get(&url), token);
+    for (key, value) in [
+        ("section", part.section),
+        ("lines", part.lines),
+        ("turns", part.turns),
+    ] {
+        if let Some(value) = value {
+            req = req.query(key, value);
+        }
+    }
     let (status, body) = send(req)?;
     if status != 200 {
         return Err(status_error(status, &body, token));

@@ -28,8 +28,9 @@ use crate::read::search::rank::boosted_score;
 use crate::read::search::served_json;
 use crate::read::search::trace::{self, Trace, TurnScores};
 use crate::read::search::{
-    EVIDENCE_ENDS, Evidence, Hit, Picked, PlacedTurn, Pooled, Ref, SECOND_TURN_HITS, SessionChunk,
-    SessionTurn, TOKEN_BUDGET, TURN_TOKENS, detailed, meaning_words, search, search_with,
+    EVIDENCE_ENDS, Evidence, Hit, MAX_TURNS, Part, Picked, PlacedTurn, Pooled, Ref,
+    SECOND_TURN_HITS, SessionChunk, SessionTurn, TOKEN_BUDGET, TURN_TOKENS, detailed, get_local,
+    meaning_words, search, search_with,
 };
 use crate::store::acl::{Access, Acl};
 use crate::store::db::Writer;
@@ -646,6 +647,49 @@ fn the_pick_serves_each_first_hit_its_best_turn_and_the_best_turns_of_every_sess
             "{evidence:?}"
         );
     }
+}
+
+#[test]
+fn get_with_turns_returns_the_turns_a_search_hit_numbers() {
+    let tree = two_turn_sessions(1);
+    let hit = tree.search("kayak red").remove(0);
+    let evidence = hit.evidence.as_ref().unwrap();
+    assert_eq!(evidence.turn, Some(2), "{evidence:?}");
+    let note = get_local(&tree.config, &hit.id, Part::turns("2-3")).unwrap();
+    assert_eq!(
+        note.body,
+        "## assistant\n\nkayak number 0 was red and it was bought for trip0\n\n## user\n\ntopic0x2a topic0x2b topic0x2c topic0x2d\n\n"
+    );
+    assert_eq!((note.turns.as_deref(), note.total), (Some("2-3"), Some(9)));
+    let also = evidence.also.as_ref().expect("a second turn");
+    let at = also.turn.to_string();
+    let note = get_local(&tree.config, &hit.id, Part::turns(&at)).unwrap();
+    assert!(note.body.contains(&also.text), "{}", note.body);
+
+    let past = get_local(&tree.config, &hit.id, Part::turns("10-12"))
+        .unwrap_err()
+        .to_string();
+    assert!(past.contains("turns 1-9 are valid"), "{past}");
+    let lines = Part::lines("1-3");
+    let err = get_local(&tree.config, &hit.id, lines)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is a session"), "{err}");
+}
+
+#[test]
+fn a_turn_range_serves_at_most_max_turns() {
+    let tree = far_turn_session(MAX_TURNS + 10);
+    let hit = far_hit(&tree);
+    let note = get_local(&tree.config, &hit.id, Part::turns("1-1000")).unwrap();
+    assert_eq!(note.turns, Some(format!("1-{MAX_TURNS}")));
+    assert_eq!(note.total, Some(MAX_TURNS + 14));
+    let headings = note
+        .body
+        .lines()
+        .filter(|line| *line == "## user" || *line == "## assistant")
+        .count();
+    assert_eq!(headings, MAX_TURNS);
 }
 
 #[test]

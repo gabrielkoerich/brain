@@ -55,6 +55,9 @@ pub(super) fn sample_note(doc_type: &str, body: &str) -> Note {
         backlinks: Vec::new(),
         body: body.into(),
         section: None,
+        lines: None,
+        turns: None,
+        total: None,
         cite: "[[vault/a]]".into(),
     }
 }

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::read::search::get::TOKEN_TERM_CAP;
 use crate::read::search::get::{
-    RELATED_DEFAULT, RelatedQuery, get, get_with, related, similar_with,
+    Part, RELATED_DEFAULT, RelatedQuery, get, get_local, get_with, related, similar_with,
 };
 use crate::read::search::lanes::{matches_up_to, rarest};
 use crate::read::search::{identifiers, loose_words, required_words, search};
@@ -175,6 +175,41 @@ fn similar_notes_skip_the_note_itself_and_its_links() {
         !similar.iter().any(|path| path.contains("archived")),
         "{similar:?}"
     );
+}
+
+#[test]
+fn get_with_lines_returns_exactly_those_lines_of_the_file() {
+    let tree = Tree::new();
+    let id = &tree.search("pão")[0].id;
+    let whole = get(&tree.config, id).unwrap();
+    let lines: Vec<&str> = whole.body.split_inclusive('\n').collect();
+    assert!(lines.len() >= 5, "{}", whole.body);
+    let note = get_local(&tree.config, id, Part::lines("3-5")).unwrap();
+    assert_eq!(note.body, lines[2..5].concat());
+    assert_eq!(note.lines.as_deref(), Some("3-5"));
+    assert_eq!(note.total, Some(lines.len()));
+
+    let total = lines.len();
+    let past = get_local(
+        &tree.config,
+        id,
+        Part::lines(&format!("{}-{}", total + 1, total + 9)),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        past.contains(&format!("lines 1-{total} are valid")),
+        "{past}"
+    );
+    let turns = Part::turns("1-2");
+    let err = get_local(&tree.config, id, turns).unwrap_err().to_string();
+    assert!(err.contains("is a note"), "{err}");
+    for bad in ["0-2", "5-3", "a-b"] {
+        assert!(
+            get_local(&tree.config, id, Part::lines(bad)).is_err(),
+            "{bad}"
+        );
+    }
 }
 
 #[test]

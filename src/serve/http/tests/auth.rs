@@ -10,7 +10,7 @@ use super::{
     Answer, REFUSED, Tree, answer, paths_of, post, post_with, request, request_with, write_acl,
 };
 use crate::config::Net;
-use crate::read::search::SearchResponse;
+use crate::read::search::{Part, SearchResponse};
 use crate::serve::http::auth::{
     Client, FORWARDED, FORWARDED_FOR, FORWARDED_HOST, PROXY_SIGNS, client_addr, from_a_page,
     host_name, names_this_server, net_client, refusal_prefix, trusted_notice,
@@ -839,16 +839,33 @@ fn a_token_cannot_see_personal_rows_and_auth_fails_closed() {
             .into_iter()
             .collect()
     );
-    let denied = remote_get(&base, &agent, &personal_id).unwrap_err();
+    let denied = remote_get(&base, &agent, &personal_id, Part::default()).unwrap_err();
     let denied = format!("{denied:#}");
     assert!(denied.contains("403"), "{denied}");
     assert!(!denied.contains("secretword"), "{denied}");
     assert!(!denied.contains("Hidden ledger"), "{denied}");
 
-    let note = remote_get(&base, &agent, &shop_id).unwrap();
+    let note = remote_get(&base, &agent, &shop_id, Part::default()).unwrap();
     assert_eq!(note.path, "vault/projects/shop/public.md");
     assert!(note.links.is_empty(), "{:?}", note.links);
     assert!(note.backlinks.is_empty(), "{:?}", note.backlinks);
+    let total = note.body.split_inclusive('\n').count();
+    let ranged = remote_get(&base, &agent, &shop_id, Part::lines("2-3")).unwrap();
+    assert_eq!(ranged.body.lines().count(), 2, "{}", ranged.body);
+    assert_eq!(ranged.lines.as_deref(), Some("2-3"));
+    let past = remote_get(&base, &agent, &shop_id, Part::lines("999")).unwrap_err();
+    let past = format!("{past:#}");
+    assert!(
+        past.contains(&format!("lines 1-{total} are valid")),
+        "{past}"
+    );
+    let (status, body) = request(
+        &base,
+        Some(&agent),
+        &format!("/api/v1/docs/{shop_id}?turns=1-2"),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("is a note"), "{body}");
 
     write_acl(&tree.acl, "this is not toml {{{");
     thread::sleep(Duration::from_millis(500));

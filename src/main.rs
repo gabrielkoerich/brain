@@ -7,7 +7,7 @@ use brain::client::discover::Consent;
 use brain::eval::copy::{self, Kind};
 use brain::eval::{self, EVAL_VECTOR_WAIT};
 use brain::ml::device::Device;
-use brain::read::search::trace;
+use brain::read::search::{Part, trace};
 use brain::store::filters::QUERY_VECTOR_WAIT;
 use brain::vault::capture::Target;
 use brain::{
@@ -147,6 +147,15 @@ enum Command {
     Get {
         /// Doc id, such as 12 or personal:12
         id: String,
+        /// Print only this heading's section or ^id block
+        #[arg(long)]
+        section: Option<String>,
+        /// Print only these lines of a note, such as 120-180
+        #[arg(long, conflicts_with_all = ["section", "turns"])]
+        lines: Option<String>,
+        /// Print only these turns of a session, such as 40-60, at most 60
+        #[arg(long, conflicts_with_all = ["section", "lines"])]
+        turns: Option<String>,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -760,8 +769,24 @@ fn main() -> anyhow::Result<()> {
             if reader { Via::Reader } else { Via::Auto },
             trace.then_some(trace::TOP),
         ),
-        Command::Get { id, json } => {
-            get(&config, &id, if json { Output::Json } else { Output::Text })
+        Command::Get {
+            id,
+            section,
+            lines,
+            turns,
+            json,
+        } => {
+            let part = Part {
+                section: section.as_deref(),
+                lines: lines.as_deref(),
+                turns: turns.as_deref(),
+            };
+            get(
+                &config,
+                &id,
+                part,
+                if json { Output::Json } else { Output::Text },
+            )
         }
         // The SessionStart hook runs on agent machines that have a URL and a token but no config file
         Command::Context {
