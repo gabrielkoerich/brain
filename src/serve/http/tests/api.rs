@@ -1152,9 +1152,11 @@ fn searches_and_a_write_during_the_claim_scrub_never_wait_and_it_ends() {
     let scrubbed = || {
         sqlite::open_reader(&index)
             .unwrap()
-            .query_row("SELECT count(*) FROM scrubs", [], |row| {
-                row.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM scrubs WHERE name = 'claims'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap()
             > 0
     };

@@ -24,6 +24,7 @@ use crate::ml::gpu::{Mode, OnCuda, Probe, Work};
 use crate::store::catalog::Keeper;
 use crate::store::fts::Tidy;
 use crate::store::jobs::Jobs;
+use crate::store::offsets::Offsets;
 use crate::store::scrub::Scrub;
 use crate::store::split::Split;
 use crate::store::sqlite::Db;
@@ -106,6 +107,7 @@ pub(super) fn writer_loop(state: LoopState) {
     let mut scrub = Scrub::new(Arc::clone(&jobs));
     let mut split = Split::new(Arc::clone(&jobs), &index, &personal);
     let mut tidy = Tidy::new(Arc::clone(&jobs));
+    let mut offsets = Offsets::new(Arc::clone(&jobs), config.as_ref(), &index, &personal);
     let mut git = config.as_ref().map(|config| GitState {
         vault: config.vault.clone(),
         dirty: false,
@@ -176,6 +178,7 @@ pub(super) fn writer_loop(state: LoopState) {
         }
         scrub.poll(&index, &personal, &closing);
         split.poll(&index, &personal, &closing);
+        offsets.poll(&index, &personal, config.as_ref(), &closing);
         // A query embed takes the models ahead of the next chunk group, and commands still run meanwhile
         let querying = waiting.load(Ordering::SeqCst) > 0;
         if !querying {
@@ -259,7 +262,7 @@ pub(super) fn writer_loop(state: LoopState) {
             }
         } else if polls_gpu {
             // Poll while idle so a training job can unload the GPU, and sooner when the scrub has a step
-            let wait = [scrub.wait(), split.wait(), tidy.wait()]
+            let wait = [scrub.wait(), split.wait(), offsets.wait(), tidy.wait()]
                 .into_iter()
                 .flatten()
                 .min()
@@ -275,10 +278,17 @@ pub(super) fn writer_loop(state: LoopState) {
                 .as_ref()
                 .filter(|git| git.dirty)
                 .map(|git| GIT_EVERY.saturating_sub(git.last.elapsed()));
-            let wait = [git_wait, scrub.wait(), split.wait(), tidy.wait(), retry]
-                .into_iter()
-                .flatten()
-                .min();
+            let wait = [
+                git_wait,
+                scrub.wait(),
+                split.wait(),
+                offsets.wait(),
+                tidy.wait(),
+                retry,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             match wait {
                 Some(wait) => match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
                     Ok(command) => Some(command),
