@@ -70,6 +70,8 @@ A new release can carry a database migration, which runs when brain opens the in
 
 The search models record their name and dimension with each vector. When a release changes the model, brain ignores the old vectors and embeds again in the background, and search uses keywords for the passages that wait.
 
+An index from before passages stored their place in the file gets it once, after the upgrade: brain finds each note passage's text in its file, so its search hits carry `line`. A passage whose file changed since it was indexed gets its place when the note is indexed again. The `offsets` job in `/health` shows the fill, and a row in `scrubs` marks it done.
+
 ## Health
 
 `GET /health` needs no token, so a monitor or a container health check can call it.
