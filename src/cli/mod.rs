@@ -57,6 +57,6 @@ fn brain_url() -> anyhow::Result<Option<String>> {
 
 /// `BRAIN_TOKEN`, else the credentials file. Empty for a login with no token, which sends no
 /// bearer header, see `session::with_token`
-fn brain_token() -> anyhow::Result<String> {
+pub(crate) fn brain_token() -> anyhow::Result<String> {
     Ok(credentials::resolve()?.1.unwrap_or_default())
 }

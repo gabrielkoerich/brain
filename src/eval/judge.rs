@@ -2,6 +2,8 @@
 //! report from its hits with an agent command, then have a command grade the answer against the
 //! dataset's, with brain's prompts or with the benchmark's own (`--protocol`)
 
+mod looped;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
@@ -9,7 +11,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,14 +19,17 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::looped::Stop;
+pub use self::looped::{Loop, SERVER_TIMEOUT, STEPS};
 use crate::eval::codemap::run_for;
 use crate::eval::debug::{commit, create, write_line};
 use crate::eval::hash;
-use crate::eval::locomo::session_of;
+use crate::eval::locomo::{self, session_of};
+use crate::eval::longmemeval;
 use crate::eval::preflight::load_warning;
 use crate::eval::protocol::{
-    LOCOMO_SHA256, Protocol, longmemeval_answer, longmemeval_grade, longmemeval_history,
-    longmemeval_label, refuses, title_date,
+    LOCOMO_SHA256, LONGMEMEVAL_SHA256, Protocol, longmemeval_answer, longmemeval_grade,
+    longmemeval_history, longmemeval_label, refuses, title_date,
 };
 use crate::serve::mcp::{GET_DESCRIPTION, SEARCH_DESCRIPTION};
 use crate::text::fsio::atomic_write;
@@ -141,6 +146,17 @@ pub struct Judged {
     pub search_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_tokens: Option<usize>,
+    /// The loop mode only: reader calls, the answer included
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<usize>,
+    /// The loop mode only: searches the reader read, the first one included, and gets
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub searches: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gets: Option<usize>,
+    /// The loop mode only: from the first reader call to the answer, searches included
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -161,6 +177,13 @@ pub struct Score {
     pub search_tokens: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_tokens: Option<f64>,
+    /// The loop mode only: means per question
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub searches: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall_ms: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -173,6 +196,9 @@ pub struct Verdicts {
     pub judge_command: String,
     /// The reader saw compact hits, opened up to two and answered from what `get` returned
     pub two_step: bool,
+    /// The loop mode's reader calls per question, when the reader could search again and get
+    #[serde(rename = "loop", skip_serializing_if = "Option::is_none")]
+    pub search_loop: Option<usize>,
     /// `LongMemEval` abstention questions missing from the report, which the official score counts
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abstention_left_out: Option<usize>,
@@ -293,6 +319,8 @@ pub struct Args<'a> {
     pub served: bool,
     /// Show compact hits, let the reader open up to two, and answer from what `get` returns
     pub two_step: bool,
+    /// Let the reader search again or get a range from a running brain before it answers
+    pub search_loop: Option<Loop<'a>>,
     pub part: Part,
     /// The verdicts file of an earlier run, which the wins and losses are counted against
     pub base: Option<&'a Path>,
@@ -308,10 +336,12 @@ struct Step {
     cached: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 struct Steps {
     /// The two-step mode's first call, which names the hits to open
     pick: Option<Step>,
+    /// The loop mode's reader calls, the answer included
+    reads: Vec<Step>,
     answer: Option<Step>,
     grade: Option<Step>,
 }
@@ -321,11 +351,26 @@ pub fn run(args: &Args<'_>) -> Result<Verdicts> {
         .with_context(|| format!("read {}", args.report.display()))?;
     let report: Report = serde_json::from_str(&text)
         .with_context(|| format!("parse {} as a locomo report", args.report.display()))?;
-    if args.two_step && args.protocol != Protocol::Brain {
-        bail!(
-            "--two-step answers with brain's prompts, so it takes no --protocol {}",
-            args.protocol.name()
-        );
+    for (on, flag) in [
+        (args.two_step, "--two-step"),
+        (args.search_loop.is_some(), "--loop"),
+    ] {
+        if on && args.protocol != Protocol::Brain {
+            bail!(
+                "{flag} answers with brain's prompts, so it takes no --protocol {}",
+                args.protocol.name()
+            );
+        }
+    }
+    if args.two_step && args.search_loop.is_some() {
+        bail!("--two-step and --loop are two modes, pick one");
+    }
+    if args
+        .search_loop
+        .as_ref()
+        .is_some_and(|looped| looped.steps == 0)
+    {
+        bail!("--steps must be at least 1");
     }
 
     check_dataset(args.protocol, report.dataset.as_deref(), args.report)?;
@@ -336,7 +381,7 @@ pub fn run(args: &Args<'_>) -> Result<Verdicts> {
         .filter(|case| args.part.keeps(&case.conversation, &case.question))
         .collect();
     let questions = sample(in_part, if args.all { usize::MAX } else { PER_CATEGORY });
-    let served = args.served || args.two_step;
+    let served = args.served || args.two_step || args.search_loop.is_some();
     if served
         && questions
             .iter()
@@ -365,26 +410,47 @@ pub fn run(args: &Args<'_>) -> Result<Verdicts> {
             Context::Chunks
         },
         opened: args.two_step.then_some(&report.opened),
+        search_loop: args.search_loop.as_ref(),
+        project: if report.dataset.as_deref() == Some(LONGMEMEVAL_SHA256) {
+            longmemeval::project
+        } else {
+            locomo::project
+        },
     };
 
     let next = AtomicUsize::new(0);
     let done = Mutex::new(Vec::with_capacity(questions.len()));
+    // A server that fails ends the run, since every later question would fail the same way
+    let stopped = AtomicBool::new(false);
+    let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     thread::scope(|scope| {
         for _ in 0..args.jobs.max(1) {
             scope.spawn(|| {
-                loop {
+                while !stopped.load(Ordering::Relaxed) {
                     let at = next.fetch_add(1, Ordering::Relaxed);
                     let Some(question) = questions.get(at) else {
                         break;
                     };
-                    let (judged, steps) = caller.judge(question);
-                    if let Ok(mut done) = done.lock() {
-                        done.push((at, judged, steps));
+                    match caller.judge(question) {
+                        Ok((judged, steps)) => {
+                            if let Ok(mut done) = done.lock() {
+                                done.push((at, judged, steps));
+                            }
+                        }
+                        Err(err) => {
+                            stopped.store(true, Ordering::Relaxed);
+                            if let Ok(mut failed) = failed.lock() {
+                                failed.get_or_insert(err);
+                            }
+                        }
                     }
                 }
             });
         }
     });
+    if let Some(err) = failed.into_inner().ok().flatten() {
+        return Err(err.context("the brain the loop searches failed, so the run stopped"));
+    }
     let mut done = done.into_inner().unwrap_or_default();
     done.sort_by_key(|(at, _, _)| *at);
     if let Some(path) = args.debug {
@@ -425,6 +491,7 @@ pub fn run(args: &Args<'_>) -> Result<Verdicts> {
         command: args.command.to_string(),
         judge_command: judge_command.to_string(),
         two_step: args.two_step,
+        search_loop: args.search_loop.as_ref().map(|looped| looped.steps),
         abstention_left_out: report
             .abstention
             .filter(|left_out| args.protocol == Protocol::LongMemEval && *left_out > 0),
@@ -456,6 +523,10 @@ fn write_debug(path: &Path, args: &Args<'_>, done: &[(usize, Judged, Steps)]) ->
             "judge_command": args.judge_command.unwrap_or(args.command),
             "served": args.served,
             "two_step": args.two_step,
+            "loop": args.search_loop.as_ref().map(|looped| serde_json::json!({
+                "url": looped.url,
+                "steps": looped.steps,
+            })),
             "jobs": args.jobs,
         }),
     )?;
@@ -464,6 +535,7 @@ fn write_debug(path: &Path, args: &Args<'_>, done: &[(usize, Judged, Steps)]) ->
         for step in [steps.pick, steps.answer, steps.grade]
             .into_iter()
             .flatten()
+            .chain(steps.reads.iter().copied())
         {
             calls += 1;
             cached += usize::from(step.cached);
@@ -481,6 +553,9 @@ fn write_debug(path: &Path, args: &Args<'_>, done: &[(usize, Judged, Steps)]) ->
                 "error": judged.error,
                 "opened": judged.opened,
                 "pick": steps.pick,
+                "reads": steps.reads,
+                "searches": judged.searches,
+                "gets": judged.gets,
                 "answer": steps.answer,
                 "grade": steps.grade,
             }),
@@ -802,6 +877,9 @@ struct Caller<'a> {
     context: Context,
     /// What `get` returns by path, in the two-step mode only
     opened: Option<&'a HashMap<String, String>>,
+    search_loop: Option<&'a Loop<'a>>,
+    /// The project a question's later searches filter on, so each searches only its own sessions
+    project: fn(&str) -> String,
 }
 
 /// What the answer call of a question is sent
@@ -870,13 +948,13 @@ impl Caller<'_> {
         }
     }
 
-    fn judge(&self, question: &Case) -> (Judged, Steps) {
+    /// `Err` only when the running brain of the loop mode failed, which ends the run
+    fn judge(&self, question: &Case) -> Result<(Judged, Steps)> {
         let mut steps = Steps::default();
-        let gold = question.answer.clone().unwrap_or_default();
         let mut judged = Judged {
             conversation: question.conversation.clone(),
             question: question.question.clone(),
-            gold: gold.clone(),
+            gold: question.answer.clone().unwrap_or_default(),
             category: question.category,
             kind: question.kind.clone(),
             answer: None,
@@ -887,8 +965,37 @@ impl Caller<'_> {
             opened_right: None,
             search_tokens: None,
             open_tokens: None,
+            steps: None,
+            searches: None,
+            gets: None,
+            wall_ms: None,
             error: None,
         };
+        if let Some(search_loop) = self.search_loop {
+            let answer = match self.read_loop(question, search_loop) {
+                Ok(looped) => {
+                    judged.context_tokens = looped.tokens;
+                    judged.steps = Some(looped.steps);
+                    judged.searches = Some(looped.searches);
+                    judged.gets = Some(looped.gets);
+                    judged.wall_ms = Some(looped.wall_ms);
+                    steps.reads = looped.calls;
+                    looped.answer
+                }
+                Err(Stop::Server(err)) => return Err(err),
+                Err(Stop::Reader(err)) => {
+                    judged.error = Some(format!("answer: {err:#}"));
+                    return Ok((judged, steps));
+                }
+            };
+            let Some(answer) = answer else {
+                // Every step went to calls, so the reader gave no answer, which is a refusal
+                judged.refused = true;
+                judged.correct = Some(false);
+                return Ok((judged, steps));
+            };
+            return Ok(self.grade(question, &answer, judged, steps));
+        }
         let reading = match self.opened {
             Some(opened) => self.open(question, opened, &mut judged, &mut steps),
             None => self.reading(question),
@@ -897,7 +1004,7 @@ impl Caller<'_> {
             Ok(reading) => reading,
             Err(err) => {
                 judged.error = Some(format!("answer prompt: {err:#}"));
-                return (judged, steps);
+                return Ok((judged, steps));
             }
         };
         judged.context_tokens = reading.context_tokens;
@@ -908,13 +1015,24 @@ impl Caller<'_> {
             }
             Err(err) => {
                 judged.error = Some(format!("answer: {err:#}"));
-                return (judged, steps);
+                return Ok((judged, steps));
             }
         };
-        judged.refused = refuses(&answer);
-        judged.answer = Some(answer.clone());
+        Ok(self.grade(question, &answer, judged, steps))
+    }
+
+    /// Grades `answer` and fills in the rest of `judged`
+    fn grade(
+        &self,
+        question: &Case,
+        answer: &str,
+        mut judged: Judged,
+        mut steps: Steps,
+    ) -> (Judged, Steps) {
+        judged.refused = refuses(answer);
+        judged.answer = Some(answer.to_string());
         let asked = self
-            .grade_prompt(question, &gold, &answer)
+            .grade_prompt(question, &judged.gold, answer)
             .and_then(|prompt| self.ask(self.judge_command, &prompt));
         match asked {
             Ok((reply, step)) => {
@@ -1034,7 +1152,7 @@ fn score(category: String, judged: &[&Judged]) -> Score {
     let n = judged.len().max(1) as f64;
     let answered = judged
         .iter()
-        .filter(|judged| judged.answer.is_some())
+        .filter(|judged| judged.answer.is_some() || judged.refused)
         .count();
     let refused = judged.iter().filter(|judged| judged.refused).count();
     let mean = |value: &dyn Fn(&Judged) -> Option<f64>| {
@@ -1055,6 +1173,9 @@ fn score(category: String, judged: &[&Judged]) -> Score {
         opened_right: mean(&|judged| judged.opened_right.map(f64::from)),
         search_tokens: mean(&|judged| judged.search_tokens.map(|tokens| tokens as f64)),
         open_tokens: mean(&|judged| judged.open_tokens.map(|tokens| tokens as f64)),
+        steps: mean(&|judged| judged.steps.map(|steps| steps as f64)),
+        searches: mean(&|judged| judged.searches.map(|searches| searches as f64)),
+        wall_ms: mean(&|judged| judged.wall_ms.map(|ms| ms as f64)),
     }
 }
 
@@ -1071,6 +1192,12 @@ pub fn table(verdicts: &Verdicts) -> String {
     if verdicts.two_step {
         out.push_str("mode: two steps, compact hits then up to two opened\n");
     }
+    if let Some(steps) = verdicts.search_loop {
+        let _ = writeln!(
+            out,
+            "mode: loop, served hits then up to {steps} reader calls that search or get"
+        );
+    }
     let width = verdicts
         .scores
         .iter()
@@ -1085,6 +1212,9 @@ pub fn table(verdicts: &Verdicts) -> String {
     );
     if verdicts.two_step {
         out.push_str("  opened_right  search_tokens  open_tokens");
+    }
+    if verdicts.search_loop.is_some() {
+        out.push_str("  steps  searches  wall_ms");
     }
     out.push('\n');
     for score in &verdicts.scores {
@@ -1105,6 +1235,15 @@ pub fn table(verdicts: &Verdicts) -> String {
                 score.opened_right.unwrap_or_default(),
                 score.search_tokens.unwrap_or_default(),
                 score.open_tokens.unwrap_or_default()
+            );
+        }
+        if verdicts.search_loop.is_some() {
+            let _ = write!(
+                out,
+                "  {:>5.2}  {:>8.2}  {:>7.0}",
+                score.steps.unwrap_or_default(),
+                score.searches.unwrap_or_default(),
+                score.wall_ms.unwrap_or_default()
             );
         }
         out.push('\n');
@@ -1217,6 +1356,7 @@ mod tests {
             jobs: 2,
             served: false,
             two_step: false,
+            search_loop: None,
             part: Part::All,
             base: None,
             debug: Some(&debug),
@@ -1289,6 +1429,7 @@ mod tests {
             jobs: 1,
             served,
             two_step: false,
+            search_loop: None,
             part: Part::All,
             base: None,
             debug: None,
@@ -1356,6 +1497,7 @@ mod tests {
             jobs: 1,
             served: true,
             two_step: false,
+            search_loop: None,
             part: Part::All,
             base: None,
             debug: None,
@@ -1439,6 +1581,7 @@ mod tests {
             jobs: 1,
             served: false,
             two_step: false,
+            search_loop: None,
             part: Part::All,
             base: None,
             debug: None,
@@ -1555,6 +1698,7 @@ mod tests {
             jobs: 1,
             served: false,
             two_step: false,
+            search_loop: None,
             part: Part::All,
             base: Some(&base),
             debug: None,
@@ -1612,6 +1756,7 @@ mod tests {
             jobs: 1,
             served: true,
             two_step: false,
+            search_loop: None,
             part: Part::All,
             base: None,
             debug: None,
