@@ -57,7 +57,8 @@ use self::pages::{
 };
 pub use self::remote::{
     LocalServer, live_local_server, local_server, remote_admin, remote_context, remote_get,
-    remote_handoff, remote_post, remote_search, remote_session_activity, remote_write,
+    remote_get_within, remote_handoff, remote_post, remote_search, remote_search_within,
+    remote_session_activity, remote_write,
 };
 use self::remote::{local_server_path, local_url, write_local_server};
 use crate::config::Config;
