@@ -897,8 +897,10 @@ fn memory_parts(
 }
 
 /**
- * How each entry prints: the newest whole while they fit, then each older one short, then the rest
- * left out. Every step keeps room for `trailer` tokens while an older entry is still to place
+ * How each entry prints. When the short line of every entry fits beside the newest whole, the newest
+ * print whole as long as the short lines of the older ones still fit. Else the newest print whole
+ * while they fit, then the older ones short, then the rest are left out, each step keeping room for
+ * `trailer` tokens while an older entry is still to place
  **/
 fn fit_budget(parts: &[&Part], room: usize, trailer: usize) -> Vec<Shown> {
     let mut order: Vec<usize> = (0..parts.len())
@@ -915,6 +917,29 @@ fn fit_budget(parts: &[&Part], room: usize, trailer: usize) -> Vec<Shown> {
             }
         })
         .collect();
+
+    let shorts: usize = order.iter().map(|at| parts[*at].tokens(Shown::Short)).sum();
+    if let Some(mut room) = room.checked_sub(shorts) {
+        let mut planned = shown.clone();
+        let mut whole = true;
+        for &at in &order {
+            let (full, short) = (
+                parts[at].tokens(Shown::Full),
+                parts[at].tokens(Shown::Short),
+            );
+            whole = whole && full.saturating_sub(short) <= room;
+            if whole {
+                room -= full.saturating_sub(short);
+                planned[at] = Shown::Full;
+            } else {
+                planned[at] = Shown::Short;
+            }
+        }
+        if order.first().is_none_or(|at| planned[*at] == Shown::Full) {
+            return planned;
+        }
+    }
+
     let mut room = room;
     let mut next = 0;
     for mode in [Shown::Full, Shown::Short] {
@@ -2220,6 +2245,39 @@ mod tests {
         let part = budgeted_part(&text);
         assert!(part.contains(&full(1)), "{part}");
         assert!(!part.contains(&full(5)), "{part}");
+    }
+
+    #[test]
+    fn a_budget_that_holds_every_short_line_keeps_every_entry_and_the_newest_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = 220;
+        let config = budget_shop(dir.path(), Some(budget));
+        let text = context_text(&config, Some("shop"), None, None, &Access::all()).unwrap();
+        let part = budgeted_part(&text);
+        assert!(
+            count_tokens(part) <= budget,
+            "{}: {part}",
+            count_tokens(part)
+        );
+        let profile = doc_id(&config, "vault/global/profile.md");
+        assert!(
+            part.starts_with(&format!(
+                "# Profile\n- Profile (2026-01-01, `get {profile}`)\n\n# Memory\n"
+            )),
+            "{part}"
+        );
+        for day in 1..=4 {
+            let id = doc_id(&config, &format!("vault/projects/shop/memory/m{day}.md"));
+            let short = format!("- Memory {day} (2026-11-0{day}, `get {id}`)");
+            assert!(part.contains(&short), "{part}");
+        }
+        for day in 5..=6 {
+            assert!(
+                part.contains(&format!("- [Memory {day}](m{day}.md)")),
+                "{part}"
+            );
+        }
+        assert!(!part.contains("left out"), "{part}");
     }
 
     #[test]
