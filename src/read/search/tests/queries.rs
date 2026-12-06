@@ -3,7 +3,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
 
 use super::{
     NearEmbedder, Stall, StallHook, Tree, Unstall, config_for, notes_only, operator_tree, paths,
@@ -18,10 +21,12 @@ use crate::read::search::{identifiers, loose_words, required_words, search};
 use crate::store::acl::{Access, Acl, AclDeny};
 use crate::store::db::{Chunk, Doc, Link, Writer};
 use crate::store::filters::Filters;
+use crate::store::offsets::Offsets;
 use crate::store::sqlite::Db;
 use crate::testing::NO_WAIT;
 use crate::text::props::Props;
 use crate::{
+    clock,
     store::{sqlite, vector},
     upkeep::ingest,
 };
@@ -1021,4 +1026,114 @@ fn a_note_hit_carries_the_line_its_chunk_starts_at() {
     .unwrap();
     let hits = tree.search("pangolin");
     assert_eq!(hits[0].line, None);
+}
+
+#[test]
+fn an_older_note_gets_its_offsets_once_and_a_changed_one_stays_without() {
+    let mut content = String::from("---\nname: old\ntitle: Old\nscope: global\n---\n\n# Old\n");
+    let words = ["quokka", "narwhal", "axolotl", "pangolin"];
+    let mut row = 0;
+    for word in words {
+        let _ = write!(content, "\n## About the {word}\n\n");
+        for _ in 0..60 {
+            row += 1;
+            let _ = writeln!(
+                content,
+                "Row {row} says the {word} walks past the old harbour before the tide turns."
+            );
+        }
+    }
+    let changed =
+        "---\nname: moved\ntitle: Moved\nscope: global\n---\n\n# Moved\n\nThe wombat sleeps.\n";
+    // More notes than one step reads, so the fill runs on the writer between commands
+    let mut files: Vec<(String, String)> = (0..60)
+        .map(|n| {
+            (
+                format!("global/filler-{n}.md"),
+                format!("# Filler {n}\n\nfiller body {n}\n"),
+            )
+        })
+        .collect();
+    files.push(("global/old.md".to_string(), content.clone()));
+    files.push(("global/moved.md".to_string(), changed.to_string()));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(rel, text)| (rel.as_str(), text.as_str()))
+        .collect();
+    let tree = notes_only(&files);
+    // The index as a release before offsets left it, and a file edited since
+    let conn = Connection::open(tree.config.index_db()).unwrap();
+    conn.execute_batch(
+        "UPDATE chunks SET byte_start = NULL; DELETE FROM scrubs WHERE name = 'offsets';",
+    )
+    .unwrap();
+    fs::write(
+        tree.config.vault.join("global/moved.md"),
+        changed.replace("sleeps", "wakes"),
+    )
+    .unwrap();
+    let starts = |path: &str| -> Vec<Option<i64>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.byte_start FROM chunks c JOIN docs d ON d.id = c.doc_id
+                 WHERE d.path = ?1 ORDER BY c.ordinal",
+            )
+            .unwrap();
+        stmt.query_map([path], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let indexed = |path: &str| -> (String, i64) {
+        conn.query_row(
+            "SELECT group_concat(c.text, '|'), sum(c.id) FROM chunks c JOIN docs d ON d.id = c.doc_id
+             WHERE d.path = ?1",
+            [path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let before = indexed("vault/global/old.md");
+
+    let writer = Writer::open(&tree.config).unwrap();
+    let deadline = Instant::now() + NO_WAIT;
+    loop {
+        let (jobs, _) = writer.jobs().snapshot(clock::now_secs());
+        if jobs.get("offsets").is_some_and(|job| job.last_ok.is_some()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the fill never ended: {jobs:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(writer);
+    let filled = starts("vault/global/old.md");
+    assert!(filled.len() > 2, "{filled:?}");
+    assert!(filled.iter().all(Option::is_some), "{filled:?}");
+    assert_eq!(starts("vault/global/moved.md"), [None]);
+    // Only the offsets changed, so each chunk keeps its id, its text and with them its vector and FTS row
+    assert_eq!(indexed("vault/global/old.md"), before);
+
+    for word in words {
+        let hits = tree.search(word);
+        let hit = hits
+            .iter()
+            .find(|hit| hit.path == "vault/global/old.md")
+            .unwrap();
+        let text: String = conn
+            .query_row(
+                "SELECT text FROM chunks WHERE id = ?1",
+                [hit.chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let first = text.trim_start().lines().next().unwrap();
+        let at = content.find(first).unwrap();
+        let line = 1 + content[..at].matches('\n').count();
+        assert_eq!(hit.line, Some(line), "{word}: {first}");
+    }
+
+    // The marker ends the fill, so a later start reads no file again
+    let personal = Connection::open(tree.config.personal_db()).unwrap();
+    let again = Offsets::new(Arc::default(), Some(&tree.config), &conn, &personal);
+    assert_eq!(again.wait(), None);
 }

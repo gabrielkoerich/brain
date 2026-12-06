@@ -39,6 +39,7 @@ use crate::store::jobs::{
     self, Devices, Findings, HealthReport, Jobs, Outcome, Recorded, SearchLog, SearchRecord,
     SearchesView,
 };
+use crate::store::offsets::OFFSETS;
 use crate::store::scrub::{self, CLAIMS};
 use crate::store::sqlite::{Db, MIGRATIONS, lock_writer, open_reader};
 use crate::store::tasks::Tasks;
@@ -1314,9 +1315,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", current)?;
         tx.commit()?;
     }
-    // A fresh index never held old claims, an older one waits for the server to scrub it
+    // A fresh index never held old claims or chunks with no offset, an older one waits for the server
     if from == 0 {
         scrub::mark(conn, CLAIMS)?;
+        scrub::mark(conn, OFFSETS)?;
     }
     split::finish_small(conn)?;
     fts::secure_delete(conn)?;

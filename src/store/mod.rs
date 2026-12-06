@@ -9,6 +9,7 @@ pub(crate) mod fts;
 pub(crate) mod graph;
 pub mod index;
 pub mod jobs;
+pub(crate) mod offsets;
 pub(crate) mod scrub;
 pub(crate) mod split;
 pub mod sqlite;
