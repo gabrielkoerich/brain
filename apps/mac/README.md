@@ -43,12 +43,32 @@ The server puts an entry in the note of the day it arrives, with its own UTC tim
 Off until you turn it on in the menu. It keeps what was on screen as text, and no image.
 
 - **Timeline.** When the window in front changes, one line is kept: the time, the app and the window title. Titles need the Accessibility permission. Without it the line has the app alone.
-- **Text.** Four seconds after a change, and then at most once a minute while you keep working in the same window, one frame of that window is read with the system's text recognition. The frame is in memory only and is gone as soon as its text is read. This needs the Screen Recording permission and the Accessibility one: a frame is taken only of the window whose title was checked, so a window with no readable title is never read, and neither is another window of the same app, such as a private one behind it. With no key or mouse for two minutes no frame is read.
-- **Never captured:** a window of an excluded app, a browser window whose title marks it private, any window while a password field has the keyboard, and everything while the app is paused. An excluded window leaves no line at all. The first list of excluded apps holds password managers, the system's password and keychain apps, System Settings and this app, and `exclusions` in `settings.json` replaces it.
-- **Once an hour** the lines and texts of the hour become one markdown session. A window that stays open adds only the text no earlier frame of the hour showed. The session is cut at 60,000 characters.
+- **Text.** Four seconds after a change, and then at most once a minute while you keep working in the same window, one frame of that window is read with the system's text recognition. Two frames are never less than ten seconds apart, and with no key or mouse for two minutes none is read. The frame is in memory only and is gone as soon as its text is read. A sheet or dialog over the window is left out of it.
+- **Both permissions are needed for any text**: Screen Recording for the frame, and Accessibility for the title, since a frame is taken only of the window whose title was checked. macOS may ask you to restart the app after you allow Screen Recording, and recent versions show an indicator and ask again from time to time.
+- **Once an hour** the lines and texts become one markdown session. Each window adds only the text it had not shown before, in a fenced block, so no line of it is read as a heading, a link or a tag. The session is cut at 60,000 characters.
+- **Turning it off, or quitting**, hands over what was captured so far, the hour in progress too, and deletes what the destination has no place for. The store on this Mac is then empty.
 - The resource rule applies to every frame, so none is read on battery, under memory pressure or on a hot Mac. The timeline lines are still kept then.
 
-Where it goes: with a folder set in Settings, each hour is a file in `<folder>/Activity/`. With brain, each hour is pushed as a session of the `screen` agent, which the server must list:
+### What is never captured
+
+- A window of an excluded app. The built-in list holds password managers (by a word of their bundle id, which also takes an id with a team prefix), the system's password, keychain, login and screen saver windows, System Settings and this app. An app with no bundle id is excluded.
+- A browser window whose title says it is private, in English, Portuguese, Spanish, German, French and Italian.
+- Any window while a password field has the keyboard, while the screen is locked or another user's session is on the display, and everything while the app is paused.
+- A window with no readable title, another window of the same app than the one in front, and a window that cannot be told apart from another of that app.
+
+An excluded window leaves no line at all. `exclusions` in `settings.json` adds to the built-in lists with `bundles`, `bundleWords` and `titleWords`. It never replaces them.
+
+### What is captured, and you should know
+
+- **A private window whose title does not say so.** Which browsers mark it has not been checked on a real screen yet. If you use private windows in a browser that does not, add that browser to `exclusions`.
+- **Anything on screen in a normal window**: a banking site, a visible password, a `.env` file, a terminal with a token.
+- Common secret shapes are taken out of the text before it is stored: tokens of GitHub, Slack, AWS and the `sk-` kind, JWTs, private key blocks, long hex strings, and the value after `password:`, `token=` and the like. It knows shapes and no context, so a secret of another shape gets through. The brain server redacts again with its own rules. A folder has no server behind it.
+
+### Where it goes
+
+Each stretch of capture has an id with this Mac's name, the hour and the time it began, so two Macs, or two stretches of one hour, never replace each other.
+
+With a folder set in Settings, each stretch is a file in `<folder>/Activity/`. With brain, it is pushed as a session of the `screen` agent, which the server must list:
 
 ```toml
 [[session_agents]]
@@ -58,9 +78,11 @@ scope = "personal"
 
 The login also needs an `admin` grant, the one `brain collect` uses. The server writes the session's frontmatter itself, keeps it in the configured scope, never distills it, and leaves it out of a search that does not name the agent. Ask for it with `[agent:screen]` in a query.
 
-A brain without that table, or a login without the grant, refuses every hour alike. The hours then wait on this Mac, the menu says how many, and they are dropped after seven days. Screen text is never moved to the refused folder, where it would stay for good. A waiting hour never holds a journal entry back.
+A brain without that table, or a login without the grant, refuses every stretch alike. They then wait on this Mac, the menu says how many and why, and they are dropped after seven days. A stretch the server refuses for its own sake, such as one that is too large, is deleted. Screen text is never moved to the refused folder, where it would stay for good, and a waiting stretch never holds a journal entry back.
 
-Text recognition took 0.05 to 0.1 s for a small frame on an M4 Max, after a one-time warm-up of about 25 s the first time the system's model is used.
+The files that hold screen text on this Mac, the hourly store and the queue, are readable by you alone and are left out of backups.
+
+Text recognition took 0.05 to 0.1 s for a small frame on an M4 Max, after a one-time warm-up of about 25 s the first time the system's model is used. Memory and CPU over a work day are not measured yet.
 
 ## Without brain
 
@@ -71,8 +93,8 @@ Set a folder in Settings and the app writes there in place of brain: each entry 
 - An entry is written to disk before it is sent, in `~/Library/Application Support/brain-app/outbox`. It leaves that folder when the destination has it, so a quit or a server that is away loses nothing.
 - The app follows the rule of brain's own spool. Only an answer that carries brain's header stores or refuses an entry. Any other answer, such as a proxy's login page or a redirect, keeps the entry in the queue, and so does a 401 or a 429, which are about the login and the rate. A login with no token sends the client header the server asks for on a trusted network.
 - One flush runs at a time, so a timer and a Save never send the same entry twice.
-- A job that loads a model asks the resource rule first: it waits while the CPU load per core is above the limit, memory is under pressure, the Mac is hot, low power mode is on, or the Mac runs on battery. This version has no such job yet, the rule is in place for the next steps.
-- Pause stops the scheduled journal windows.
+- The resource rule says when costly work may run: it waits while the CPU load per core is above the limit, memory is under pressure, the Mac is hot, low power mode is on, or the Mac runs on battery. Every frame of screen activity asks it, and the model jobs of the next steps will.
+- Pause stops the scheduled journal windows and all screen capture.
 
 ## Decisions
 
@@ -90,7 +112,7 @@ Set a folder in Settings and the app writes there in place of brain: each entry 
 
 ## Measured
 
-On an M4 Max, idle with the menu closed: 75 MB of memory and 0% CPU.
+On an M4 Max, idle with the menu closed and screen activity off: 75 MB of memory and 0% CPU. With screen activity on it is not measured yet.
 
 ## Tests
 

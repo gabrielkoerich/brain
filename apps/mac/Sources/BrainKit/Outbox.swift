@@ -58,11 +58,12 @@ public struct Outbox: Sendable {
     }
 
     private func write(_ entry: Entry, in folder: URL) throws {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // The queue holds what the owner wrote and what was on screen
+        try Private.makeFolder(folder)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted]
-        try encoder.encode(entry).write(to: file(entry, in: folder), options: .atomic)
+        try Private.write(try encoder.encode(entry), to: file(entry, in: folder))
     }
 
     /// Oldest first
@@ -95,39 +96,44 @@ public struct Outbox: Sendable {
     /**
      * Sends every entry the destination takes, oldest first. An entry worth a retry stops the rest
      * of its own kind, since the server is then away or not set up for that kind, and entries of the
-     * other kind still go: an hour of screen text the server does not take never holds a journal
-     * entry back. An entry of a kind the destination has no place for stays untouched
+     * other kind still go. A refused journal entry is set aside with its reason for the owner to
+     * read. Refused screen text is deleted: it is never kept anywhere for good
      **/
     @discardableResult
-    public func flush(takes: (Kind) -> Bool = { _ in true }, _ send: (Entry) async -> Delivery) async -> (stored: Int, refused: Int, left: Int) {
-        var stored = 0
-        var refusedCount = 0
-        var left = 0
-        var stopped = Set<Kind>()
+    public func flush(takes: (Kind) -> Bool = { _ in true }, _ send: (Entry) async -> Delivery) async -> Flushed {
+        var result = Flushed()
         for entry in pending().filter({ takes($0.kind) }) {
-            if stopped.contains(entry.kind) {
-                left += 1
+            if result.waiting[entry.kind] != nil {
+                result.left += 1
                 continue
             }
             switch await send(entry) {
             case .stored:
                 try? FileManager.default.removeItem(at: file(entry, in: folder))
-                stored += 1
+                result.stored += 1
             case .refused(let why):
                 var kept = entry
                 kept.refusal = why
                 // The copy in refused/ is written first, so a failure there leaves the entry in the queue
-                if (try? write(kept, in: refusedFolder)) != nil {
+                if entry.kind == .activity || (try? write(kept, in: refusedFolder)) != nil {
                     try? FileManager.default.removeItem(at: file(entry, in: folder))
                 }
-                refusedCount += 1
-            case .retry:
-                stopped.insert(entry.kind)
-                left += 1
+                result.refused += 1
+            case .retry(let why):
+                result.waiting[entry.kind] = why
+                result.left += 1
             }
         }
-        return (stored, refusedCount, left)
+        return result
     }
+}
+
+/// What a flush did, and for each kind that waits, why
+public struct Flushed: Equatable, Sendable {
+    public var stored = 0
+    public var refused = 0
+    public var left = 0
+    public var waiting: [Kind: String] = [:]
 }
 
 /**
@@ -141,7 +147,7 @@ public actor Courier {
 
     public init() {}
 
-    public func run(outbox: Outbox, sink: Sink) async -> (status: String, again: Bool)? {
+    public func run(outbox: Outbox, sink: Sink) async -> (status: String, again: Bool, waiting: [Kind: String])? {
         if running {
             again = true
             return nil
@@ -150,9 +156,7 @@ public actor Courier {
         again = false
         defer { running = false }
         let status = await sink.status()
-        // Screen text that no destination took in a week is dropped
-        outbox.drop(.activity, olderThan: Date().addingTimeInterval(-7 * 86_400))
-        await outbox.flush(takes: sink.takes) { entry in await sink.deliver(entry) }
-        return (status, again)
+        let flushed = await outbox.flush(takes: sink.takes) { entry in await sink.deliver(entry) }
+        return (status, again, flushed.waiting)
     }
 }

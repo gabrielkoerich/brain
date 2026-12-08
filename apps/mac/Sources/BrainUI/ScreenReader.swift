@@ -1,27 +1,20 @@
 import AppKit
 import ApplicationServices
+import BrainKit
 import Carbon.HIToolbox
 import ScreenCaptureKit
 import Vision
 
-/// The window in front, as far as the system tells without a frame
-struct FrontWindow: Equatable {
-    var pid: pid_t
-    var app: String
-    var bundle: String
-    var title: String
-}
-
-/// What macOS lets this app see. Each call asks the system, so a change in System Settings shows at once
+/// What macOS says about the screen right now. Every decision on it is made in `CapturePolicy`
 @MainActor
 enum Screen {
-    /// Window titles come through Accessibility
+    /// Window titles come through Accessibility. A change in System Settings shows on the next call
     static var canReadTitles: Bool { AXIsProcessTrusted() }
 
-    /// Frames come through Screen Recording
+    /// Frames come through Screen Recording. macOS may ask the owner to restart the app after it is allowed
     static var canReadFrames: Bool { CGPreflightScreenCaptureAccess() }
 
-    /// Shows the system's own prompts. macOS shows each once and then only in System Settings
+    /// Shows the system's own prompts. The one for Accessibility shows on each call while it is not allowed
     static func askForAccess() {
         let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
@@ -36,6 +29,16 @@ enum Screen {
 
     /// True while a password field has the keyboard, in any app
     static var secureInput: Bool { IsSecureEventInputEnabled() }
+
+    /// True when the screen is locked or another user's session is on the display
+    static var locked: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return true
+        }
+        let onConsole = session[kCGSessionOnConsoleKey as String] as? Bool ?? false
+        let screenLocked = session["CGSSessionScreenIsLocked"] as? Bool ?? false
+        return !onConsole || screenLocked
+    }
 
     /// Seconds since the owner last touched the keyboard or the mouse
     static var idleSeconds: Double {
@@ -52,6 +55,8 @@ enum Screen {
         var title = ""
         if canReadTitles {
             let element = AXUIElementCreateApplication(app.processIdentifier)
+            // An app that hangs must not hold the menu for the default six seconds
+            AXUIElementSetMessagingTimeout(element, 0.25)
             var window: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &window) == .success, let window {
                 var value: CFTypeRef?
@@ -68,19 +73,21 @@ enum Screen {
             title: title
         )
     }
+
+    static func state() -> ScreenState {
+        ScreenState(
+            front: front(), secureInput: secureInput, locked: locked,
+            canReadTitles: canReadTitles, canReadFrames: canReadFrames, idleSeconds: idleSeconds
+        )
+    }
 }
 
-/// Takes one frame of an app's main window and reads its text. The image lives in memory only and is gone when this returns
+/// Takes one frame of one window and reads its text. The image lives in memory only and is gone when this returns
 enum FrameReader {
     /// The widest frame worth reading. A larger one costs time and finds no more text
     static let maxWidth = 2400.0
 
-    /**
-     * Reads the window that was checked, and no other. The app may have more windows on screen, such
-     * as a private one behind the one in front, so the frame is taken only of the window whose title
-     * is `title`, and that window's own title must pass `allows` again. With no such window, or with
-     * two of that title, nothing is read
-     **/
+    /// Reads the window `pickWindow` chooses among the app's windows, and no other
     static func text(of pid: pid_t, title: String, allows: @Sendable (String) -> Bool) async -> String? {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else {
             return nil
@@ -89,7 +96,7 @@ enum FrameReader {
         let windows = content.windows.filter {
             $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 200 && $0.frame.height > 100
         }
-        guard let window = pick(windows.map { $0.title ?? "" }, title: title, allows: allows).map({ windows[$0] }) else {
+        guard let window = pickWindow(windows.map { $0.title ?? "" }, title: title, allows: allows).map({ windows[$0] }) else {
             return nil
         }
         let scale = min(2.0, maxWidth / window.frame.width)
@@ -97,21 +104,15 @@ enum FrameReader {
         configuration.width = Int(window.frame.width * scale)
         configuration.height = Int(window.frame.height * scale)
         configuration.showsCursor = false
+        // A sheet or a dialog over the window, such as a password prompt, stays out of the frame
+        if #available(macOS 14.2, *) {
+            configuration.includeChildWindows = false
+        }
         let filter = SCContentFilter(desktopIndependentWindow: window)
         guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) else {
             return nil
         }
         return recognise(image)
-    }
-
-    /// The index of the one window to read among the app's window titles, or nil when it cannot be told apart
-    static func pick(_ titles: [String], title: String, allows: (String) -> Bool) -> Int? {
-        // A window with no title cannot be matched to the one that was checked
-        guard !title.isEmpty, allows(title) else {
-            return nil
-        }
-        let matches = titles.indices.filter { titles[$0] == title }
-        return matches.count == 1 ? matches[0] : nil
     }
 
     static func recognise(_ image: CGImage) -> String? {

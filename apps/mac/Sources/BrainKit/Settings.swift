@@ -54,3 +54,26 @@ public struct Settings: Codable, Equatable, Sendable {
         try encoder.encode(self).write(to: folder.appendingPathComponent("settings.json"), options: .atomic)
     }
 }
+
+/// What the settings window edits, and nothing else. Pause and screen activity are set from the
+/// menu, so a window opened before they changed can never write the old values back
+public struct SettingsEdit: Equatable, Sendable {
+    public var schedules: [Schedule]
+    public var maxLoadPerCore: Double
+    public var runOnBattery: Bool
+    public var folder: String?
+
+    public init(schedules: [Schedule], maxLoadPerCore: Double, runOnBattery: Bool, folder: String?) {
+        self.schedules = schedules
+        self.maxLoadPerCore = maxLoadPerCore
+        self.runOnBattery = runOnBattery
+        self.folder = folder
+    }
+
+    public func apply(to settings: inout Settings) {
+        settings.schedules = schedules
+        settings.limits.maxLoadPerCore = maxLoadPerCore
+        settings.limits.runOnBattery = runOnBattery
+        settings.folder = folder
+    }
+}

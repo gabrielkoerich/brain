@@ -556,7 +556,7 @@ final class RenderTests: XCTestCase {
         }
         _ = NSApplication.shared
         let journal = JournalPanel(template: Schedule.defaultTemplate, opened: Date())
-        let settings = SettingsWindow(settings: Settings(), status: "brain: connected as gb-mac")
+        let settings = SettingsWindow()
         settings.show(settings: Settings(), status: "brain: connected as gb-mac")
         journal.show()
         for (name, window) in [("journal", journal as NSWindow), ("settings", settings as NSWindow)] {
@@ -609,158 +609,348 @@ final class ActivityTests: XCTestCase {
 
     /// 17:00 UTC on 2026-12-08, 14:00 in Sao Paulo
     let start = Date(timeIntervalSince1970: 1_796_749_200)
+    let safari = FrontWindow(pid: 10, app: "Safari", bundle: "com.apple.Safari", title: "Rust docs")
+    let login = Login(url: URL(string: "https://brain.example.com")!, token: "t")
 
-    func testExcludedAppsPrivateWindowsAPauseAndAPasswordFieldAreNeverCaptured() {
+    func state(_ front: FrontWindow?, secure: Bool = false, locked: Bool = false, titles: Bool = true, frames: Bool = true, idle: Double = 1) -> ScreenState {
+        ScreenState(front: front, secureInput: secure, locked: locked, canReadTitles: titles, canReadFrames: frames, idleSeconds: idle)
+    }
+
+    func policy(paused: Bool = false, running: Bool = true, exclusions: Exclusions = Exclusions()) -> CapturePolicy {
+        CapturePolicy(exclusions: exclusions, paused: paused, running: running, frameSeconds: 60)
+    }
+
+    // MARK: What is never captured
+
+    func testPasswordManagersSystemSecretWindowsAndThisAppAreExcluded() {
         let exclusions = Exclusions()
-        XCTAssertTrue(mayCapture(bundle: "com.apple.Safari", title: "Rust docs", exclusions: exclusions, paused: false, secureInput: false))
-        XCTAssertFalse(mayCapture(bundle: "com.apple.Safari", title: "Rust docs", exclusions: exclusions, paused: true, secureInput: false))
-        XCTAssertFalse(mayCapture(bundle: "com.apple.Safari", title: "Rust docs", exclusions: exclusions, paused: false, secureInput: true))
-        XCTAssertFalse(exclusions.allows(bundle: "com.apple.Safari", title: "Bank — Private Browsing"))
-        XCTAssertFalse(exclusions.allows(bundle: "com.google.Chrome", title: "New Tab (Incognito)"))
-        // A prefix entry ends in a dot, so it takes every app of that maker and no look-alike
-        XCTAssertFalse(exclusions.allows(bundle: "com.1password.1password", title: "Vault"))
-        XCTAssertFalse(exclusions.allows(bundle: "COM.APPLE.Passwords", title: "Passwords"))
-        XCTAssertTrue(exclusions.allows(bundle: "com.1passwordish", title: "x"))
-        XCTAssertFalse(exclusions.allows(bundle: "com.gabrielkoerich.brain.app", title: "About today"))
-
-        let own = Exclusions(bundles: ["com.mybank.app"], titleWords: ["statement"])
-        XCTAssertFalse(own.allows(bundle: "com.mybank.app", title: "Home"))
-        XCTAssertFalse(own.allows(bundle: "com.apple.Preview", title: "Statement 2026.pdf"))
-        XCTAssertTrue(own.allows(bundle: "com.1password.1password", title: "Vault"), "the owner's list replaces the default")
-    }
-
-    func testMomentsAreKeptByHourAndOnlyAFinishedHourIsHandedOver() throws {
-        let store = ActivityStore(folder: tempFolder())
-        try store.add(Moment(at: start, app: "Safari", bundle: "com.apple.Safari", title: "Docs", text: "one"))
-        try store.add(Moment(at: start.addingTimeInterval(600), app: "Xcode", bundle: "com.apple.dt.Xcode", title: "main.swift"))
-        try store.add(Moment(at: start.addingTimeInterval(3700), app: "Mail", bundle: "com.apple.mail", title: "Inbox"))
-
-        XCTAssertEqual(store.finished(now: start.addingTimeInterval(1800)), [])
-        let hours = store.finished(now: start.addingTimeInterval(3800))
-        XCTAssertEqual(hours, ["2026-12-08-17"])
-        XCTAssertEqual(store.moments(of: hours[0]).map(\.app), ["Safari", "Xcode"])
-
-        // A line that does not parse hides nothing else
-        let file = store.folder.appendingPathComponent("2026-12-08-17.jsonl")
-        try (String(contentsOf: file, encoding: .utf8) + "not json\n").write(to: file, atomically: true, encoding: .utf8)
-        XCTAssertEqual(store.moments(of: hours[0]).count, 2)
-
-        store.remove(hours[0])
-        XCTAssertEqual(store.finished(now: start.addingTimeInterval(3800)), [])
-        XCTAssertEqual(store.finished(now: start.addingTimeInterval(8000)), ["2026-12-08-18"])
-    }
-
-    func testAnHourRendersEachWindowOnceWithOnlyItsNewText() {
-        let moments = [
-            Moment(at: start, app: "Safari", bundle: "b", title: "Docs", text: "Chapter one\nBorrowing rules\nok"),
-            Moment(at: start.addingTimeInterval(60), app: "Safari", bundle: "b", title: "Docs", text: "Chapter one\nBorrowing rules"),
-            Moment(at: start.addingTimeInterval(120), app: "Safari", bundle: "b", title: "Docs", text: "Chapter one\nLifetimes"),
-            Moment(at: start.addingTimeInterval(300), app: "Xcode", bundle: "x", title: "main.swift"),
-        ]
-        let text = render(hour: "2026-12-08-17", moments: moments, calendar: calendar)
-        XCTAssertEqual(text, """
-        # Screen activity 2026-12-08 14:00
-
-        ## 14:00 Safari: Docs
-
-        Chapter one
-        Borrowing rules
-
-        ## 14:02 Safari: Docs
-
-        Lifetimes
-
-        ## 14:05 Xcode: main.swift
-
-        """)
-        XCTAssertNil(render(hour: "h", moments: [], calendar: calendar))
-    }
-
-    func testALongHourIsCut() {
-        let moments = (0..<50).map { n in
-            Moment(at: start.addingTimeInterval(Double(n) * 60), app: "A", bundle: "b", title: "T\(n)", text: String(repeating: "word\(n) ", count: 100))
+        XCTAssertTrue(exclusions.allows(bundle: "com.apple.Safari", title: "Rust docs"))
+        for bundle in [
+            "com.1password.1password", "2BUA8C4S2C.com.1password.1password", "com.agilebits.onepassword7",
+            "com.bitwarden.desktop", "me.proton.pass.electron", "in.sinew.Enpass-Desktop", "com.markmcguill.strongbox",
+            "com.callpod.keepermac", "org.keepassxc.keepassxc", "COM.APPLE.Passwords", "com.apple.SecurityAgent",
+            "com.apple.loginwindow", "com.apple.ScreenSaver.Engine", "com.gabrielkoerich.brain.app", "",
+        ] {
+            XCTAssertFalse(exclusions.allows(bundle: bundle, title: "Vault"), bundle)
         }
-        let text = render(hour: "h", moments: moments, calendar: calendar, cap: 5_000)!
-        XCTAssertLessThan(text.count, 6_500)
-        XCTAssertTrue(text.contains("(cut at 5000 characters)"), String(text.suffix(80)))
     }
 
-    func testAFolderTakesAnHourAsAFileOfItsOwn() async throws {
-        let folder = tempFolder()
-        let sink = FolderSink(folder: folder, calendar: calendar)
-        let entry = Entry(key: "activity-2026-12-08-17", kind: .activity, text: "# Screen activity\n", created: start)
-        XCTAssertTrue(sink.takes(.activity))
-        let first = await sink.deliver(entry)
-        let again = await sink.deliver(entry)
-        XCTAssertEqual(first, .stored)
-        XCTAssertEqual(again, .stored)
-        let files = try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("Activity").path)
-        XCTAssertEqual(files, ["activity-2026-12-08-17.md"])
+    func testAPrivateWindowIsExcludedByWhatItsTitleSaysInTheLanguagesListed() {
+        let exclusions = Exclusions()
+        for title in [
+            "Bank — Private Browsing", "New Tab (Incognito)", "Bank - Brave (Private)", "Bank - Private with Tor",
+            "Banco - Google Chrome (Navegação anônima)", "Banco - Incógnito", "Banco — Mozilla Firefox Navegação privativa",
+            "Bank — Privater Modus", "Banque — Navigation privée", "Banca — Navigazione anonima", "Bank - InPrivate",
+        ] {
+            XCTAssertFalse(exclusions.allows(bundle: "com.apple.Safari", title: title), title)
+        }
+        // A private window whose title says nothing is not told apart, which the README states as a limit
+        XCTAssertTrue(exclusions.allows(bundle: "com.apple.Safari", title: "Bank"))
+    }
 
+    func testTheOwnersListsAddToTheBuiltInOnesAndAPartialFileKeepsTheRest() throws {
+        let own = Exclusions(bundles: ["com.mybank.app"], bundleWords: ["trading"], titleWords: ["statement"])
+        XCTAssertFalse(own.allows(bundle: "com.mybank.app", title: "Home"))
+        XCTAssertFalse(own.allows(bundle: "com.acme.TradingDesk", title: "Home"))
+        XCTAssertFalse(own.allows(bundle: "com.apple.Preview", title: "Statement 2026.pdf"))
+        XCTAssertFalse(own.allows(bundle: "com.1password.1password", title: "Vault"), "the built-in list still applies")
+
+        // One list named in the file, and no other setting is lost with it
+        let folder = tempFolder()
+        try "{\"paused\": true, \"activity\": true, \"exclusions\": {\"bundles\": [\"com.mybank.app\"]}}"
+            .write(to: folder.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
+        let settings = Settings.load(from: folder)
+        XCTAssertTrue(settings.paused)
+        XCTAssertTrue(settings.activity)
+        XCTAssertEqual(settings.exclusions.bundles, ["com.mybank.app"])
+        XCTAssertEqual(settings.exclusions.titleWords, [])
+        XCTAssertFalse(settings.exclusions.allows(bundle: "com.mybank.app", title: "x"))
+        // A saved file holds the owner's additions only, so a newer build's longer built-in list still applies
+        try Settings().save(to: folder)
+        XCTAssertFalse(try String(contentsOf: folder.appendingPathComponent("settings.json"), encoding: .utf8).contains("1password"))
+    }
+
+    // MARK: The watcher's decisions
+
+    func testNoWindowAndNoLineWhilePausedOffLockedOnAPasswordFieldOrInAnExcludedWindow() {
+        XCTAssertEqual(policy().window(state(safari)), safari)
+        XCTAssertNil(policy(paused: true).window(state(safari)))
+        XCTAssertNil(policy(running: false).window(state(safari)))
+        XCTAssertNil(policy().window(state(safari, secure: true)))
+        XCTAssertNil(policy().window(state(safari, locked: true)))
+        XCTAssertNil(policy().window(state(nil)))
+        let vault = FrontWindow(pid: 11, app: "1Password", bundle: "com.1password.1password", title: "Vault")
+        XCTAssertNil(policy().window(state(vault)))
+        // Each of them forgets the last window, so nothing of it is written, not even its name
+        for blocked in [state(safari, secure: true), state(vault), state(safari, locked: true)] {
+            XCTAssertEqual(policy().step(blocked, last: safari, sinceLastFrame: 999), .forget)
+        }
+        XCTAssertEqual(policy(paused: true).step(state(safari), last: safari, sinceLastFrame: 999), .forget)
+    }
+
+    func testANewWindowGetsALineAndTheSameWindowAFrameOnlyWhenOneIsDueAndTheOwnerIsThere() {
+        XCTAssertEqual(policy().step(state(safari), last: nil, sinceLastFrame: 999), .line(safari))
+        var other = safari
+        other.title = "Another page"
+        XCTAssertEqual(policy().step(state(other), last: safari, sinceLastFrame: 0), .line(other))
+        XCTAssertEqual(policy().step(state(safari), last: safari, sinceLastFrame: 59), .nothing)
+        XCTAssertEqual(policy().step(state(safari), last: safari, sinceLastFrame: 60), .frame(safari))
+        XCTAssertEqual(policy().step(state(safari, idle: 121), last: safari, sinceLastFrame: 600), .nothing)
+    }
+
+    func testAFrameIsReadOnlyWithBothPermissionsATitleTheSameWindowAnIdleMacAndAGapSinceTheLast() {
+        let ok = state(safari)
+        XCTAssertTrue(policy().mayRead(ok, target: safari, sinceLastFrame: 10, load: .run))
+        XCTAssertFalse(policy().mayRead(state(safari, titles: false), target: safari, sinceLastFrame: 10, load: .run), "no Accessibility")
+        XCTAssertFalse(policy().mayRead(state(safari, frames: false), target: safari, sinceLastFrame: 10, load: .run), "no Screen Recording")
+        var untitled = safari
+        untitled.title = ""
+        XCTAssertFalse(policy().mayRead(state(untitled), target: untitled, sinceLastFrame: 10, load: .run), "no title")
+        var other = safari
+        other.title = "Bank"
+        XCTAssertFalse(policy().mayRead(state(other), target: safari, sinceLastFrame: 10, load: .run), "the owner moved on")
+        XCTAssertFalse(policy().mayRead(ok, target: safari, sinceLastFrame: 9, load: .run), "a title that flickers gives no frame every tick")
+        XCTAssertFalse(policy().mayRead(state(safari, idle: 121), target: safari, sinceLastFrame: 10, load: .run), "nobody is there")
+        XCTAssertFalse(policy().mayRead(ok, target: safari, sinceLastFrame: 10, load: .wait("on battery")), "the resource rule")
+        XCTAssertFalse(policy().mayRead(state(safari, secure: true), target: safari, sinceLastFrame: 10, load: .run))
+        XCTAssertFalse(policy(paused: true).mayRead(ok, target: safari, sinceLastFrame: 10, load: .run))
+        XCTAssertFalse(policy(running: false).mayRead(ok, target: safari, sinceLastFrame: 10, load: .run))
+    }
+
+    func testTextIsKeptOnlyIfNothingChangedWhileTheFrameWasRead() {
+        XCTAssertTrue(policy().mayKeep(state(safari), target: safari, text: "new text", lastText: "old"))
+        XCTAssertFalse(policy().mayKeep(state(safari), target: safari, text: nil, lastText: "old"))
+        XCTAssertFalse(policy().mayKeep(state(safari), target: safari, text: "old", lastText: "old"), "the same text again")
+        var bank = safari
+        bank.title = "Bank — Private Browsing"
+        XCTAssertFalse(policy().mayKeep(state(bank), target: safari, text: "t", lastText: ""), "a private window came to the front")
+        XCTAssertFalse(policy().mayKeep(state(safari, secure: true), target: safari, text: "t", lastText: ""), "a password field got the keyboard")
+        XCTAssertFalse(policy(paused: true).mayKeep(state(safari), target: safari, text: "t", lastText: ""), "paused during the read")
+        XCTAssertFalse(policy(running: false).mayKeep(state(safari), target: safari, text: "t", lastText: ""), "turned off during the read")
     }
 
     func testOnlyTheWindowThatWasCheckedIsRead() {
         let exclusions = Exclusions()
         let allows = { (title: String) in exclusions.allows(bundle: "com.apple.Safari", title: title) }
         // The private window is larger and also on screen, and it is never the one picked
-        XCTAssertEqual(FrameReader.pick(["Bank — Private Browsing", "Rust docs"], title: "Rust docs", allows: allows), 1)
-        // The window in front is the private one: nothing
-        XCTAssertNil(FrameReader.pick(["Bank — Private Browsing", "Rust docs"], title: "Bank — Private Browsing", allows: allows))
-        // No title, no match or two windows of one title cannot be told apart: nothing
-        XCTAssertNil(FrameReader.pick(["Rust docs"], title: "", allows: allows))
-        XCTAssertNil(FrameReader.pick(["", "Other"], title: "Rust docs", allows: allows))
-        XCTAssertNil(FrameReader.pick(["Rust docs", "Rust docs"], title: "Rust docs", allows: allows))
+        XCTAssertEqual(pickWindow(["Bank — Private Browsing", "Rust docs"], title: "Rust docs", allows: allows), 1)
+        XCTAssertNil(pickWindow(["Bank — Private Browsing", "Rust docs"], title: "Bank — Private Browsing", allows: allows))
+        // Accessibility adds the app's name to the title the window server has, and the other way round
+        XCTAssertEqual(pickWindow(["Rust docs", "Other"], title: "Rust docs - Google Chrome", allows: allows), 0)
+        XCTAssertEqual(pickWindow(["Rust docs - Google Chrome"], title: "Rust docs", allows: allows), 0)
+        // The window found must pass the check with its own title too
+        XCTAssertNil(pickWindow(["Rust docs (Incognito)"], title: "Rust docs", allows: allows))
+        // No title, no match or two candidates cannot be told apart: nothing
+        XCTAssertNil(pickWindow(["Rust docs"], title: "", allows: allows))
+        XCTAssertNil(pickWindow(["", "Other"], title: "Rust docs", allows: allows))
+        XCTAssertNil(pickWindow(["Rust docs", "Rust docs"], title: "Rust docs", allows: allows))
+        XCTAssertNil(pickWindow(["Rust docs one", "Rust docs two"], title: "Rust docs", allows: allows))
     }
 
-    let login = Login(url: URL(string: "https://brain.example.com")!, token: "t")
+    // MARK: The store and the session
 
-    func testAnHourIsPushedAsASessionOfTheScreenAgent() async throws {
+    func testMomentsAreKeptByHourInPrivateFilesAndAnHourInProgressIsHandedOverOnlyWhenAsked() throws {
+        let store = ActivityStore(folder: tempFolder().appendingPathComponent("activity"))
+        try store.add(Moment(at: start, app: "Safari", bundle: "com.apple.Safari", title: "Docs", text: "one"))
+        try store.add(Moment(at: start.addingTimeInterval(600), app: "Xcode", bundle: "com.apple.dt.Xcode", title: "main.swift"))
+        try store.add(Moment(at: start.addingTimeInterval(3700), app: "Mail", bundle: "com.apple.mail", title: "Inbox"))
+
+        XCTAssertEqual(store.hours(before: start.addingTimeInterval(1800)), [])
+        XCTAssertEqual(store.hours(before: start.addingTimeInterval(3800)), ["2026-12-08-17"])
+        // Turning capture off or quitting takes every hour, the one in progress too
+        XCTAssertEqual(store.hours(), ["2026-12-08-17", "2026-12-08-18"])
+        XCTAssertEqual(store.moments(of: "2026-12-08-17").map(\.app), ["Safari", "Xcode"])
+
+        let file = store.folder.appendingPathComponent("2026-12-08-17.jsonl")
+        let mode = { (path: String) in (try? FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? NSNumber)?.intValue }
+        XCTAssertEqual(mode(file.path), 0o600)
+        XCTAssertEqual(mode(store.folder.path), 0o700)
+
+        // A line that does not parse hides nothing else
+        try (String(contentsOf: file, encoding: .utf8) + "not json\n").write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(store.moments(of: "2026-12-08-17").count, 2)
+        store.remove("2026-12-08-17")
+        XCTAssertEqual(store.hours(), ["2026-12-08-18"])
+    }
+
+    func testASessionShowsEachWindowsNewTextInAFencedBlock() {
+        let moments = [
+            Moment(at: start, app: "Safari", bundle: "b", title: "Budget A", text: "Chapter one\nTotal: 100\n# not a heading\n[[not a link]] #not-a-tag"),
+            Moment(at: start.addingTimeInterval(60), app: "Safari", bundle: "b", title: "Budget A", text: "Chapter one\nTotal: 100"),
+            Moment(at: start.addingTimeInterval(120), app: "Safari", bundle: "b", title: "Budget A", text: "Chapter one\nOK"),
+            // The same line in another window is that window's own and is kept
+            Moment(at: start.addingTimeInterval(180), app: "Numbers", bundle: "n", title: "Budget B\nsecond line", text: "Total: 100\n~~~ in the text"),
+            Moment(at: start.addingTimeInterval(300), app: "Xcode", bundle: "x", title: "main.swift"),
+        ]
+        XCTAssertEqual(render(moments: moments, calendar: calendar), """
+        # Screen activity 2026-12-08 14:00
+
+        ## 14:00 Safari: Budget A
+
+        ~~~text
+        Chapter one
+        Total: 100
+        # not a heading
+        [[not a link]] #not-a-tag
+        ~~~
+
+        ## 14:02 Safari: Budget A
+
+        ~~~text
+        OK
+        ~~~
+
+        ## 14:03 Numbers: Budget B second line
+
+        ~~~~text
+        Total: 100
+        ~~~ in the text
+        ~~~~
+
+        ## 14:05 Xcode: main.swift
+
+        """)
+        XCTAssertNil(render(moments: [], calendar: calendar))
+    }
+
+    func testTheCutHoldsAlsoForOneDenseFrame() {
+        let dense = [Moment(at: start, app: "A", bundle: "b", title: "T", text: (0..<20_000).map { "line number \($0) of a long page" }.joined(separator: "\n"))]
+        let one = render(moments: dense, calendar: calendar, cap: 5_000)!
+        XCTAssertLessThan(one.count, 5_200, "one frame alone must not pass the cut")
+        XCTAssertTrue(one.contains("(cut at 5000 characters)"))
+
+        let many = (0..<50).map { n in
+            Moment(at: start.addingTimeInterval(Double(n) * 60), app: "A", bundle: "b", title: "T\(n)", text: String(repeating: "word\(n) ", count: 100))
+        }
+        let text = render(moments: many, calendar: calendar, cap: 5_000)!
+        XCTAssertLessThan(text.count, 5_200)
+        XCTAssertTrue(text.contains("(cut at 5000 characters)"), String(text.suffix(80)))
+    }
+
+    func testTheIdOfAStretchNamesTheMacTheHourAndItsStart() {
+        let key = activityKey(host: "GB’s MacBook Pro", hour: "2026-12-08-17", first: start.addingTimeInterval(125))
+        XCTAssertEqual(key, "screen-gb-s-macbook-pro-2026-12-08-17-0205")
+        XCTAssertTrue(key.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }, "the server takes letters, digits, - and _")
+        // Another Mac, or a second stretch in the same hour, never replaces this one on the server
+        XCTAssertNotEqual(key, activityKey(host: "studio", hour: "2026-12-08-17", first: start.addingTimeInterval(125)))
+        XCTAssertNotEqual(key, activityKey(host: "GB’s MacBook Pro", hour: "2026-12-08-17", first: start.addingTimeInterval(1800)))
+        XCTAssertEqual(activityKey(host: "", hour: "h", first: start), "screen-mac-h-0000")
+    }
+
+    func testCommonSecretShapesAreTakenOutBeforeTheTextIsStored() {
+        let text = """
+        export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789
+        Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
+        password: hunter2hunter2
+        senha = minhasenha123
+        AKIAIOSFODNN7EXAMPLE
+        sk-ant-api03-abcdefghijklmnopqrstuvwxyz
+        commit 3f786850e387550fdab836ed7e6dc881de23001b
+        a normal line about the password policy
+        """
+        let (clean, found) = Redactor.redact(text)
+        for secret in ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9", "hunter2hunter2", "minhasenha123", "AKIAIOSFODNN7EXAMPLE", "sk-ant-api03", "3f786850e387550fdab836ed7e6dc881de23001b"] {
+            XCTAssertFalse(clean.contains(secret), secret)
+        }
+        XCTAssertGreaterThanOrEqual(found, 7)
+        XCTAssertTrue(clean.contains("a normal line about the password policy"), clean)
+        XCTAssertTrue(clean.contains("password: [redacted]"), clean)
+        XCTAssertEqual(Redactor.redact("nothing secret here").found, 0)
+    }
+
+    // MARK: Where a stretch goes
+
+    func testAStretchIsPushedAsASessionOfTheScreenAgent() async throws {
         let transport = FakeTransport([Answer(status: 200, body: "{\"written\": true, \"ignored\": false}")])
         let sink = BrainSink(client: BrainClient(login: login, transport: transport))
-        let entry = Entry(key: "activity-2026-12-08-17", kind: .activity, text: "# Screen activity\n", created: start)
-        let delivery = await sink.deliver(entry)
+        let key = activityKey(host: "studio", hour: "2026-12-08-17", first: start)
+        let delivery = await sink.deliver(Entry(key: key, kind: .activity, text: "# Screen activity\n", created: start))
         XCTAssertEqual(delivery, .stored)
 
         let request = transport.requests[0]
         XCTAssertEqual(request.url?.absoluteString, "https://brain.example.com/api/sessions")
-        XCTAssertEqual(request.httpMethod, "POST")
         let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
         XCTAssertEqual(body["agent"] as? String, "screen")
-        XCTAssertEqual(body["id"] as? String, "activity-2026-12-08-17")
+        XCTAssertEqual(body["id"] as? String, "screen-studio-2026-12-08-17-0000")
         XCTAssertEqual(body["text"] as? String, "# Screen activity\n")
         XCTAssertEqual(body["started"] as? String, "2026-12-08T17:00:00Z")
-        XCTAssertEqual(body["mtime"] as? Int, 1_796_749_200)
         XCTAssertEqual((body["hash"] as? String)?.count, 64)
-        // The server builds the frontmatter, and an append is refused for this agent
         XCTAssertNil(body["append"])
     }
 
-    func testABrainThatDoesNotTakeScreenActivityKeepsTheHourAndStillTakesTheJournal() async throws {
+    func testABrainThatIsNotSetUpKeepsTheStretchesSaysWhyAndStillTakesTheJournal() async throws {
         let outbox = Outbox(folder: tempFolder())
         let now = Date()
-        try outbox.add(Entry(key: "activity-old", kind: .activity, text: "old screen text", created: now.addingTimeInterval(-8 * 86_400)))
-        try outbox.add(Entry(key: "activity-1", kind: .activity, text: "screen text", created: now.addingTimeInterval(-7200)))
-        try outbox.add(Entry(key: "activity-2", kind: .activity, text: "more screen text", created: now.addingTimeInterval(-3600)))
+        try outbox.add(Entry(key: "s1", kind: .activity, text: "screen text", created: now.addingTimeInterval(-7200)))
+        try outbox.add(Entry(key: "s2", kind: .activity, text: "more screen text", created: now.addingTimeInterval(-3600)))
         try outbox.add(Entry(key: "j", kind: .journal, text: "a day", created: now))
-        // whoami, then a 400 for the first hour (the agent is not listed), then the journal entry
+        // whoami, then a 400 for the first stretch (the agent is not listed), then the journal entry
         let transport = FakeTransport([
             Answer(status: 200, body: "{\"client\": \"gb\"}"), Answer(status: 400, body: "bad push"), Answer(status: 200, body: "{}"),
         ])
-        let sink = BrainSink(client: BrainClient(login: login, transport: transport))
-
-        _ = await Courier().run(outbox: outbox, sink: sink)
-        // The week-old hour was dropped, both newer hours wait, and the journal entry behind them left
-        XCTAssertEqual(outbox.pending().map(\.key), ["activity-1", "activity-2"])
-        XCTAssertEqual(outbox.refused(), [], "screen text is never set aside for good")
+        let round = await Courier().run(outbox: outbox, sink: BrainSink(client: BrainClient(login: login, transport: transport)))
+        XCTAssertEqual(outbox.pending().map(\.key), ["s1", "s2"])
+        XCTAssertEqual(outbox.refused(), [])
         XCTAssertEqual(transport.requests.map { $0.url!.lastPathComponent }, ["whoami", "sessions", "capture"])
+        // The menu shows the reason, which names what to set
+        XCTAssertTrue(round?.waiting[.activity]?.contains("session_agents") == true, "\(String(describing: round?.waiting))")
+        XCTAssertNil(round?.waiting[.journal])
+    }
 
-        for status in [400, 403] {
-            let refusing = BrainSink(client: BrainClient(login: login, transport: FakeTransport([Answer(status: status, body: "no")])))
-            guard case .retry(let why) = await refusing.deliver(Entry(kind: .activity, text: "x")) else {
-                return XCTFail("a \(status) set an hour aside")
-            }
-            XCTAssertTrue(why.contains("session_agents"), why)
-        }
+    func testARefusalOfOneStretchDeletesItAndNeverSetsScreenTextAsideOrBlocksTheNext() async throws {
+        let outbox = Outbox(folder: tempFolder())
+        try outbox.add(Entry(key: "s1", kind: .activity, text: "too large", created: Date(timeIntervalSinceNow: -7200)))
+        try outbox.add(Entry(key: "s2", kind: .activity, text: "fine", created: Date(timeIntervalSinceNow: -3600)))
+        try outbox.add(Entry(key: "j", kind: .journal, text: "refused day", created: Date()))
+        // A 413 is about that one stretch, so the next one is still sent
+        let transport = FakeTransport([Answer(status: 413, body: "too large"), Answer(status: 200, body: "{}"), Answer(status: 403, body: "owner only")])
+        let sink = BrainSink(client: BrainClient(login: login, transport: transport))
+        let result = await outbox.flush { entry in await sink.deliver(entry) }
+        XCTAssertEqual(result.stored, 1)
+        XCTAssertEqual(result.refused, 2)
+        XCTAssertEqual(outbox.pending(), [])
+        // The journal entry is set aside for the owner to read. The screen text is gone
+        XCTAssertEqual(outbox.refused().map(\.key), ["j"])
+        let aside = try FileManager.default.contentsOfDirectory(atPath: outbox.refusedFolder.path)
+        XCTAssertEqual(aside, ["j.json"])
+    }
+
+    func testScreenTextNoDestinationTookInAWeekIsDropped() throws {
+        let outbox = Outbox(folder: tempFolder())
+        let now = Date()
+        try outbox.add(Entry(key: "old", kind: .activity, text: "old", created: now.addingTimeInterval(-8 * 86_400)))
+        try outbox.add(Entry(key: "new", kind: .activity, text: "new", created: now.addingTimeInterval(-3600)))
+        try outbox.add(Entry(key: "j", kind: .journal, text: "an old day", created: now.addingTimeInterval(-30 * 86_400)))
+        outbox.drop(.activity, olderThan: now.addingTimeInterval(-7 * 86_400))
+        // A journal entry is the owner's writing and waits as long as it takes
+        XCTAssertEqual(outbox.pending().map(\.key), ["j", "new"])
+    }
+
+    func testAFolderTakesAStretchAsAFileOfItsOwn() async throws {
+        let folder = tempFolder()
+        let sink = FolderSink(folder: folder, calendar: calendar)
+        let entry = Entry(key: "screen-studio-2026-12-08-17-0000", kind: .activity, text: "# Screen activity\n", created: start)
+        let first = await sink.deliver(entry)
+        let again = await sink.deliver(entry)
+        XCTAssertEqual(first, .stored)
+        XCTAssertEqual(again, .stored)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("Activity").path), ["screen-studio-2026-12-08-17-0000.md"])
+    }
+
+    func testTheSettingsWindowChangesOnlyWhatItEdits() {
+        var settings = Settings()
+        // The owner paused and turned capture on from the menu while the window was open
+        settings.paused = true
+        settings.activity = true
+        settings.exclusions = Exclusions(bundles: ["com.mybank.app"])
+        let edit = SettingsEdit(schedules: [Schedule(id: "09:00", hour: 9, minute: 0)], maxLoadPerCore: 0.7, runOnBattery: true, folder: "~/Notes")
+        edit.apply(to: &settings)
+        XCTAssertTrue(settings.paused)
+        XCTAssertTrue(settings.activity)
+        XCTAssertEqual(settings.exclusions.bundles, ["com.mybank.app"])
+        XCTAssertEqual(settings.schedules.map(\.time), ["09:00"])
+        XCTAssertEqual(settings.limits, Limits(maxLoadPerCore: 0.7, runOnBattery: true))
+        XCTAssertEqual(settings.folder, "~/Notes")
     }
 
     func testAnEntryFromBeforeKindsIsAJournalEntry() throws {

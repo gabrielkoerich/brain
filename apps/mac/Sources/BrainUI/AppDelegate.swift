@@ -5,6 +5,8 @@ import BrainKit
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// When the journal schedules were last looked at, kept across a quit so a time missed meanwhile is caught up
     private static let checkedKey = "journalChecked"
+    /// Screen text no destination took in this long is dropped
+    private static let activityDays = 7.0
 
     private let folder = Settings.folder()
     private lazy var outbox = Outbox(folder: folder.appendingPathComponent("outbox"))
@@ -12,6 +14,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var settings = Settings()
     /// The line the menu shows about the destination
     private var status = "checking brain"
+    /// Why hours of screen activity wait, as the destination said it
+    private var activityWaits: String?
     private var statusItem: NSStatusItem!
     private var healthTimer: Timer?
     private var journalTimer: Timer?
@@ -51,18 +55,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             NotificationCenter.default.addObserver(self, selector: #selector(planJournal), name: name, object: nil)
         }
         planJournal()
-        if settings.activity {
-            watcher.start()
-        }
+        syncWatcher()
         Task { await refresh() }
+    }
+
+    /// Capture ends with the app, and what it held is queued so no screen text stays behind in its store
+    public func applicationWillTerminate(_ notification: Notification) {
+        watcher.stop()
     }
 
     /// Asks the sink how it is and sends what waits. The login is read again each time, so a new `brain setup` is picked up
     private func refresh() async {
+        // The drops run whatever the destination says, also when there is none
+        outbox.drop(.activity, olderThan: Date().addingTimeInterval(-Self.activityDays * 86_400))
+        watcher.expire()
         do {
             // The sink is read again for each round, so a round after a change of settings goes to the new one
             while let round = await courier.run(outbox: outbox, sink: try settings.sink()) {
                 status = round.status
+                activityWaits = round.waiting[.activity]
                 if !round.again {
                     break
                 }
@@ -77,7 +88,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(info(status))
-        let waiting = outbox.pending().count
+        let pending = outbox.pending()
+        let waiting = pending.filter { $0.kind == .journal }.count
         if waiting > 0 {
             menu.addItem(info("\(waiting) waiting to be sent"))
         }
@@ -105,14 +117,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(activity)
         if settings.activity {
             if !Screen.canReadTitles {
-                menu.addItem(item("Allow Accessibility for window titles…", #selector(openAccessibility)))
+                menu.addItem(item("Allow Accessibility: without it no screen text is read…", #selector(openAccessibility)))
             }
             if !Screen.canReadFrames {
                 menu.addItem(item("Allow Screen Recording for the screen's text…", #selector(openScreenRecording)))
             }
-            let hours = outbox.pending().filter { $0.kind == .activity }.count
+            if Screen.secureInput {
+                menu.addItem(info("A password field has the keyboard, so nothing is captured"))
+            }
+            let hours = pending.filter { $0.kind == .activity }.count
             if hours > 0 {
-                menu.addItem(info("\(hours) hours of screen activity wait to be sent"))
+                menu.addItem(info("\(hours) stretches of screen activity wait to be sent"))
+                if let activityWaits {
+                    menu.addItem(info(activityWaits))
+                }
             }
         }
         menu.addItem(.separator())
@@ -140,16 +158,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         NSWorkspace.shared.open(outbox.refusedFolder)
     }
 
-    /// Off by default. Turning it on shows the system's two permission prompts the first time
+    // MARK: Screen activity
+
+    /// The one place that starts and stops capture, so the watcher always follows the setting the menu shows
+    private func syncWatcher() {
+        if settings.activity {
+            watcher.start()
+        } else {
+            watcher.stop()
+        }
+    }
+
+    /// Off by default. Turning it on shows the system's permission prompts
     @objc private func toggleActivity() {
         settings.activity.toggle()
         try? settings.save(to: folder)
         if settings.activity {
             Screen.askForAccess()
-            watcher.start()
-        } else {
-            watcher.stop()
         }
+        syncWatcher()
     }
 
     @objc private func openAccessibility() {
@@ -160,7 +187,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         Screen.openSettings("Privacy_ScreenCapture")
     }
 
-    /// Queues one finished hour when the sink has a place for it. False leaves the hour with the watcher
+    /// Queues one stretch of capture when the sink has a place for it. False leaves it with the watcher
     private func keepActivity(_ entry: Entry) -> Bool {
         guard (try? settings.sink())?.takes(.activity) == true, (try? outbox.add(entry)) != nil else {
             return false
@@ -260,14 +287,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func openSettings() {
         if settingsWindow == nil {
-            let window = SettingsWindow(settings: settings, status: status)
-            window.onSave = { [weak self] changed in
+            let window = SettingsWindow()
+            window.onSave = { [weak self] edit in
                 guard let self else {
                     return
                 }
-                self.settings = changed
-                try? changed.save(to: self.folder)
+                // Only what the window edits is taken from it. Pause and screen activity belong to the
+                // menu, and a window opened before they changed must not put the old values back
+                edit.apply(to: &self.settings)
+                try? self.settings.save(to: self.folder)
                 self.planAfresh()
+                self.syncWatcher()
                 Task { await self.refresh() }
             }
             settingsWindow = window

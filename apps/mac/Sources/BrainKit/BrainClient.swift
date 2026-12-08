@@ -130,9 +130,10 @@ public struct BrainClient: Sendable {
                 fromBrain: response.value(forHTTPHeaderField: Self.brainHeader) != nil,
                 body: String(data: data, encoding: .utf8) ?? ""
             )
-            // A brain that does not list the agent, or a login with no admin grant, refuses every hour
-            // alike. That is a setup to fix and no fault of this hour, so the hour waits and is not set aside
-            if case .refused(let why) = verdict {
+            // A brain that does not list the agent answers 400, and a login with no admin grant 403. Both
+            // refuse every stretch alike until the setup is fixed, so the stretch waits. Any other
+            // refusal is about this one stretch, and the queue then deletes it
+            if case .refused(let why) = verdict, [400, 403].contains(response.statusCode) {
                 return .retry("brain does not take screen activity: \(why). It needs [[session_agents]] name = \"\(Self.screenAgent)\" in brain.toml and a login with an admin grant")
             }
             return verdict

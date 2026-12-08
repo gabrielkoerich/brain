@@ -2,23 +2,21 @@ import AppKit
 import BrainKit
 
 /**
- * Keeps the timeline and the text of the screen while it is on. A line is written when the window
- * in front changes. A frame is read a few seconds after a change, once the window is still, and
- * then at most every `frameSeconds` while the owner keeps working in it. Nothing is read in an
- * excluded window, while a password field has the keyboard, or when the resource rule says wait
+ * Keeps the timeline and the text of the screen while it is on. It reads the state of the screen,
+ * asks `CapturePolicy` what that allows, and does that: a line when the window in front changes, a
+ * frame once that window has stayed in front, and then one at most every `frameSeconds`. Stopping it
+ * hands over what it holds, so no screen text stays on disk after capture is turned off
  **/
 @MainActor
 final class ActivityWatcher {
     /// How long a window must be in front before its first frame
     private static let settle = 4.0
-    /// With no key or mouse for this long the screen is not changing because of the owner
-    private static let idle = 120.0
-    /// An hour no sink took in this many days is dropped, so text never piles up on disk
+    /// An hour no destination took in this many days is dropped
     private static let keepDays = 7.0
 
     let store: ActivityStore
     var settings: () -> Settings
-    /// Hands one finished hour over. False keeps the hour for the next try
+    /// Queues one stretch of capture. False when the destination has no place for it
     var deliver: (Entry) -> Bool
 
     private var timer: Timer?
@@ -28,6 +26,7 @@ final class ActivityWatcher {
     private var lastText = ""
     private var reading = false
     private var lastBatch = Date.distantPast
+    private(set) var running = false
 
     init(store: ActivityStore, settings: @escaping () -> Settings, deliver: @escaping (Entry) -> Bool) {
         self.store = store
@@ -35,10 +34,18 @@ final class ActivityWatcher {
         self.deliver = deliver
     }
 
+    private var policy: CapturePolicy {
+        let settings = settings()
+        return CapturePolicy(
+            exclusions: settings.exclusions, paused: settings.paused, running: running, frameSeconds: settings.frameSeconds
+        )
+    }
+
     func start() {
-        guard timer == nil else {
+        guard !running else {
             return
         }
+        running = true
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(look), name: NSWorkspace.didActivateApplicationNotification, object: nil
         )
@@ -51,55 +58,52 @@ final class ActivityWatcher {
         look()
     }
 
+    /// Stops capture and hands over everything captured so far, the hour in progress included
     func stop() {
+        guard running else {
+            return
+        }
+        running = false
         NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didActivateApplicationNotification, object: nil)
         timer?.invalidate()
         timer = nil
         settleTimer?.invalidate()
         settleTimer = nil
         last = nil
-    }
-
-    private func allowed(_ window: FrontWindow) -> Bool {
-        let settings = settings()
-        return mayCapture(
-            bundle: window.bundle, title: window.title, exclusions: settings.exclusions,
-            paused: settings.paused, secureInput: Screen.secureInput
-        )
+        handOver(all: true)
     }
 
     @objc private func look() {
-        handOver()
-        guard let window = Screen.front(), allowed(window) else {
+        guard running else {
+            return
+        }
+        handOver(all: false)
+        switch policy.step(Screen.state(), last: last, sinceLastFrame: Date().timeIntervalSince(lastFrame)) {
+        case .forget:
             // An excluded window leaves no line, not even its name
             last = nil
             settleTimer?.invalidate()
-            return
-        }
-        if window != last {
+        case .nothing:
+            break
+        case .line(let window):
             last = window
             lastText = ""
-            try? store.add(Moment(at: Date(), app: window.app, bundle: window.bundle, title: window.title))
+            try? store.add(Moment(at: Date(), app: window.app, bundle: window.bundle, title: Redactor.redact(window.title).text))
             settleTimer?.invalidate()
             settleTimer = Timer.scheduledTimer(withTimeInterval: Self.settle, repeats: false) { [weak self] _ in
-                Task { @MainActor in await self?.read() }
+                Task { @MainActor in await self?.read(window) }
             }
-            return
-        }
-        if Screen.idleSeconds < Self.idle, Date().timeIntervalSince(lastFrame) >= settings().frameSeconds {
-            Task { await read() }
+        case .frame(let window):
+            Task { await read(window) }
         }
     }
 
-    /// Reads one frame of the window in front, and keeps its text when it is new
-    private func read() async {
-        // With no title a private window cannot be told from another, so no frame is read without Accessibility
-        guard !reading, Screen.canReadFrames, Screen.canReadTitles, let window = last, !window.title.isEmpty,
-              window == Screen.front(), allowed(window) else {
-            return
-        }
+    /// Reads one frame of `window`, and keeps its text when the policy still allows it after the read
+    private func read(_ window: FrontWindow) async {
         let settings = settings()
-        guard mayRun(load: .now(), limits: settings.limits, paused: settings.paused) == .run else {
+        let load = mayRun(load: .now(), limits: settings.limits, paused: settings.paused)
+        let since = Date().timeIntervalSince(lastFrame)
+        guard !reading, policy.mayRead(Screen.state(), target: window, sinceLastFrame: since, load: load) else {
             return
         }
         reading = true
@@ -109,32 +113,49 @@ final class ActivityWatcher {
         let text = await Task.detached(priority: .utility) {
             await FrameReader.text(of: pid, title: title) { exclusions.allows(bundle: bundle, title: $0) }
         }.value
-        // The owner may have moved on while the frame was read, to a window that must not be kept
-        guard let text, text != lastText, window == Screen.front(), allowed(window) else {
+        // The policy is asked again with the state of now: the owner may have moved on, paused or turned capture off
+        guard policy.mayKeep(Screen.state(), target: window, text: text, lastText: lastText), let text else {
             return
         }
         lastText = text
-        try? store.add(Moment(at: Date(), app: window.app, bundle: window.bundle, title: window.title, text: text))
+        try? store.add(Moment(
+            at: Date(), app: window.app, bundle: window.bundle,
+            title: Redactor.redact(window.title).text, text: Redactor.redact(text).text
+        ))
     }
 
-    /// Renders each hour that is over and hands it to the sink, at most every few minutes
-    private func handOver() {
+    /// Drops the hours that are too old, also while capture is off. The app calls it on its own timer
+    func expire(now: Date = Date()) {
+        for hour in store.hours() {
+            if let first = store.moments(of: hour).first, now.timeIntervalSince(first.at) > Self.keepDays * 86_400 {
+                store.remove(hour)
+            }
+        }
+    }
+
+    /**
+     * Renders each stretch of capture and queues it. With `all` the hour in progress goes too, and
+     * what the destination has no place for is deleted, since capture is ending. Otherwise only the
+     * hours that are over go, at most every few minutes, and an hour nobody takes waits
+     **/
+    private func handOver(all: Bool) {
         let now = Date()
-        guard now.timeIntervalSince(lastBatch) > 300 else {
+        guard all || now.timeIntervalSince(lastBatch) > 300 else {
             return
         }
         lastBatch = now
-        for hour in store.finished(now: now) {
+        let host = Host.current().localizedName ?? "mac"
+        for hour in store.hours(before: all ? nil : now) {
             let moments = store.moments(of: hour)
-            guard let text = render(hour: hour, moments: moments), let first = moments.first else {
+            guard let text = render(moments: moments), let first = moments.first else {
                 store.remove(hour)
                 continue
             }
-            if deliver(Entry(key: "activity-\(hour)", kind: .activity, text: text, created: first.at)) {
-                store.remove(hour)
-            } else if now.timeIntervalSince(first.at) > Self.keepDays * 86_400 {
+            let entry = Entry(key: activityKey(host: host, hour: hour, first: first.at), kind: .activity, text: text, created: first.at)
+            if deliver(entry) || all {
                 store.remove(hour)
             }
         }
+        expire(now: now)
     }
 }

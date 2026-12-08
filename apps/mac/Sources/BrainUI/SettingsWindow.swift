@@ -4,9 +4,8 @@ import BrainKit
 /// Journal times and the limits of the resource rule. The first version has one template for every time
 @MainActor
 final class SettingsWindow: NSWindow {
-    var onSave: ((Settings) -> Void)?
+    var onSave: ((SettingsEdit) -> Void)?
 
-    private var settings: Settings
     private let statusLine = NSTextField(labelWithString: "")
     private let times = NSTextField(string: "")
     private var days: [NSButton] = []
@@ -16,8 +15,7 @@ final class SettingsWindow: NSWindow {
     private let folder = NSTextField(string: "")
     private let problem = NSTextField(labelWithString: "")
 
-    init(settings: Settings, status: String) {
-        self.settings = settings
+    init() {
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 460, height: 500),
             styleMask: [.titled, .closable],
@@ -82,7 +80,6 @@ final class SettingsWindow: NSWindow {
     }
 
     func show(settings: Settings, status: String) {
-        self.settings = settings
         statusLine.stringValue = status
         times.stringValue = settings.schedules.map(\.time).joined(separator: ", ")
         let chosen = settings.schedules.first?.weekdays ?? []
@@ -102,17 +99,16 @@ final class SettingsWindow: NSWindow {
     @objc private func save() {
         let weekdays = Set(days.filter { $0.state == .on }.map(\.tag))
         do {
-            var changed = settings
-            changed.schedules = try Schedule.parse(times: times.stringValue, weekdays: weekdays, template: template.string)
+            let schedules = try Schedule.parse(times: times.stringValue, weekdays: weekdays, template: template.string)
             guard let load = Double(maxLoad.stringValue.replacingOccurrences(of: ",", with: ".")), load > 0 else {
                 problem.stringValue = "\(maxLoad.stringValue) is not a load such as 0.5"
                 return
             }
-            changed.limits.maxLoadPerCore = load
-            changed.limits.runOnBattery = battery.state == .on
             let path = folder.stringValue.trimmingCharacters(in: .whitespaces)
-            changed.folder = path.isEmpty ? nil : path
-            onSave?(changed)
+            onSave?(SettingsEdit(
+                schedules: schedules, maxLoadPerCore: load, runOnBattery: battery.state == .on,
+                folder: path.isEmpty ? nil : path
+            ))
             close()
         } catch {
             problem.stringValue = "\(error)"

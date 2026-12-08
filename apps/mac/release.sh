@@ -19,6 +19,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The build runs tools from PATH, so it runs first and without the signing secrets in its environment
+app="$dir/brain.app"
+/usr/bin/env -u P12 -u P12_PASSWORD -u NOTARY_KEY -u NOTARY_KEY_ID -u NOTARY_ISSUER_ID "$here/build.sh" "$version" "$app"
+
 sign_args=()
 if [ -n "${P12:-}" ]; then
   : "${P12_PASSWORD:?P12 is set and P12_PASSWORD is not}"
@@ -28,7 +32,8 @@ if [ -n "${P12:-}" ]; then
   /usr/bin/security set-keychain-settings -lut 900 "$keychain"
   /usr/bin/security unlock-keychain -p "$pass" "$keychain"
   printf '%s' "$P12" | /usr/bin/base64 --decode > "$dir/id.p12"
-  /usr/bin/security import "$dir/id.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+  # -x keeps the private key from being exported out of the keychain again
+  /usr/bin/security import "$dir/id.p12" -k "$keychain" -P "$P12_PASSWORD" -x -T /usr/bin/codesign
   /bin/rm -f "$dir/id.p12"
   /usr/bin/security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" > /dev/null
   # codesign looks in the search list. The user's own keychains stay in it for the runner's other jobs
@@ -37,8 +42,6 @@ if [ -n "${P12:-}" ]; then
   sign_args=(--keychain "$keychain")
 fi
 
-app="$dir/brain.app"
-"$here/build.sh" "$version" "$app"
 # Notarization asks for the hardened runtime, and the timestamp outlives the certificate
 /usr/bin/codesign --force --options runtime --timestamp --identifier com.gabrielkoerich.brain.app \
   --sign "$identity" ${sign_args[@]+"${sign_args[@]}"} "$app"
@@ -54,6 +57,7 @@ if [ -n "${NOTARY_KEY:-}" ]; then
   /usr/bin/ditto -c -k --keepParent "$app" "$dir/notary.zip"
   /usr/bin/xcrun notarytool submit "$dir/notary.zip" --key "$dir/notary.p8" \
     --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait --timeout 30m | /usr/bin/tee "$dir/notary.log"
+  /bin/rm -f "$dir/notary.p8"
   /usr/bin/grep -q "status: Accepted" "$dir/notary.log"
   # The stapled ticket lets Gatekeeper open the app offline. Without stapler it checks online
   if /usr/bin/xcrun --find stapler > /dev/null 2>&1; then
