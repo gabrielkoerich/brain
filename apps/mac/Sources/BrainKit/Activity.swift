@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// One look at the screen: which window was in front, and the text read from it when a frame was taken
@@ -203,23 +204,41 @@ public struct CapturePolicy: Equatable, Sendable {
     }
 }
 
+/// One on-screen window of an app, as the window server lists it
+public struct WindowShape: Equatable, Sendable {
+    public var title: String
+    public var frame: CGRect
+
+    public init(title: String, frame: CGRect) {
+        self.title = title
+        self.frame = frame
+    }
+}
+
 /**
  * The index of the one window to read among an app's on-screen windows, or nil when it cannot be
- * told apart. `titles` are the window server's titles and `title` is the one Accessibility gave,
- * which some apps extend with their own name. A window matches when the two are equal, or when one
- * holds the other. Its own title must pass `allows` too, and two matches mean no frame
+ * told apart. A title inside another title is no match, since that could be another window. The
+ * window is the one with the size Accessibility gave for the window in front, and with its
+ * position or its exact title. With no size from Accessibility, only an exact title counts. Two
+ * candidates mean no frame, and the window's own title must pass `allows` too
  **/
-public func pickWindow(_ titles: [String], title: String, allows: (String) -> Bool) -> Int? {
+public func pickWindow(_ windows: [WindowShape], title: String, frame: CGRect?, allows: (String) -> Bool) -> Int? {
     guard !title.isEmpty, allows(title) else {
         return nil
     }
-    let exact = titles.indices.filter { titles[$0] == title }
-    let loose = titles.indices.filter { !titles[$0].isEmpty && (titles[$0].contains(title) || title.contains(titles[$0])) }
-    let matches = exact.isEmpty ? loose : exact
-    guard matches.count == 1, allows(titles[matches[0]]) else {
+    let near = { (a: CGFloat, b: CGFloat) in abs(a - b) <= 2 }
+    let matches = windows.indices.filter { index in
+        let window = windows[index]
+        guard let frame else {
+            return window.title == title
+        }
+        let sameSize = near(window.frame.width, frame.width) && near(window.frame.height, frame.height)
+        let samePlace = near(window.frame.minX, frame.minX) && near(window.frame.minY, frame.minY)
+        return sameSize && (samePlace || window.title == title)
+    }
+    guard matches.count == 1, allows(windows[matches[0]].title) else {
         return nil
     }
-    // Any other window of the app that is excluded could sit in front of this one in the frame
     return matches[0]
 }
 

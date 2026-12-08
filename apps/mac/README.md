@@ -54,7 +54,7 @@ Off until you turn it on in the menu. It keeps what was on screen as text, and n
 - A window of an excluded app. The built-in list holds password managers (by a word of their bundle id, which also takes an id with a team prefix), the system's password, keychain, login and screen saver windows, System Settings and this app. An app with no bundle id is excluded.
 - A browser window whose title says it is private, in English, Portuguese, Spanish, German, French and Italian.
 - Any window while a password field has the keyboard, while the screen is locked or another user's session is on the display, and everything while the app is paused.
-- A window with no readable title, another window of the same app than the one in front, and a window that cannot be told apart from another of that app.
+- A window with no readable title, and any window of the app other than the one in front. The one in front is found by its size and position as Accessibility gives them, or by its exact title. A title inside another window's title is no match, and when two windows fit, none is read.
 
 An excluded window leaves no line at all. `exclusions` in `settings.json` adds to the built-in lists with `bundles`, `bundleWords` and `titleWords`. It never replaces them.
 

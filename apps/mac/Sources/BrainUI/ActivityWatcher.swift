@@ -110,8 +110,10 @@ final class ActivityWatcher {
         defer { reading = false }
         lastFrame = Date()
         let (pid, bundle, title, exclusions) = (window.pid, window.bundle, window.title, settings.exclusions)
+        // Read now, while the checked window is still the one in front
+        let frame = Screen.focusedFrame(of: pid)
         let text = await Task.detached(priority: .utility) {
-            await FrameReader.text(of: pid, title: title) { exclusions.allows(bundle: bundle, title: $0) }
+            await FrameReader.text(of: pid, title: title, frame: frame) { exclusions.allows(bundle: bundle, title: $0) }
         }.value
         // The policy is asked again with the state of now: the owner may have moved on, paused or turned capture off
         guard policy.mayKeep(Screen.state(), target: window, text: text, lastText: lastText), let text else {

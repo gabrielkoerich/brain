@@ -732,19 +732,32 @@ final class ActivityTests: XCTestCase {
     func testOnlyTheWindowThatWasCheckedIsRead() {
         let exclusions = Exclusions()
         let allows = { (title: String) in exclusions.allows(bundle: "com.apple.Safari", title: title) }
-        // The private window is larger and also on screen, and it is never the one picked
-        XCTAssertEqual(pickWindow(["Bank — Private Browsing", "Rust docs"], title: "Rust docs", allows: allows), 1)
-        XCTAssertNil(pickWindow(["Bank — Private Browsing", "Rust docs"], title: "Bank — Private Browsing", allows: allows))
-        // Accessibility adds the app's name to the title the window server has, and the other way round
-        XCTAssertEqual(pickWindow(["Rust docs", "Other"], title: "Rust docs - Google Chrome", allows: allows), 0)
-        XCTAssertEqual(pickWindow(["Rust docs - Google Chrome"], title: "Rust docs", allows: allows), 0)
+        let front = CGRect(x: 100, y: 50, width: 1200, height: 800)
+        let behind = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+        let shape = { (title: String, frame: CGRect) in WindowShape(title: title, frame: frame) }
+
+        // The window with the size and place Accessibility gave is the one, whatever the others are called
+        XCTAssertEqual(pickWindow([shape("Bank — Private Browsing", behind), shape("Rust docs", front)], title: "Rust docs", frame: front, allows: allows), 1)
+        // The window server may name it differently than Accessibility does
+        XCTAssertEqual(pickWindow([shape("Rust docs", front), shape("Other", behind)], title: "Rust docs - Google Chrome", frame: front, allows: allows), 0)
+        // A title inside another window's title is no match: that is another window
+        XCTAssertNil(pickWindow([shape("Rust docs and my bank", behind)], title: "Rust docs", frame: front, allows: allows))
+        XCTAssertNil(pickWindow([shape("Rust", behind)], title: "Rust docs", frame: front, allows: allows))
         // The window found must pass the check with its own title too
-        XCTAssertNil(pickWindow(["Rust docs (Incognito)"], title: "Rust docs", allows: allows))
-        // No title, no match or two candidates cannot be told apart: nothing
-        XCTAssertNil(pickWindow(["Rust docs"], title: "", allows: allows))
-        XCTAssertNil(pickWindow(["", "Other"], title: "Rust docs", allows: allows))
-        XCTAssertNil(pickWindow(["Rust docs", "Rust docs"], title: "Rust docs", allows: allows))
-        XCTAssertNil(pickWindow(["Rust docs one", "Rust docs two"], title: "Rust docs", allows: allows))
+        XCTAssertNil(pickWindow([shape("Rust docs (Incognito)", front)], title: "Rust docs", frame: front, allows: allows))
+        XCTAssertNil(pickWindow([shape("Bank — Private Browsing", front)], title: "Bank — Private Browsing", frame: front, allows: allows))
+        // Two windows of one size at one place cannot be told apart
+        XCTAssertNil(pickWindow([shape("A", front), shape("B", front)], title: "A - app", frame: front, allows: allows))
+        // The same size elsewhere counts only with the exact title
+        let moved = CGRect(x: 400, y: 300, width: 1200, height: 800)
+        XCTAssertEqual(pickWindow([shape("Rust docs", moved)], title: "Rust docs", frame: front, allows: allows), 0)
+        XCTAssertNil(pickWindow([shape("Other", moved)], title: "Rust docs", frame: front, allows: allows))
+
+        // With no size from Accessibility only an exact and single title counts
+        XCTAssertEqual(pickWindow([shape("Bank — Private Browsing", behind), shape("Rust docs", front)], title: "Rust docs", frame: nil, allows: allows), 1)
+        XCTAssertNil(pickWindow([shape("Rust docs - Google Chrome", front)], title: "Rust docs", frame: nil, allows: allows))
+        XCTAssertNil(pickWindow([shape("Rust docs", front), shape("Rust docs", behind)], title: "Rust docs", frame: nil, allows: allows))
+        XCTAssertNil(pickWindow([shape("Rust docs", front)], title: "", frame: front, allows: allows))
     }
 
     // MARK: The store and the session

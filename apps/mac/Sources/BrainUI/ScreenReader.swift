@@ -74,6 +74,30 @@ enum Screen {
         )
     }
 
+    /// Where the app's focused window is and how large, in the top-left coordinates the window server uses
+    static func focusedFrame(of pid: pid_t) -> CGRect? {
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &window) == .success, let window else {
+            return nil
+        }
+        var position: CFTypeRef?
+        var size: CFTypeRef?
+        // The window is an AXUIElement whenever the call succeeds, and the two values are AXValues
+        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXPositionAttribute as CFString, &position) == .success,
+              AXUIElementCopyAttributeValue(window as! AXUIElement, kAXSizeAttribute as CFString, &size) == .success,
+              let position, let size else {
+            return nil
+        }
+        var origin = CGPoint.zero
+        var extent = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin), AXValueGetValue(size as! AXValue, .cgSize, &extent) else {
+            return nil
+        }
+        return CGRect(origin: origin, size: extent)
+    }
+
     static func state() -> ScreenState {
         ScreenState(
             front: front(), secureInput: secureInput, locked: locked,
@@ -88,7 +112,7 @@ enum FrameReader {
     static let maxWidth = 2400.0
 
     /// Reads the window `pickWindow` chooses among the app's windows, and no other
-    static func text(of pid: pid_t, title: String, allows: @Sendable (String) -> Bool) async -> String? {
+    static func text(of pid: pid_t, title: String, frame: CGRect?, allows: @Sendable (String) -> Bool) async -> String? {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) else {
             return nil
         }
@@ -96,7 +120,8 @@ enum FrameReader {
         let windows = content.windows.filter {
             $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 200 && $0.frame.height > 100
         }
-        guard let window = pickWindow(windows.map { $0.title ?? "" }, title: title, allows: allows).map({ windows[$0] }) else {
+        let shapes = windows.map { WindowShape(title: $0.title ?? "", frame: $0.frame) }
+        guard let window = pickWindow(shapes, title: title, frame: frame, allows: allows).map({ windows[$0] }) else {
             return nil
         }
         let scale = min(2.0, maxWidth / window.frame.width)
