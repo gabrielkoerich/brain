@@ -85,11 +85,14 @@ pub fn default_name(path: &Path) -> Option<String> {
 pub fn add_source(text: &str, new: &NewSource) -> Result<String> {
     let before = parse(text)?;
     check_name(&before, &new.name)?;
+    check_glob(&new.glob)?;
     check_path(&before, &new.path)?;
 
+    let newline = newline(text);
     let mut next = text.trim_end().to_string();
-    next.push_str("\n\n");
-    next.push_str(&new.table());
+    next.push_str(newline);
+    next.push_str(newline);
+    next.push_str(&new.table().replace('\n', newline));
 
     let mut want = before.sources;
     want.push(new.source());
@@ -121,9 +124,11 @@ pub fn set_daily(text: &str, daily: &Daily) -> Result<Option<String>> {
         lines.push(format!("template = {}", quote(template)));
     }
     lines.push(String::new());
+    let newline = newline(text);
     let mut next = text.trim_end().to_string();
-    next.push_str("\n\n");
-    next.push_str(&lines.join("\n"));
+    next.push_str(newline);
+    next.push_str(newline);
+    next.push_str(&lines.join(newline));
 
     let after = parse(&next).context("the daily notes of the vault do not fit [daily]")?;
     if after.daily != *daily || after.sources != before.sources {
@@ -150,7 +155,8 @@ pub fn remove_source(text: &str, name: &str) -> Result<String> {
         bail!("source {name} is the vault, which brain writes to and cannot run without");
     }
 
-    let lines: Vec<&str> = text.lines().collect();
+    // Each line keeps its own ending, so a CRLF file stays one
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let is_header = |line: &str| line.trim_start().starts_with(HEADER);
     let Some(start) = lines
         .iter()
@@ -185,8 +191,8 @@ pub fn remove_source(text: &str, name: &str) -> Result<String> {
         }
     }
     kept.extend_from_slice(rest);
-    let mut next = kept.join("\n").trim_end().to_string();
-    next.push('\n');
+    let mut next = kept.concat().trim_end().to_string();
+    next.push_str(newline(text));
 
     let mut want = before.sources;
     want.remove(at);
@@ -200,11 +206,14 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    let mode = fs::metadata(&path)
+        .with_context(|| format!("read the mode of {}", path.display()))?
+        .permissions();
     let mut file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    file.set_permissions(mode)
+        .with_context(|| format!("set the mode of {}", tmp.display()))?;
     file.write_all(text.as_bytes())
         .with_context(|| format!("write {}", tmp.display()))?;
-    file.set_permissions(fs::metadata(&path)?.permissions())
-        .with_context(|| format!("set the mode of {}", tmp.display()))?;
     file.sync_all()
         .with_context(|| format!("sync {}", tmp.display()))?;
     fs::rename(&tmp, &path).with_context(|| format!("replace {}", path.display()))?;
@@ -214,6 +223,10 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
             .with_context(|| format!("sync {}", parent.display()))?;
     }
     Ok(())
+}
+
+fn newline(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
 fn by_hand(name: &str) -> String {
@@ -249,6 +262,15 @@ fn check_name(config: &Config, name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// brain matches three glob forms only, and any other pattern would index nothing
+fn check_glob(glob: &str) -> Result<()> {
+    let folder = glob.strip_suffix("/**");
+    if glob == "**/*.md" || glob == "*.md" || folder.is_some_and(|folder| !folder.contains('*')) {
+        return Ok(());
+    }
+    bail!("glob {glob} is not supported. Use **/*.md, *.md or <folder>/**")
 }
 
 /// A file under two sources would be indexed twice, so the new folder shares none with brain's own
@@ -412,6 +434,43 @@ mod tests {
         let last = remove_source(&next, "blog").unwrap();
         assert_eq!(parse(&last).unwrap().sources.len(), 1);
         assert_eq!(parse(&last).unwrap().decay.exempt_folders, ["keep"]);
+    }
+
+    #[test]
+    fn a_crlf_file_keeps_its_line_endings() {
+        let crlf = format!("{MINIMAL}\n[upload]\nmax_bytes = 5\n").replace('\n', "\r\n");
+        let added = add_source(&crlf, &notes("/home/me/notes")).unwrap();
+        assert!(!added.replace("\r\n", "").contains('\n'), "{added:?}");
+
+        let blog = NewSource {
+            name: "blog".into(),
+            ..notes("/home/me/blog")
+        };
+        let both = add_source(&added, &blog).unwrap();
+        let removed = remove_source(&both, "notes").unwrap();
+        assert!(!removed.replace("\r\n", "").contains('\n'), "{removed:?}");
+        assert_eq!(remove_source(&removed, "blog").unwrap(), crlf);
+    }
+
+    #[test]
+    fn add_refuses_a_glob_brain_cannot_match() {
+        for glob in ["docs/**/*.md", "**/*.txt", "*"] {
+            let new = NewSource {
+                glob: glob.into(),
+                ..notes("/home/me/notes")
+            };
+            assert!(
+                err(add_source(SAMPLE, &new)).contains("not supported"),
+                "{glob}"
+            );
+        }
+        for glob in ["*.md", "journal/**"] {
+            let new = NewSource {
+                glob: glob.into(),
+                ..notes("/home/me/notes")
+            };
+            add_source(SAMPLE, &new).unwrap();
+        }
     }
 
     #[test]

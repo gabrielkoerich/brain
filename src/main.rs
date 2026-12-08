@@ -434,7 +434,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Start { listen } => start(&config, listen),
         Command::Stop => stop(),
-        // It edits the config file, which may not load yet
+        // It reads and writes the config file as text
         Command::Source { action } => source(&config, action),
         // The bridge needs a URL and a token only, so an agent machine runs it with no config file
         Command::Mcp { url, project } => bridge(url, project),
