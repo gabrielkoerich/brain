@@ -15,7 +15,6 @@ use crate::clock;
 /// Part types that are harness bookkeeping, not conversation
 const IGNORED: &[&str] = &[
     "agent",
-    "compaction",
     "file",
     "idle",
     "location-switched",
@@ -197,6 +196,16 @@ fn parts_v2(conn: &Connection, session: &str) -> Result<Vec<(String, String)>> {
                     ),
                 }
             }
+            // Its summary is what the session keeps of the turns opencode cut, so it stays
+            "compaction" => parts.push((
+                String::new(),
+                json!({
+                    "type": kind,
+                    "summary": data.get("summary"),
+                    "at": data.pointer("/time/created"),
+                })
+                .to_string(),
+            )),
             _ => parts.push((String::new(), json!({"type": kind}).to_string())),
         }
     }
@@ -240,6 +249,17 @@ fn parse(row: &Row, parts: &[(String, String)]) -> Option<Session> {
             "text" => builder.assistant(&flatten(&part)),
             "reasoning" => builder.thinking(&flatten(&part)),
             "tool" => tool(&mut builder, &part),
+            // opencode 1 has a compaction part with no text, which is bookkeeping
+            "compaction" => match part.get("summary").and_then(Value::as_str) {
+                Some(summary) => {
+                    let at = part
+                        .get("at")
+                        .and_then(Value::as_i64)
+                        .map(|at| clock::format_utc(unix_secs(at)));
+                    builder.summary(summary, at.as_deref());
+                }
+                None => builder.dropped(),
+            },
             kind if IGNORED.contains(&kind) => builder.dropped(),
             _ => builder.unknown(),
         }
@@ -263,21 +283,40 @@ fn tool(builder: &mut Builder, part: &Value) {
         .and_then(|state| state.get("input"))
         .map(ToString::to_string)
         .unwrap_or_default();
-    let output = state
-        .and_then(|state| {
-            state
-                .get("output")
-                .or_else(|| state.get("content"))
-                .or_else(|| state.get("error"))
-        })
-        .map(flatten)
-        .unwrap_or_default();
+    let output = state.map(output).unwrap_or_default();
     let outcome = if status == "error" {
         Outcome::Failed
     } else {
         Outcome::Ok
     };
     builder.tool(name, &input, &output, outcome);
+}
+
+/// What the tool returned. opencode 2 has `content`, a list where a file part holds base64 that
+/// stays out, and an `error` object in place of opencode 1's string
+fn output(state: &Value) -> String {
+    if let Some(output) = state.get("output").filter(|output| !output.is_null()) {
+        return flatten(output);
+    }
+    let content = match state.get("content") {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => flatten(other),
+        None => String::new(),
+    };
+    // A failed tool often has an empty content beside its error, and the error says why
+    let error = state
+        .get("error")
+        .map(|error| flatten(error.get("message").unwrap_or(error)))
+        .unwrap_or_default();
+    match (content.trim().is_empty(), error.is_empty()) {
+        (true, _) => error,
+        (false, true) => content,
+        (false, false) => format!("{content}\n{error}"),
+    }
 }
 
 /// `{"id":"claude-opus-5","providerID":"anthropic"}` or a bare model name in older rows
@@ -416,11 +455,14 @@ mod tests {
                  1793400000000, 1793400600000);
 
             INSERT INTO session_message VALUES
+                ('c3', 'ses_0a1b2c3d4e5fAbCdEfGhIjKl01', 'assistant', 3, '{"content": [{"type": "text", "text": "Copied answer."}]}'),
+                ('c2', 'ses_0a1b2c3d4e5fAbCdEfGhIjKl01', 'compaction', 2, '{"status": "completed", "reason": "auto", "summary": "Earlier the user asked about PR 42.", "recent": "x", "time": {"created": 1793232000500}}'),
+                ('c1', 'ses_0a1b2c3d4e5fAbCdEfGhIjKl01', 'user', 1, '{"text": "Copied question"}'),
                 ('m1', 'ses_new_inline', 'system', 1, '{"text": "instructions"}'),
                 ('m2', 'ses_new_inline', 'user', 2, '{"text": "Why is the build red?", "files": [{"data": "AAAA"}]}'),
                 ('m3', 'ses_new_inline', 'assistant', 3, '{"content": [
                     {"type": "reasoning", "text": "Look at the log."},
-                    {"type": "tool", "name": "shell", "state": {"status": "completed", "input": {"command": "just test"}, "content": [{"type": "text", "text": "1 failed"}]}},
+                    {"type": "tool", "name": "shell", "state": {"status": "completed", "input": {"command": "just test"}, "content": [{"type": "text", "text": "1 failed"}, {"type": "file", "mime": "application/pdf", "uri": "data:BBBB"}]}},
                     {"type": "tool", "name": "read", "state": {"status": "error", "input": {"path": "x"}, "error": {"type": "aborted", "message": "Step interrupted"}}},
                     {"type": "text", "text": "One test fails on a date."}]}'),
                 ('m4', 'ses_new_inline', 'idle', 4, '{"outcome": "done"}'),
@@ -467,12 +509,17 @@ mod tests {
             ]
         );
 
-        // A copied session with no opencode 2 messages reads its old parts
-        let old = parse(&rows[0], &parts(&conn, &rows[0].id).unwrap()).unwrap();
-        assert_eq!(
-            kinds(&old),
-            ["user", "thinking", "tool", "tool", "assistant"]
+        // A copied session is read from its opencode 2 messages, in seq order, with its summary
+        let copied = parse(&rows[0], &parts(&conn, &rows[0].id).unwrap()).unwrap();
+        assert_eq!(kinds(&copied), ["user", "summary", "assistant"]);
+        let text = session::render(&copied, "webapp");
+        assert!(
+            text.contains(
+                "\n## summary at 2026-10-29T00:00:00Z\n\nEarlier the user asked about PR 42."
+            ),
+            "{text}"
         );
+        assert!(text.contains("Copied answer."), "{text}");
 
         let inline = parse(&rows[2], &parts(&conn, &rows[2].id).unwrap()).unwrap();
         assert_eq!(
@@ -491,6 +538,15 @@ mod tests {
         assert!(text.contains("1 failed"), "{text}");
         assert!(text.contains("One test fails on a date."), "{text}");
         assert!(!text.contains("AAAA"), "an attached file stays out: {text}");
+        assert!(
+            !text.contains("BBBB"),
+            "a file a tool returned stays out: {text}"
+        );
+        assert!(text.contains("Step interrupted"), "{text}");
+        assert!(
+            !text.contains("\"aborted\""),
+            "the error is its message: {text}"
+        );
         let tools: Vec<(&str, bool)> = inline
             .turns
             .iter()
@@ -507,6 +563,68 @@ mod tests {
     }
 
     #[test]
+    fn an_opencode_1_compaction_part_is_dropped_and_counted() {
+        let (_dir, path) = fixture();
+        let conn = Connection::open(&path).unwrap();
+        let row = &sessions(&conn).unwrap()[0];
+        let parts = vec![
+            (
+                "user".to_string(),
+                r#"{"type": "text", "text": "hello"}"#.to_string(),
+            ),
+            (
+                "assistant".to_string(),
+                r#"{"type": "compaction", "auto": true}"#.to_string(),
+            ),
+        ];
+        let session = parse(row, &parts).unwrap();
+        assert_eq!(kinds(&session), ["user"]);
+        assert_eq!(session.counts.dropped, 1);
+        assert_eq!(session.counts.unknown, 0);
+    }
+
+    #[test]
+    fn a_tool_output_is_its_text_and_its_error_message() {
+        for (state, want) in [
+            (r#"{"output": "done"}"#, "done"),
+            (r#"{"output": null, "error": "old string"}"#, "old string"),
+            (
+                r#"{"content": [{"type": "text", "text": "a"}, {"type": "file", "uri": "data:X"}, {"type": "text", "text": "b"}]}"#,
+                "a\nb",
+            ),
+            (r#"{"content": "plain"}"#, "plain"),
+            (
+                r#"{"status": "error", "content": [{"type": "text", "text": ""}], "error": {"type": "tool.execution", "message": "boom"}}"#,
+                "boom",
+            ),
+            (
+                r#"{"status": "error", "content": [{"type": "text", "text": "partial"}], "error": {"message": "boom"}}"#,
+                "partial\nboom",
+            ),
+            (r#"{"status": "completed"}"#, ""),
+        ] {
+            let state: Value = serde_json::from_str(state).unwrap();
+            assert_eq!(output(&state), want, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_copied_session_with_no_opencode_2_messages_reads_its_old_parts() {
+        let (_dir, path) = fixture_v2();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DELETE FROM session_message WHERE session_id = 'ses_0a1b2c3d4e5fAbCdEfGhIjKl01';",
+        )
+        .unwrap();
+        let rows = sessions(&conn).unwrap();
+        let old = parse(&rows[0], &parts(&conn, &rows[0].id).unwrap()).unwrap();
+        assert_eq!(
+            kinds(&old),
+            ["user", "thinking", "tool", "tool", "assistant"]
+        );
+    }
+
+    #[test]
     fn a_database_with_only_the_opencode_2_tables_is_read() {
         let (_dir, path) = fixture_v2();
         let conn = Connection::open(&path).unwrap();
@@ -514,8 +632,7 @@ mod tests {
             .unwrap();
         let rows = sessions(&conn).unwrap();
         assert_eq!(rows.len(), 3);
-        // Its turns went with the old tables, so it parses to nothing and never fails
-        assert_eq!(parts(&conn, &rows[0].id).unwrap().len(), 0);
+        assert_eq!(parts(&conn, &rows[0].id).unwrap().len(), 3);
         assert!(parse(&rows[1], &parts(&conn, &rows[1].id).unwrap()).is_some());
     }
 
