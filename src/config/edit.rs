@@ -223,13 +223,26 @@ fn check_name(config: &Config, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// brain matches three glob forms only, and any other pattern would index nothing
+/// The forms `file_glob_matches` knows: every note, the top folder, one folder or one file. Any other would index nothing
 fn check_glob(glob: &str) -> Result<()> {
-    let folder = glob.strip_suffix("/**");
-    if glob == "**/*.md" || glob == "*.md" || folder.is_some_and(|folder| !folder.contains('*')) {
+    let pattern = glob.replace('\\', "/");
+    // A part that is empty or starts with a dot never matches, since the matcher skips dot folders
+    let plain = |path: &str| {
+        path.trim() == path
+            && !path.contains('*')
+            && path
+                .split('/')
+                .all(|part| !part.is_empty() && !part.starts_with('.'))
+    };
+    if pattern == "**/*.md"
+        || pattern == "*.md"
+        || plain(pattern.strip_suffix("/**").unwrap_or(&pattern))
+    {
         return Ok(());
     }
-    bail!("glob {glob} is not supported. Use **/*.md, *.md or <folder>/**")
+    bail!(
+        "glob {glob} is not supported. Use **/*.md, *.md, <folder>/** or the path of one file inside the folder"
+    )
 }
 
 /// A file under two sources would be indexed twice, so the new folder shares none with brain's own
@@ -412,22 +425,42 @@ mod tests {
 
     #[test]
     fn add_refuses_a_glob_brain_cannot_match() {
-        for glob in ["docs/**/*.md", "**/*.txt", "*"] {
+        for glob in [
+            "docs/**/*.md",
+            "**/*.txt",
+            "*",
+            "",
+            "/**",
+            "./journal/**",
+            "/abs/journal/**",
+            "journal//**",
+            ".obsidian/**",
+            "journal/.x/**",
+            " journal/**",
+        ] {
             let new = NewSource {
                 glob: glob.into(),
                 ..notes("/home/me/notes")
             };
             assert!(
                 err(add_source(SAMPLE, &new)).contains("not supported"),
-                "{glob}"
+                "{glob:?}"
             );
         }
-        for glob in ["*.md", "journal/**"] {
+        // Each of these matches a file through the same matcher the index uses
+        for (glob, rel) in [
+            ("**/*.md", "deep/a.md"),
+            ("*.md", "a.md"),
+            ("journal/**", "journal/a.md"),
+            ("journal\\**", "journal/a.md"),
+            ("notes/todo.md", "notes/todo.md"),
+        ] {
             let new = NewSource {
                 glob: glob.into(),
                 ..notes("/home/me/notes")
             };
-            add_source(SAMPLE, &new).unwrap();
+            let config = parse(&add_source(SAMPLE, &new).unwrap()).unwrap();
+            assert!(config.source("notes").unwrap().matches_rel(rel), "{glob:?}");
         }
     }
 
