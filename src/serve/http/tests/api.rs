@@ -1358,7 +1358,13 @@ fn health_shows_the_backlog_while_the_writer_embeds_and_is_ok_once_it_is_done() 
 
 #[test]
 fn every_read_answers_within_the_no_wait_bound_while_the_writer_is_busy() {
-    let tree = Tree::new();
+    let mut tree = Tree::new();
+    // The context is timed through its token budget, which reads the memory index's links and uses
+    tree.config.context.budget_tokens = Some(1_000);
+    write(
+        &tree.config.vault.join("projects/shop/memory/MEMORY.md"),
+        "---\ntitle: Memory\nname: MEMORY\nscope: project\nproject: shop\n---\n\n- [[public]]: the shop plan\n",
+    );
     // The context route is timed with a session to read for its Recent sessions
     write(
         &tree.config.raw_dir().join("claude/2026-11/timed.md"),
@@ -1457,7 +1463,9 @@ fn every_read_answers_within_the_no_wait_bound_while_the_writer_is_busy() {
     );
     let (status, body) = request(&base, Some(&owner), "/api/context?project=shop");
     assert!(
-        status == 200 && body.contains("You: where is the timed thing"),
+        status == 200
+            && body.contains("You: where is the timed thing")
+            && body.contains("[[public]]"),
         "{status} {body}"
     );
     let (status, body) = request_with(
