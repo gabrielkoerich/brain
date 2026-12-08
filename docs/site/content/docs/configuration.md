@@ -152,6 +152,7 @@ What a session gets at its start. See [MCP](@/docs/mcp.md#the-start-context).
 |---|---|---|
 | `budget_tokens` | unset | The tokens the profile notes and the entries of the memory index share. The newest entries print whole until the budget is spent, each older one prints as one short line, and one last line counts what does not fit. Always-rules, the handoff and recent sessions keep their own caps outside it. Unset prints the profile and the index whole. Commented out in the example |
 
+### `[extract]`
 
 How brain reads files dropped in the inbox.
 
