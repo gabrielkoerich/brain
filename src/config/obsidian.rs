@@ -39,8 +39,8 @@ pub fn detect(path: &Path) -> Option<Vault> {
     let name = path.file_name()?.to_string_lossy();
     Some(Vault {
         url_template: format!(
-            "obsidian://open?vault={}&file={{url_path}}",
-            percent_encode(&name)
+            "obsidian://open?vault={}&file={{url_value}}",
+            percent_encode_value(&name)
         ),
         daily: daily(path, &settings.join("daily-notes.json")),
     })
@@ -50,6 +50,7 @@ fn daily(vault: &Path, file: &Path) -> DailyNotes {
     let Some(json) = fs::read_to_string(file)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
     else {
         return DailyNotes::Unset;
     };
@@ -64,6 +65,14 @@ fn daily(vault: &Path, file: &Path) -> DailyNotes {
             "its daily notes are in the top folder, and [daily] needs a folder".to_string(),
         );
     };
+    if folder
+        .split('/')
+        .any(|part| part.is_empty() || part.starts_with('.'))
+    {
+        return DailyNotes::Unsupported(format!(
+            "its daily notes folder {folder} is outside what brain indexes"
+        ));
+    }
     let format = text("format").unwrap_or("YYYY-MM-DD");
     let mut rest = format.to_string();
     for part in ["YYYY", "MM", "DD"] {
@@ -100,9 +109,18 @@ fn daily(vault: &Path, file: &Path) -> DailyNotes {
 
 /// Every byte outside the unreserved set and `/` as `%XX`, so a path keeps its folders
 pub fn percent_encode(text: &str) -> String {
+    encode(text, b"-._~/")
+}
+
+/// The same with `/` encoded too, as Obsidian asks for a path in a query value
+pub fn percent_encode_value(text: &str) -> String {
+    encode(text, b"-._~")
+}
+
+fn encode(text: &str, kept: &[u8]) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+        if byte.is_ascii_alphanumeric() || kept.contains(&byte) {
             out.push(char::from(byte));
         } else {
             out.push('%');
@@ -149,7 +167,7 @@ mod tests {
         let found = detect(&path).unwrap();
         assert_eq!(
             found.url_template,
-            "obsidian://open?vault=My%20Vault&file={url_path}"
+            "obsidian://open?vault=My%20Vault&file={url_value}"
         );
         assert_eq!(
             found.daily,
@@ -189,6 +207,8 @@ mod tests {
                 "more than",
             ),
             (r#"{"folder": "J", "format": "YYYY/MM/DD"}"#, "more than"),
+            (r#"{"folder": "../Out"}"#, "outside"),
+            (r#"{"folder": ".hidden/J"}"#, "outside"),
         ] {
             let (_dir, path) = vault(Some(settings));
             let DailyNotes::Unsupported(why) = detect(&path).unwrap().daily else {
@@ -197,8 +217,10 @@ mod tests {
             assert!(why.contains(reason), "{settings}: {why}");
         }
 
-        let (_dir, path) = vault(Some("not json"));
-        assert_eq!(detect(&path).unwrap().daily, DailyNotes::Unset);
+        for settings in ["not json", "[1]"] {
+            let (_dir, path) = vault(Some(settings));
+            assert_eq!(detect(&path).unwrap().daily, DailyNotes::Unset);
+        }
     }
 
     #[test]
@@ -206,6 +228,10 @@ mod tests {
         assert_eq!(
             percent_encode("Diário/My note & more.md"),
             "Di%C3%A1rio/My%20note%20%26%20more.md"
+        );
+        assert_eq!(
+            percent_encode_value("Diário/My note.md"),
+            "Di%C3%A1rio%2FMy%20note.md"
         );
     }
 }

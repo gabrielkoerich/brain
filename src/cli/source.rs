@@ -176,8 +176,14 @@ fn forget(config_path: &Path, name: &str) -> anyhow::Result<Option<usize>> {
 
 /// Sets `[daily]` from the vault's daily notes when capture may write to it. Returns what to tell the owner
 fn daily(text: &mut String, new: &NewSource, notes: DailyNotes) -> Option<String> {
-    let (folder, format, template) = match notes {
+    let found = match notes {
         DailyNotes::Unset => return None,
+        _ if !new.ui_writable => {
+            return Some(
+                "its daily notes are not set in [daily], since capture cannot write to a read-only source. Add it with --writable for that"
+                    .to_string(),
+            );
+        }
         DailyNotes::Unsupported(why) => {
             return Some(format!("[daily] is left as it is: {why}"));
         }
@@ -187,11 +193,14 @@ fn daily(text: &mut String, new: &NewSource, notes: DailyNotes) -> Option<String
             template,
         } => (folder, format, template),
     };
-    if !new.ui_writable {
-        return Some(
-            "its daily notes are not set in [daily], since capture cannot write to a read-only source. Add it with --writable for that"
-                .to_string(),
-        );
+    let (folder, format, template) = found;
+    // Capture writes only a file the source indexes
+    let note = format!("{folder}/{format}");
+    if !new.holds(&note) {
+        return Some(format!(
+            "[daily] is left as it is: the glob {} leaves out its daily notes in {folder}",
+            new.glob
+        ));
     }
 
     let daily = Daily {

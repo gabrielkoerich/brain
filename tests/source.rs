@@ -280,7 +280,7 @@ fn an_obsidian_vault_gets_its_link_and_its_daily_notes() {
     let config = config::load(&tree.config_path).unwrap();
     assert_eq!(
         config.source("my-notes").unwrap().url_template.as_deref(),
-        Some("obsidian://open?vault=My%20Notes&file={url_path}")
+        Some("obsidian://open?vault=My%20Notes&file={url_value}")
     );
     assert_eq!(config.daily, config::Daily::default());
 
@@ -297,7 +297,31 @@ fn an_obsidian_vault_gets_its_link_and_its_daily_notes() {
     assert_eq!(config.daily.folder, "my-notes/Journal");
     assert_eq!(config.daily.format, "YYYY-MM-DD.md");
 
-    // The settings folder is never indexed
+    // The settings folder is never indexed, also when it holds a note
+    fs::write(vault.join(".obsidian/readme.md"), "# Settings\n").unwrap();
     ingest::run(&config).unwrap();
     assert_eq!(tree.docs("my-notes"), 2);
+}
+
+#[test]
+fn a_glob_that_leaves_the_daily_notes_out_gets_no_daily_table() {
+    let tree = Tree::new();
+    let vault = tree.root.join("My Notes");
+    fs::create_dir_all(vault.join(".obsidian")).unwrap();
+    fs::write(
+        vault.join(".obsidian/daily-notes.json"),
+        r#"{"folder": "Journal"}"#,
+    )
+    .unwrap();
+
+    let (ok, out) = tree.brain(&["source", "add", "My Notes", "--writable", "--glob", "*.md"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("leaves out its daily notes in Journal"),
+        "{out}"
+    );
+    assert_eq!(
+        config::load(&tree.config_path).unwrap().daily,
+        config::Daily::default()
+    );
 }

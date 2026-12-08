@@ -23,10 +23,10 @@ brain setup
 
 When the folder has a `.obsidian` folder, `source add` does two more things.
 
-- It sets `url_template` to `obsidian://open?vault=<name>&file={url_path}`, so each search hit carries a link that opens the note in Obsidian. The link works on a machine that has the vault under the same name.
-- With `--writable`, it reads `.obsidian/daily-notes.json` and writes the folder, the date format and the template to [`[daily]`](@/docs/configuration.md#daily). Then [capture](@/docs/capture.md) appends to the same daily note that Obsidian opens. It does this only when `brain.toml` has no `[daily]` table yet.
+- It sets `url_template` to `obsidian://open?vault=<name>&file={url_value}`, so each search hit carries a link that opens the note in Obsidian. The link works on a machine that has the vault under the same name.
+- With `--writable`, it reads `.obsidian/daily-notes.json` and writes the folder, the date format and the template to [`[daily]`](@/docs/configuration.md#daily). Then [capture](@/docs/capture.md) appends to the daily notes in that folder. It does this only when `brain.toml` has no `[daily]` table yet and the source's glob takes in that folder.
 
-`--writable` sets `ui_writable`: you, and only you, may edit the vault's notes from the web UI and with the owner token. Agents never write to the vault.
+`--writable` sets `ui_writable`: you, and only you, may edit the vault's notes from the web UI and with the owner token. No other token writes to the vault.
 
 `[daily]` holds a date format made of `YYYY`, `MM` and `DD` with `-`, `_`, `.` or spaces between them, and a folder below the top of the vault. For any other daily notes setting, `source add` says why it left `[daily]` as it is.
 
@@ -42,6 +42,8 @@ When the folder has a `.obsidian` folder, `source add` does two more things.
 
 ## Limits
 
+- brain names a daily note by the UTC date and Obsidian by your local date. Late in the day, west of UTC, capture writes to the note Obsidian opens tomorrow. The times brain writes are UTC too.
+{% raw %}- A template mark with a format, such as `{{date:YYYY}}`, is not filled.{% endraw %}
 - brain indexes `.md` files only. Canvas and base files are not indexed.
 - Files in `.obsidian` and in any other folder whose name starts with a dot are never indexed.
 - A vault on another machine than the server is not visible to it.

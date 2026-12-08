@@ -34,7 +34,7 @@ use self::period::named_period;
 pub(crate) use self::rank::{link_edges, pagerank};
 pub(crate) use self::served::{SearchHit, served_json};
 use self::trace::{At, Done, Lap, ListThreads, Ran, Reading, Record, Row, Slow, Trace, TurnScores};
-use crate::config::obsidian::percent_encode;
+use crate::config::obsidian::{percent_encode, percent_encode_value};
 use crate::config::{Config, SESSIONS, Scope};
 use crate::store::acl::Access;
 use crate::store::db::Writer;
@@ -835,6 +835,7 @@ fn url_for(config: &Config, path: &str) -> Option<String> {
     let template = config.source_named(name)?.url_template?;
     Some(
         template
+            .replace("{url_value}", &percent_encode_value(rel))
             .replace("{url_path}", &percent_encode(rel))
             .replace("{path}", rel),
     )

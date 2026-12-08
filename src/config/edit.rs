@@ -38,6 +38,11 @@ impl NewSource {
         }
     }
 
+    /// Whether the source would index the file at `rel`
+    pub fn holds(&self, rel: &str) -> bool {
+        self.source().matches_rel(rel)
+    }
+
     fn table(&self) -> String {
         let quote = |text: &str| Value::String(text.to_string()).to_string();
         let mut lines = vec![
@@ -476,7 +481,7 @@ mod tests {
     #[test]
     fn add_writes_the_link_template() {
         let new = NewSource {
-            url_template: Some("obsidian://open?vault=My%20Vault&file={url_path}".into()),
+            url_template: Some("obsidian://open?vault=My%20Vault&file={url_value}".into()),
             ..notes("/home/me/My Vault")
         };
         let config = parse(&add_source(SAMPLE, &new).unwrap()).unwrap();

@@ -1141,11 +1141,13 @@ fn an_older_note_gets_its_offsets_once_and_a_changed_one_stays_without() {
 #[test]
 fn url_path_is_the_path_encoded_for_a_link_and_path_stays_as_written() {
     let config = config::parse(
-        "vault = \"/v\"\ndata_dir = \"/d\"\n[[sources]]\nname = \"notes\"\npath = \"/n\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = true\nurl_template = \"obsidian://open?vault=V&file={url_path}&raw={path}\"\n",
+        "vault = \"/v\"\ndata_dir = \"/d\"\n[[sources]]\nname = \"notes\"\npath = \"/n\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = true\nurl_template = \"obsidian://open?vault=V&file={url_value}&at={url_path}&raw={path}\"\n",
     )
     .unwrap();
     assert_eq!(
         url_for(&config, "notes/My Day/Diário.md").as_deref(),
-        Some("obsidian://open?vault=V&file=My%20Day/Di%C3%A1rio.md&raw=My Day/Diário.md")
+        Some(
+            "obsidian://open?vault=V&file=My%20Day%2FDi%C3%A1rio.md&at=My%20Day/Di%C3%A1rio.md&raw=My Day/Diário.md"
+        )
     );
 }
