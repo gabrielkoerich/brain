@@ -3,3 +3,6 @@
 /calc-wasm/target
 /.fastembed_cache
 .DS_Store
+
+# The Swift build folder of the optional Mac app
+/apps/mac/.build

@@ -1,0 +1,93 @@
+import Foundation
+
+/// One text waiting to reach brain
+public struct Entry: Codable, Equatable, Sendable {
+    public var key: String
+    public var text: String
+    public var created: Date
+    /// Why the server refused it, set when the entry moves to `refused/`
+    public var refusal: String?
+
+    public init(key: String = UUID().uuidString, text: String, created: Date = Date(), refusal: String? = nil) {
+        self.key = key
+        self.text = text
+        self.created = created
+        self.refusal = refusal
+    }
+}
+
+/**
+ * Entries on disk until the server has them, one JSON file each, so a quit or a crash loses nothing.
+ * An entry the server refuses moves to `refused/`, where the owner can read it, and never blocks the rest
+ **/
+public struct Outbox: Sendable {
+    public let folder: URL
+
+    public init(folder: URL) {
+        self.folder = folder
+    }
+
+    public var refusedFolder: URL { folder.appendingPathComponent("refused") }
+
+    private func file(_ entry: Entry, in folder: URL) -> URL {
+        folder.appendingPathComponent("\(entry.key).json")
+    }
+
+    public func add(_ entry: Entry) throws {
+        try write(entry, in: folder)
+    }
+
+    private func write(_ entry: Entry, in folder: URL) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted]
+        try encoder.encode(entry).write(to: file(entry, in: folder), options: .atomic)
+    }
+
+    /// Oldest first
+    public func pending() -> [Entry] {
+        entries(in: folder)
+    }
+
+    /// What the server would not take, oldest first, each with its reason
+    public func refused() -> [Entry] {
+        entries(in: refusedFolder)
+    }
+
+    private func entries(in folder: URL) -> [Entry] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return files
+            .filter { $0.pathExtension == "json" }
+            .compactMap { try? decoder.decode(Entry.self, from: Data(contentsOf: $0)) }
+            .sorted { ($0.created, $0.key) < ($1.created, $1.key) }
+    }
+
+    /// Sends every entry. It stops at the first one worth a retry, since the server is then away for all of them
+    @discardableResult
+    public func flush(_ send: (Entry) async -> Delivery) async -> (stored: Int, refused: Int, left: Int) {
+        var stored = 0
+        var refusedCount = 0
+        let entries = pending()
+        for (index, entry) in entries.enumerated() {
+            switch await send(entry) {
+            case .stored:
+                try? FileManager.default.removeItem(at: file(entry, in: folder))
+                stored += 1
+            case .refused(let why):
+                var kept = entry
+                kept.refusal = why
+                // The copy in refused/ is written first, so a failure there leaves the entry in the queue
+                if (try? write(kept, in: refusedFolder)) != nil {
+                    try? FileManager.default.removeItem(at: file(entry, in: folder))
+                }
+                refusedCount += 1
+            case .retry:
+                return (stored, refusedCount, entries.count - index)
+            }
+        }
+        return (stored, refusedCount, 0)
+    }
+}

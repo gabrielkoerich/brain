@@ -1,0 +1,30 @@
+name: mac
+# The optional macOS app. It builds and tests only when its own files change
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/mac/**"
+      - ".github/workflows/mac.yml"
+  pull_request:
+    paths:
+      - "apps/mac/**"
+      - ".github/workflows/mac.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    # Package.swift needs Swift 6, which this image's Xcode has
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: swift build --package-path apps/mac
+      - run: swift test --package-path apps/mac
+      # The bundle the owner runs, signed ad hoc
+      - run: apps/mac/build.sh v0.0.0 "$RUNNER_TEMP/brain.app" && codesign --verify --strict "$RUNNER_TEMP/brain.app"

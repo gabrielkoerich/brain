@@ -24,6 +24,7 @@ Every change must keep these.
 ## Code
 
 - Rust, edition 2024, one crate with one binary, `brain`. Subcommands, not extra binaries.
+- The optional macOS app in `apps/mac/` is the one exception: a Swift package that is a client of the server over HTTP and never opens the index. Its rules and decisions are in [apps/mac/README.md](apps/mac/README.md), and the `mac` workflow builds and tests it when its files change.
 - `clap` with derive, `anyhow`, `serde`, `rusqlite` with the `bundled` feature, `tokio` and `axum` for the server, `tracing`. Add a dependency only when a few lines cannot do the job.
 - Clippy and rustc lints live in `Cargo.toml` `[lints]`, with their settings in `clippy.toml`. Fix a lint rather than silence it. Silence one only with `#[expect(lint, reason = "...")]` on the narrowest item, never `#[allow]`.
 - Imports go at the top of each module: `mod`, then `use`, then everything else. Code names an item through a `use`, never through a path like `crate::db::Writer` or `std::fs::read`, and a function body holds no `use`. Clippy's `absolute_paths` and `arbitrary_source_item_ordering` enforce the first two, and the `use_in_fn` dylint lint (`cargo dylint --all`) enforces the third.
