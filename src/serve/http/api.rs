@@ -135,6 +135,7 @@ pub(super) async fn search(
     let limit = params.limit.unwrap_or(10).clamp(1, MAX_LIMIT);
     let detailed = search::detailed(params.detail.as_deref(), limit).map_err(classify)?;
     let filters = Filters {
+        hide_agents: Vec::new(),
         scope: params.scope,
         project: params.project,
         source: params.source,

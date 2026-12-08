@@ -91,6 +91,10 @@ pub struct SessionAgent {
     pub name: String,
     /// The scope of every session it pushes. The server sets it, whatever the pushed text says
     pub scope: Scope,
+    /// Whether its sessions take part in a search that does not name the agent. Off, since such a
+    /// program pushes a stream, and a stream would bury the notes a search is for
+    #[serde(default)]
+    pub search: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -806,6 +810,15 @@ impl Extract {
 }
 
 impl Config {
+    /// The configured agents a search leaves out unless it names them
+    pub fn hidden_agents(&self) -> Vec<String> {
+        self.session_agents
+            .iter()
+            .filter(|agent| !agent.search)
+            .map(|agent| agent.name.clone())
+            .collect()
+    }
+
     /// The configured agent of that name. None for the four built-in agents and for any other name
     pub fn session_agent(&self, name: &str) -> Option<&SessionAgent> {
         self.session_agents.iter().find(|agent| agent.name == name)

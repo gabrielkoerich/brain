@@ -2,9 +2,9 @@ use anyhow::Result;
 use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, SESSIONS};
 use crate::store::acl::{Access, AclDeny};
-use crate::store::filters::source_prefix;
+use crate::store::filters::{hide_sql, source_prefix};
 use crate::store::sqlite::open_reader;
 
 pub const SINCE_LIMIT: usize = 50;
@@ -134,10 +134,23 @@ fn changes(
         clauses.push_str(" AND d.project = ?");
         args.push(project.to_string());
     }
+    // A configured agent's stream stays out of the changes, unless the caller asked for its folder
+    let hidden: Vec<String> = config
+        .hidden_agents()
+        .into_iter()
+        .filter(|name| {
+            prefix
+                .as_deref()
+                .is_none_or(|prefix| !prefix.starts_with(&format!("{SESSIONS}/{name}")))
+        })
+        .collect();
+    let (hide, hide_args) = hide_sql(&hidden);
     if let Some(prefix) = prefix {
         clauses.push_str(" AND instr(d.path, ?) = 1");
         args.push(prefix);
     }
+    clauses.push_str(&hide);
+    args.extend(hide_args);
     let (grant, grant_args) = access.sql();
     clauses.push_str(&grant);
     args.extend(grant_args);

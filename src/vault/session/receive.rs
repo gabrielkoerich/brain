@@ -290,8 +290,10 @@ mod tests {
 
     use super::{BadPush, list_one, list_state, receive};
     use crate::config::{Config, SESSIONS, Scope, SessionAgent};
+    use crate::read::search::search_with;
     use crate::store::acl::Access;
     use crate::store::db::Writer;
+    use crate::store::filters::Filters;
     use crate::store::index::Tail;
     use crate::store::sqlite::open_reader;
     use crate::text::marks::CLAUDE;
@@ -315,6 +317,7 @@ mod tests {
         tree.config.session_agents.push(SessionAgent {
             name: "screen".into(),
             scope: Scope::Personal,
+            search: false,
         });
         let writer = Writer::open(&tree.config).unwrap();
         let req = Push {
@@ -496,6 +499,75 @@ mod tests {
                 .downcast_ref::<BadPush>()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_configured_agents_sessions_stay_out_of_what_does_not_name_the_agent() {
+        let mut tree = Tree::new();
+        tree.config.session_agents.push(SessionAgent {
+            name: "screen".into(),
+            scope: Scope::Personal,
+            search: false,
+        });
+        let writer = Writer::open(&tree.config).unwrap();
+        fs::create_dir_all(tree.config.vault.join("notes")).unwrap();
+        fs::write(
+            tree.config.vault.join("notes/kayak.md"),
+            "---\ntitle: Kayak plan\n---\n\nthe zebrakayak plan for spring\n",
+        )
+        .unwrap();
+        let push = Push {
+            agent: "screen".to_string(),
+            id: "hour-17".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some(
+                "# Screen activity\n\n## 14:00 Safari: Docs\n\nzebrakayak on a web page\n".into(),
+            ),
+            started: Some("2026-12-08T17:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        receive(&tree.config, &writer, push).unwrap();
+        ingest::ingest(&tree.config, &writer).unwrap();
+
+        let all = Access::all();
+        let found = |config: &Config, query: &str| -> Vec<String> {
+            search_with(config, &writer, query, &Filters::default(), &all)
+                .unwrap()
+                .hits
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect()
+        };
+        let session = "sessions/screen/2026-12/hour-17.md".to_string();
+        let note = "vault/notes/kayak.md".to_string();
+        // A search that names no agent finds the note alone
+        assert_eq!(found(&tree.config, "zebrakayak"), slice::from_ref(&note));
+        // Naming the agent, or its folder, brings the session in
+        assert_eq!(
+            found(&tree.config, "zebrakayak [agent:screen]"),
+            slice::from_ref(&session)
+        );
+        assert!(found(&tree.config, "zebrakayak path:sessions/screen/").contains(&session));
+        // The changes list leaves it out too
+        let changed =
+            since::since(&tree.config, "2000-01-01T00:00:00Z", None, None, 50, &all).unwrap();
+        assert!(
+            changed.changes.iter().all(|change| change.path != session),
+            "{:?}",
+            changed.changes
+        );
+
+        // An agent the owner marked for search is found like any session
+        tree.config.session_agents[0].search = true;
+        let both = found(&tree.config, "zebrakayak");
+        assert!(both.contains(&session) && both.contains(&note), "{both:?}");
+        let changed =
+            since::since(&tree.config, "2000-01-01T00:00:00Z", None, None, 50, &all).unwrap();
+        assert!(changed.changes.iter().any(|change| change.path == session));
     }
 
     #[test]
