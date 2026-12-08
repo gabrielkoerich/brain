@@ -1,7 +1,7 @@
 import Foundation
 
 /// What an entry is, which decides where a sink puts it
-public enum Kind: String, Codable, Sendable {
+public enum Kind: String, Codable, Sendable, Hashable {
     /// What the owner wrote in the journal window, a bullet of the daily note
     case journal
     /// One hour of screen activity, a session of its own
@@ -93,16 +93,22 @@ public struct Outbox: Sendable {
     }
 
     /**
-     * Sends every entry the destination takes. It stops at the first one worth a retry, since the
-     * server is then away for all of them. An entry of a kind the destination has no place for stays
-     * in the queue untouched: it is never sent, so it can never be refused and set aside
+     * Sends every entry the destination takes, oldest first. An entry worth a retry stops the rest
+     * of its own kind, since the server is then away or not set up for that kind, and entries of the
+     * other kind still go: an hour of screen text the server does not take never holds a journal
+     * entry back. An entry of a kind the destination has no place for stays untouched
      **/
     @discardableResult
     public func flush(takes: (Kind) -> Bool = { _ in true }, _ send: (Entry) async -> Delivery) async -> (stored: Int, refused: Int, left: Int) {
         var stored = 0
         var refusedCount = 0
-        let entries = pending().filter { takes($0.kind) }
-        for (index, entry) in entries.enumerated() {
+        var left = 0
+        var stopped = Set<Kind>()
+        for entry in pending().filter({ takes($0.kind) }) {
+            if stopped.contains(entry.kind) {
+                left += 1
+                continue
+            }
             switch await send(entry) {
             case .stored:
                 try? FileManager.default.removeItem(at: file(entry, in: folder))
@@ -116,10 +122,11 @@ public struct Outbox: Sendable {
                 }
                 refusedCount += 1
             case .retry:
-                return (stored, refusedCount, entries.count - index)
+                stopped.insert(entry.kind)
+                left += 1
             }
         }
-        return (stored, refusedCount, 0)
+        return (stored, refusedCount, left)
     }
 }
 

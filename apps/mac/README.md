@@ -35,7 +35,17 @@ Off until you turn it on in the menu. It keeps what was on screen as text, and n
 - **Once an hour** the lines and texts of the hour become one markdown session. A window that stays open adds only the text no earlier frame of the hour showed. The session is cut at 60,000 characters.
 - The resource rule applies to every frame, so none is read on battery, under memory pressure or on a hot Mac. The timeline lines are still kept then.
 
-Where it goes: with a folder set in Settings, each hour is a file in `<folder>/Activity/`. brain does not take screen activity yet, since its server accepts sessions from four agent names only. Until that change is in, the hours stay on this Mac for seven days and are then dropped. Screen text is never moved to the refused folder, where it would stay for good.
+Where it goes: with a folder set in Settings, each hour is a file in `<folder>/Activity/`. With brain, each hour is pushed as a session of the `screen` agent, which the server must list:
+
+```toml
+[[session_agents]]
+name = "screen"
+scope = "personal"
+```
+
+The login also needs an `admin` grant, the one `brain collect` uses. The server writes the session's frontmatter itself, keeps it in the configured scope, never distills it, and leaves it out of a search that does not name the agent. Ask for it with `[agent:screen]` in a query.
+
+A brain without that table, or a login without the grant, refuses every hour alike. The hours then wait on this Mac, the menu says how many, and they are dropped after seven days. Screen text is never moved to the refused folder, where it would stay for good. A waiting hour never holds a journal entry back.
 
 Text recognition took 0.05 to 0.1 s for a small frame on an M4 Max, after a one-time warm-up of about 25 s the first time the system's model is used.
 

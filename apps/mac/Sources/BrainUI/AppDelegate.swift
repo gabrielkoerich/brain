@@ -110,8 +110,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             if !Screen.canReadFrames {
                 menu.addItem(item("Allow Screen Recording for the screen's text…", #selector(openScreenRecording)))
             }
-            if (try? settings.sink())?.takes(.activity) != true {
-                menu.addItem(info("brain does not take screen activity yet. It is kept for a folder set in Settings"))
+            let hours = outbox.pending().filter { $0.kind == .activity }.count
+            if hours > 0 {
+                menu.addItem(info("\(hours) hours of screen activity wait to be sent"))
             }
         }
         menu.addItem(.separator())

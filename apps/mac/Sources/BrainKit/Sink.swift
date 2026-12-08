@@ -25,17 +25,17 @@ public struct BrainSink: Sink {
         }
     }
 
-    /// Screen activity waits for the server to accept sessions of a new agent, a change that is not in brain yet
     public func takes(_ kind: Kind) -> Bool {
-        kind == .journal
+        true
     }
 
     public func deliver(_ entry: Entry) async -> Delivery {
-        // The queue never sends such an entry. Should one arrive, it waits and is not set aside
-        guard takes(entry.kind) else {
-            return .retry("brain has no place for \(entry.kind.rawValue) entries yet")
+        switch entry.kind {
+        case .journal:
+            return await client.capture(text: entry.text, key: entry.key)
+        case .activity:
+            return await client.pushActivity(id: entry.key, text: entry.text, started: entry.created)
         }
-        return await client.capture(text: entry.text, key: entry.key)
     }
 }
 

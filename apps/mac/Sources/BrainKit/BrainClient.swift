@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The one call the client makes, so a test answers without a server
@@ -103,6 +104,38 @@ public struct BrainClient: Sendable {
                 fromBrain: response.value(forHTTPHeaderField: Self.brainHeader) != nil,
                 body: String(data: data, encoding: .utf8) ?? ""
             )
+        } catch {
+            return .retry(error.localizedDescription)
+        }
+    }
+
+    /// The agent name the server must list under `[[session_agents]]` to take screen activity
+    public static let screenAgent = "screen"
+
+    /**
+     * Pushes one hour of screen activity as a session of the `screen` agent. The server writes the
+     * session's frontmatter itself, so only the text is sent. Sending the same hour again replaces it
+     **/
+    public func pushActivity(id: String, text: String, started: Date) async -> Delivery {
+        let stamp = ISO8601DateFormatter().string(from: started)
+        let hash = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        let body: [String: Any] = [
+            "agent": Self.screenAgent, "id": id, "hash": hash, "mtime": Int(started.timeIntervalSince1970),
+            "text": text, "started": stamp,
+        ]
+        do {
+            let (data, response) = try await transport.send(request("api/sessions", method: "POST", json: body))
+            let verdict = Self.judge(
+                status: response.statusCode,
+                fromBrain: response.value(forHTTPHeaderField: Self.brainHeader) != nil,
+                body: String(data: data, encoding: .utf8) ?? ""
+            )
+            // A brain that does not list the agent, or a login with no admin grant, refuses every hour
+            // alike. That is a setup to fix and no fault of this hour, so the hour waits and is not set aside
+            if case .refused(let why) = verdict {
+                return .retry("brain does not take screen activity: \(why). It needs [[session_agents]] name = \"\(Self.screenAgent)\" in brain.toml and a login with an admin grant")
+            }
+            return verdict
         } catch {
             return .retry(error.localizedDescription)
         }

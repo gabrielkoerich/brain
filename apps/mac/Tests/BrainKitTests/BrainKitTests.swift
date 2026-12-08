@@ -237,19 +237,21 @@ final class OutboxTests: XCTestCase {
         XCTAssertEqual(outbox.pending(), [])
     }
 
-    func testAServerThatIsAwayKeepsEveryEntryAndStopsTheFlush() async throws {
+    func testAServerThatIsAwayKeepsEveryEntryAndAsksOncePerKind() async throws {
         let outbox = Outbox(folder: tempFolder())
         try outbox.add(Entry(key: "a", text: "first", created: Date(timeIntervalSince1970: 100)))
         try outbox.add(Entry(key: "b", text: "second", created: Date(timeIntervalSince1970: 200)))
+        try outbox.add(Entry(key: "c", kind: .activity, text: "an hour", created: Date(timeIntervalSince1970: 300)))
 
         var calls = 0
         let result = await outbox.flush { _ in
             calls += 1
             return .retry("away")
         }
-        XCTAssertEqual(calls, 1)
-        XCTAssertEqual(result.left, 2)
-        XCTAssertEqual(outbox.pending().count, 2)
+        // One try for the journal entries and one for the hour, never one per entry
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(result.left, 3)
+        XCTAssertEqual(outbox.pending().count, 3)
     }
 
     func testARefusedEntryIsSetAsideAndTheRestStillGoes() async throws {
@@ -683,7 +685,7 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(text.contains("(cut at 5000 characters)"), String(text.suffix(80)))
     }
 
-    func testAFolderTakesAnHourAsAFileOfItsOwnAndBrainDoesNotTakeItYet() async throws {
+    func testAFolderTakesAnHourAsAFileOfItsOwn() async throws {
         let folder = tempFolder()
         let sink = FolderSink(folder: folder, calendar: calendar)
         let entry = Entry(key: "activity-2026-12-08-17", kind: .activity, text: "# Screen activity\n", created: start)
@@ -695,9 +697,6 @@ final class ActivityTests: XCTestCase {
         let files = try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("Activity").path)
         XCTAssertEqual(files, ["activity-2026-12-08-17.md"])
 
-        let brain = BrainSink(client: BrainClient(login: Login(url: URL(string: "http://127.0.0.1:1")!, token: "t"), transport: FakeTransport([])))
-        XCTAssertFalse(brain.takes(.activity))
-        XCTAssertTrue(brain.takes(.journal))
     }
 
     func testOnlyTheWindowThatWasCheckedIsRead() {
@@ -713,24 +712,54 @@ final class ActivityTests: XCTestCase {
         XCTAssertNil(FrameReader.pick(["Rust docs", "Rust docs"], title: "Rust docs", allows: allows))
     }
 
-    func testActivityTheSinkDoesNotTakeStaysQueuedIsNeverRefusedAndIsDroppedAfterAWeek() async throws {
+    let login = Login(url: URL(string: "https://brain.example.com")!, token: "t")
+
+    func testAnHourIsPushedAsASessionOfTheScreenAgent() async throws {
+        let transport = FakeTransport([Answer(status: 200, body: "{\"written\": true, \"ignored\": false}")])
+        let sink = BrainSink(client: BrainClient(login: login, transport: transport))
+        let entry = Entry(key: "activity-2026-12-08-17", kind: .activity, text: "# Screen activity\n", created: start)
+        let delivery = await sink.deliver(entry)
+        XCTAssertEqual(delivery, .stored)
+
+        let request = transport.requests[0]
+        XCTAssertEqual(request.url?.absoluteString, "https://brain.example.com/api/sessions")
+        XCTAssertEqual(request.httpMethod, "POST")
+        let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+        XCTAssertEqual(body["agent"] as? String, "screen")
+        XCTAssertEqual(body["id"] as? String, "activity-2026-12-08-17")
+        XCTAssertEqual(body["text"] as? String, "# Screen activity\n")
+        XCTAssertEqual(body["started"] as? String, "2026-12-08T17:00:00Z")
+        XCTAssertEqual(body["mtime"] as? Int, 1_796_749_200)
+        XCTAssertEqual((body["hash"] as? String)?.count, 64)
+        // The server builds the frontmatter, and an append is refused for this agent
+        XCTAssertNil(body["append"])
+    }
+
+    func testABrainThatDoesNotTakeScreenActivityKeepsTheHourAndStillTakesTheJournal() async throws {
         let outbox = Outbox(folder: tempFolder())
         let now = Date()
         try outbox.add(Entry(key: "activity-old", kind: .activity, text: "old screen text", created: now.addingTimeInterval(-8 * 86_400)))
-        try outbox.add(Entry(key: "activity-new", kind: .activity, text: "screen text", created: now.addingTimeInterval(-3600)))
+        try outbox.add(Entry(key: "activity-1", kind: .activity, text: "screen text", created: now.addingTimeInterval(-7200)))
+        try outbox.add(Entry(key: "activity-2", kind: .activity, text: "more screen text", created: now.addingTimeInterval(-3600)))
         try outbox.add(Entry(key: "j", kind: .journal, text: "a day", created: now))
-        let transport = FakeTransport([Answer(status: 200, body: "{\"client\": \"gb\"}"), Answer(status: 200, body: "{}")])
-        let sink = BrainSink(client: BrainClient(login: Login(url: URL(string: "https://brain.example.com")!, token: "t"), transport: transport))
+        // whoami, then a 400 for the first hour (the agent is not listed), then the journal entry
+        let transport = FakeTransport([
+            Answer(status: 200, body: "{\"client\": \"gb\"}"), Answer(status: 400, body: "bad push"), Answer(status: 200, body: "{}"),
+        ])
+        let sink = BrainSink(client: BrainClient(login: login, transport: transport))
 
         _ = await Courier().run(outbox: outbox, sink: sink)
-        // The journal entry behind the activity still left, and only it was sent
-        XCTAssertEqual(outbox.pending().map(\.key), ["activity-new"])
-        XCTAssertEqual(outbox.refused(), [])
-        XCTAssertEqual(transport.requests.count, 2)
+        // The week-old hour was dropped, both newer hours wait, and the journal entry behind them left
+        XCTAssertEqual(outbox.pending().map(\.key), ["activity-1", "activity-2"])
+        XCTAssertEqual(outbox.refused(), [], "screen text is never set aside for good")
+        XCTAssertEqual(transport.requests.map { $0.url!.lastPathComponent }, ["whoami", "sessions", "capture"])
 
-        let direct = await sink.deliver(Entry(kind: .activity, text: "x"))
-        guard case .retry = direct else {
-            return XCTFail("activity must never be refused and set aside, got \(direct)")
+        for status in [400, 403] {
+            let refusing = BrainSink(client: BrainClient(login: login, transport: FakeTransport([Answer(status: status, body: "no")])))
+            guard case .retry(let why) = await refusing.deliver(Entry(kind: .activity, text: "x")) else {
+                return XCTFail("a \(status) set an hour aside")
+            }
+            XCTAssertTrue(why.contains("session_agents"), why)
         }
     }
 
@@ -772,5 +801,22 @@ final class FrameTests: XCTestCase {
 
     func testAFrameWithNoTextGivesNothing() {
         XCTAssertNil(FrameReader.recognise(image([])))
+    }
+}
+
+/// Pushes one hour of screen activity to the real server of `BRAIN_APP_LIVE_URL`, which must list the screen agent
+final class LiveActivityTests: XCTestCase {
+    func testAnHourOfScreenActivityIsStoredOnceByARealServer() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let url = environment["BRAIN_APP_LIVE_URL"].flatMap(URL.init(string:)), let token = environment["BRAIN_APP_LIVE_TOKEN"] else {
+            throw XCTSkip("set BRAIN_APP_LIVE_URL and BRAIN_APP_LIVE_TOKEN")
+        }
+        let sink = BrainSink(client: BrainClient(login: Login(url: url, token: token)))
+        let text = "# Screen activity 2026-12-08 14:00\n\n## 14:00 Safari: Docs\n\nliveactivityword on a page, with [[a link]]\n"
+        let entry = Entry(key: "activity-2026-12-08-17", kind: .activity, text: text, created: Date(timeIntervalSince1970: 1_796_749_200))
+        let first = await sink.deliver(entry)
+        let again = await sink.deliver(entry)
+        XCTAssertEqual(first, .stored)
+        XCTAssertEqual(again, .stored)
     }
 }
