@@ -51,7 +51,7 @@ Some notes have a special role.
 | Handoff | The state of a project for the next session, one per project |
 | Daily note | One note a day in the folder `[daily]` names, which capture appends to |
 
-At the start of a session an agent gets its **context**: the always-rules, the profile, the project's memory index and its handoff. A profile note over 900 characters is cut at a paragraph end, and a line after it names the `get` call that returns the whole note.
+At the start of a session an agent gets its **context**: the always-rules, the profile, the project's memory index and its handoff. A profile note over 900 characters is cut at a paragraph end, and a line after it names the `get` call that returns the whole note. `[context] budget_tokens` caps the profile and the memory index, see [the start context](@/docs/mcp.md#the-start-context).
 
 Nightly upkeep runs two jobs. Decay scores notes and moves them through `stale` and `archived`. It starts as a dry run that only writes a report, until you set `[nightly] decay = "apply"`. Consolidate merges duplicates, fixes relative dates and compiles learnings. Upkeep archives and never deletes, and `brain restore` brings a note back.
 

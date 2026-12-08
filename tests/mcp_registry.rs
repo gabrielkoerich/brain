@@ -112,3 +112,36 @@ fn the_release_stamps_server_json_before_it_builds_the_image() {
         "the identifier is the tag build-image pushes"
     );
 }
+
+#[test]
+fn the_release_publishes_the_stamped_entry_after_the_release_exists() {
+    let job = RELEASE
+        .split_once("\n  publish-mcp:")
+        .expect("release.yml has a publish-mcp job")
+        .1;
+    assert!(
+        job.contains("needs: [check-release, release]"),
+        "it runs after the image and the release exist"
+    );
+    assert!(
+        job.contains("id-token: write"),
+        "the OIDC login needs the run's token"
+    );
+    let stamp = job
+        .find(".version = $v | .packages[0].identifier = $image")
+        .expect("publish-mcp stamps the version and the image into server.json");
+    let verify = job
+        .find("cosign verify-blob")
+        .expect("the publisher is verified before it runs");
+    let login = job
+        .find("./mcp-publisher login github-oidc")
+        .expect("publish-mcp logs in with OIDC");
+    let publish = job
+        .find("./mcp-publisher publish")
+        .expect("publish-mcp publishes");
+    assert!(stamp < publish && verify < login && login < publish);
+    assert!(
+        job.contains("--arg image \"ghcr.io/${GITHUB_REPOSITORY}:${VERSION}\""),
+        "the identifier is the tag build-image pushes"
+    );
+}

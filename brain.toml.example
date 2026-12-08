@@ -73,6 +73,10 @@ warm_embedder = false
 # code: the code_* tools the bridge answers from the local code index
 # tools = ["tasks", "query", "owner", "code"]
 
+# The tokens the profile and the memory index share at a session start. The newest print whole, older ones as one line with their date, unset prints them all
+# [context]
+# budget_tokens = 1000
+
 [extract]
 ollama_url = "http://localhost:11434"
 caption_model = "qwen3-vl:4b-instruct"
