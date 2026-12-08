@@ -24,12 +24,13 @@ public enum Redactor {
     /**
      * A name that announces a secret, then its value in the group. The name stays and the value goes.
      * The scheme rules come first: after `Authorization:` the secret is the word after `Bearer` or
-     * `Basic`, and the scheme word itself is no value. A plain word after a name is no value either,
-     * so a name needs `:` or `=`
+     * `Basic`. The scheme word is passed over only when a space and a token follow it on the same line, so a value
+     * that merely starts with that word is still a value. A plain word after a name is no value
+     * either, so a name needs `:` or `=`
      **/
     private static let named: [NSRegularExpression] = [
-        #"(?i)\b(?:bearer|basic)\s+(\S{6,})"#,
-        #"(?i)\b(?:password|passwd|senha|secret|token|api[_\- ]?key|authorization)\b\s*[:=]\s*(?!(?:bearer|basic)\b)(\S{6,})"#,
+        #"(?i)\b(?:bearer|basic)[ \t]+(\S{6,})"#,
+        #"(?i)\b(?:password|passwd|senha|secret|token|api[_\- ]?key|authorization)\b\s*[:=]\s*(?!(?:bearer|basic)[ \t]+\S)(\S{6,})"#,
     ].map { try! NSRegularExpression(pattern: $0) }
 
     public static func redact(_ text: String) -> (text: String, found: Int) {

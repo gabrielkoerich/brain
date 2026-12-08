@@ -862,6 +862,9 @@ final class ActivityTests: XCTestCase {
         Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
         Authorization: Bearer opaquetoken1234
         Authorization: Basic dXNlcjpwYXNzd29yZA==
+        token=bearer.abcdefgh
+        password: basic-pass-9
+        secret = Bearer
         the task-aaaaaaaaaaaaaaaaaaaaaaaa item
         password: hunter2hunter2
         senha = minhasenha123
@@ -871,7 +874,7 @@ final class ActivityTests: XCTestCase {
         a normal line about the password policy
         """
         let (clean, found) = Redactor.redact(text)
-        for secret in ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9", "hunter2hunter2", "minhasenha123", "AKIAIOSFODNN7EXAMPLE", "sk-ant-api03", "3f786850e387550fdab836ed7e6dc881de23001b", "opaquetoken1234", "dXNlcjpwYXNzd29yZA=="] {
+        for secret in ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9", "hunter2hunter2", "minhasenha123", "AKIAIOSFODNN7EXAMPLE", "sk-ant-api03", "3f786850e387550fdab836ed7e6dc881de23001b", "opaquetoken1234", "dXNlcjpwYXNzd29yZA==", "bearer.abcdefgh", "basic-pass-9"] {
             XCTAssertFalse(clean.contains(secret), secret)
         }
         XCTAssertGreaterThanOrEqual(found, 7)
@@ -880,6 +883,10 @@ final class ActivityTests: XCTestCase {
         // The scheme word stays and its token goes, and a word that only holds "sk-" is no key
         XCTAssertTrue(clean.contains("Authorization: Bearer [redacted]"), clean)
         XCTAssertTrue(clean.contains("Authorization: Basic [redacted]"), clean)
+        // A value that only starts with a scheme word, or is that word, is a value like any other
+        XCTAssertTrue(clean.contains("token=[redacted]"), clean)
+        XCTAssertTrue(clean.contains("password: [redacted]"), clean)
+        XCTAssertTrue(clean.contains("secret = [redacted]"), clean)
         XCTAssertTrue(clean.contains("the task-aaaaaaaaaaaaaaaaaaaaaaaa item"), clean)
         XCTAssertEqual(Redactor.redact("nothing secret here").found, 0)
     }
