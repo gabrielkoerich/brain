@@ -17,8 +17,8 @@ permissions:
 
 jobs:
   mac:
-    # Package.swift needs Swift 6, which this image's Xcode has
-    runs-on: macos-15
+    # Package.swift needs Swift 6, which the current image's Xcode has
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
