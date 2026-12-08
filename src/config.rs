@@ -11,9 +11,24 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::text::marks::{CLAUDE, CODEX, GROK, OPENCODE};
 use crate::text::props::PropType;
 
 pub const SESSIONS: &str = "sessions";
+
+/// Names a configured session agent cannot take: the four agents brain collects, the author of
+/// compaction handoffs, the eval writers, and the two folders the client's spool keeps beside its agents
+const RESERVED_AGENTS: [&str; 9] = [
+    CLAUDE,
+    CODEX,
+    OPENCODE,
+    GROK,
+    "compaction",
+    "locomo",
+    "longmemeval",
+    "writes",
+    "rejected",
+];
 
 /// A note's name ends in exactly `.md`, and `NOTE.MD` is not a note
 #[expect(
@@ -61,6 +76,16 @@ pub struct Source {
     /// The owner may edit, create, rename and delete its notes from the web UI
     #[serde(default)]
     pub ui_writable: bool,
+}
+
+/// A session agent beyond the four brain collects itself: a program that pushes its own sessions
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionAgent {
+    /// The agent name a push carries, and its folder under `raw/`
+    pub name: String,
+    /// The scope of every session it pushes. The server sets it, whatever the pushed text says
+    pub scope: Scope,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -177,6 +202,9 @@ pub struct Config {
     pub mcp: Mcp,
     #[serde(default)]
     pub context: SessionStart,
+    /// Programs that may push sessions of their own, each under its name
+    #[serde(default)]
+    pub session_agents: Vec<SessionAgent>,
     /// Property types that win over the ones inferred from the notes
     #[serde(default)]
     pub properties: BTreeMap<String, PropType>,
@@ -773,6 +801,11 @@ impl Extract {
 }
 
 impl Config {
+    /// The configured agent of that name. None for the four built-in agents and for any other name
+    pub fn session_agent(&self, name: &str) -> Option<&SessionAgent> {
+        self.session_agents.iter().find(|agent| agent.name == name)
+    }
+
     pub fn source(&self, name: &str) -> Option<&Source> {
         self.sources.iter().find(|source| source.name == name)
     }
@@ -901,6 +934,25 @@ impl Config {
                 if rule.glob.is_empty() {
                     bail!("source {}: scope rule glob is missing", source.name);
                 }
+            }
+        }
+        for (i, agent) in self.session_agents.iter().enumerate() {
+            let name = agent.name.as_str();
+            let slug = !name.is_empty()
+                && name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                });
+            if !slug {
+                bail!("session agent {name:?}: a name is lower case letters, digits, - and _");
+            }
+            if RESERVED_AGENTS.contains(&name) {
+                bail!("session agent {name} is a name brain uses itself");
+            }
+            if self.session_agents[..i]
+                .iter()
+                .any(|other| other.name == name)
+            {
+                bail!("duplicate session agent {name}");
             }
         }
         if self.distill.model.trim().is_empty() {
@@ -1176,6 +1228,35 @@ sources = []
         }
         let message = err(&format!("{base}[search]\nreranker = 3\n"));
         assert!(message.contains("reranker"), "{message}");
+    }
+
+    #[test]
+    fn a_session_agent_has_a_slug_name_no_reserved_one_and_no_twin() {
+        let with = |table: &str| format!("{SAMPLE}\n{table}\n");
+        let cfg = parse(&with(
+            "[[session_agents]]\nname = \"screen\"\nscope = \"personal\"",
+        ))
+        .unwrap();
+        assert_eq!(cfg.session_agent("screen").unwrap().scope, Scope::Personal);
+        assert!(cfg.session_agent("claude").is_none());
+        assert_eq!(parse(SAMPLE).unwrap().session_agents.len(), 0);
+
+        for (name, why) in [
+            ("claude", "uses itself"),
+            ("writes", "uses itself"),
+            ("locomo", "uses itself"),
+            ("Screen", "lower case"),
+            ("my/agent", "lower case"),
+            ("", "lower case"),
+        ] {
+            let message = err(&with(&format!(
+                "[[session_agents]]\nname = \"{name}\"\nscope = \"personal\""
+            )));
+            assert!(message.contains(why), "{name}: {message}");
+        }
+        let twice = "[[session_agents]]\nname = \"screen\"\nscope = \"personal\"\n[[session_agents]]\nname = \"screen\"\nscope = \"global\"";
+        assert!(err(&with(twice)).contains("duplicate session agent screen"));
+        assert!(err(&with("[[session_agents]]\nname = \"screen\"")).contains("scope"));
     }
 
     #[test]

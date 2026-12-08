@@ -13,6 +13,7 @@ use crate::config::{Config, SESSIONS};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::index::Tail;
 use crate::store::sqlite::{Db, open_reader};
+use crate::text::frontmatter::upsert_fields;
 use crate::text::fsio::atomic_write;
 use crate::{store::db, text::redact};
 
@@ -36,10 +37,19 @@ fn archived_ids(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
     Ok(out)
 }
 
+/// An agent brain collects itself, or one `brain.toml` lists under `[[session_agents]]`
+fn known_agent(config: &Config, agent: &str) -> bool {
+    valid_agent(agent) || config.session_agent(agent).is_some()
+}
+
 /// What the server holds for each session. Reads its own snapshot, so it never waits on the writer
 pub fn list_state(config: &Config) -> Result<Vec<Seen>> {
     let conn = open_reader(&config.index_db())?;
-    let present = archived_ids(&conn)?;
+    let mut present = archived_ids(&conn)?;
+    // A configured agent's sessions may be in the personal scope, which has its own database
+    if config.personal_db().exists() {
+        present.extend(archived_ids(&open_reader(&config.personal_db())?)?);
+    }
     let rows = db::list_checkpoints(&conn, CHECKPOINT_SOURCE)?;
     Ok(rows
         .into_iter()
@@ -57,7 +67,7 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
     let Some((agent, id)) = external.split_once(':') else {
         return Err(BadPush.into());
     };
-    if !valid_agent(agent) || !valid_id(id) {
+    if !known_agent(config, agent) || !valid_id(id) {
         return Err(BadPush.into());
     }
 
@@ -65,14 +75,18 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
     let Some(cp) = db::read_checkpoint(&conn, CHECKPOINT_SOURCE, external)? else {
         return Ok(Vec::new());
     };
-    let present = conn
-        .query_row(
-            "SELECT 1 FROM docs WHERE path GLOB ?1",
-            [format!("{SESSIONS}/{agent}/*/{id}.md")],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
+    let holds = |conn: &rusqlite::Connection| -> Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM docs WHERE path GLOB ?1",
+                [format!("{SESSIONS}/{agent}/*/{id}.md")],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    };
+    let present = holds(&conn)?
+        || (config.personal_db().exists() && holds(&open_reader(&config.personal_db())?)?);
     Ok(vec![Seen {
         id: external.to_string(),
         hash: cp.hash,
@@ -82,7 +96,7 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
 }
 
 pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
-    if !valid_agent(&req.agent) || !valid_id(&req.id) {
+    if !known_agent(config, &req.agent) || !valid_id(&req.id) {
         return Err(BadPush.into());
     }
     if req.ignore {
@@ -103,7 +117,18 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
     }
 
     let text = req.text.as_deref().ok_or(BadPush)?;
-    let scanned = redact::redact(text);
+    let mut scanned = redact::redact(text);
+    // The server says what a configured agent's session is. The program that pushed it does not
+    if let Some(agent) = config.session_agent(&req.agent) {
+        scanned.text = upsert_fields(
+            &scanned.text,
+            &[
+                ("type", "session"),
+                ("scope", agent.scope.as_str()),
+                ("agent", &agent.name),
+            ],
+        );
+    }
     let path = archive_path(config, &req.agent, &req.id, req.started.as_deref());
     let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
     if !same {
@@ -225,8 +250,8 @@ mod tests {
 
     use anyhow::Result;
 
-    use super::{list_state, receive};
-    use crate::config::{Config, SESSIONS};
+    use super::{BadPush, list_one, list_state, receive};
+    use crate::config::{Config, SESSIONS, Scope, SessionAgent};
     use crate::store::acl::Access;
     use crate::store::db::Writer;
     use crate::store::index::Tail;
@@ -245,6 +270,90 @@ mod tests {
         store::index,
         upkeep::ingest,
     };
+
+    #[test]
+    fn a_configured_agent_is_received_in_the_scope_the_server_sets_and_an_unknown_one_is_refused() {
+        let mut tree = Tree::new();
+        tree.config.session_agents.push(SessionAgent {
+            name: "screen".into(),
+            scope: Scope::Personal,
+        });
+        let writer = Writer::open(&tree.config).unwrap();
+        let req = Push {
+            agent: "screen".to_string(),
+            id: "activity-2026-12-08-17".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            // What the program claims about itself does not count
+            text: Some(
+                "---\nname: activity-2026-12-08-17\ntype: note\nscope: global\nagent: claude\n---\n\n# Screen activity\n\n## 14:00 Safari: Docs\n\nBorrowing rules in Rust\n"
+                    .into(),
+            ),
+            started: Some("2026-12-08T17:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        assert!(receive(&tree.config, &writer, req.clone()).unwrap().written);
+        assert!(!receive(&tree.config, &writer, req.clone()).unwrap().written);
+
+        let file = find_in_raw(&tree.config, "screen", "activity-2026-12-08-17").unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        for line in ["type: session\n", "scope: personal\n", "agent: screen\n"] {
+            assert!(text.contains(line), "{line:?} in {text}");
+        }
+        assert!(
+            !text.contains("scope: global") && !text.contains("agent: claude"),
+            "{text}"
+        );
+        assert!(text.contains("Borrowing rules in Rust"), "{text}");
+
+        // The personal scope has its own database, and the session is seen there
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let held: i64 = personal
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE path LIKE 'sessions/screen/%' AND scope = 'personal' AND type = 'session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 1);
+        let index = open_reader(&tree.config.index_db()).unwrap();
+        let leaked: i64 = index
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE path LIKE 'sessions/screen/%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+        let one = list_one(&tree.config, "screen:activity-2026-12-08-17").unwrap();
+        assert!(one[0].present);
+        assert!(
+            list_state(&tree.config)
+                .unwrap()
+                .iter()
+                .any(|seen| seen.id == "screen:activity-2026-12-08-17" && seen.present)
+        );
+
+        // A name the config does not list is refused, as before
+        let mut unknown = req;
+        unknown.agent = "pi".into();
+        assert!(
+            receive(&tree.config, &writer, unknown)
+                .unwrap_err()
+                .downcast_ref::<BadPush>()
+                .is_some()
+        );
+        assert!(
+            list_one(&tree.config, "pi:x")
+                .unwrap_err()
+                .downcast_ref::<BadPush>()
+                .is_some()
+        );
+    }
 
     #[test]
     fn receive_writes_once_until_the_text_changes() {

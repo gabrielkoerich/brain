@@ -314,6 +314,11 @@ pub fn distill_one(
     agent: &str,
     id: &str,
 ) -> Result<()> {
+    // The one gate every path to a distill passes: a configured agent's stream is no coding session
+    if config.session_agent(agent).is_some() {
+        return Ok(());
+    }
+
     let key = external_id(agent, id);
     let pushed = writer
         .get_checkpoint(CHECKPOINT_SOURCE, &key)?
@@ -569,5 +574,34 @@ mod tests {
         })
         .unwrap();
         assert!(body.starts_with("Goal: ship the login form\n\nState: tests pass\n\nNext: open the PR\n\nOpen questions: Update the README?\n\n"), "{body}");
+    }
+
+    #[test]
+    fn a_configured_agents_session_is_never_distilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, data) = (dir.path().join("vault"), dir.path().join("data"));
+        fs::create_dir_all(&vault).unwrap();
+        let config = config::parse(&format!(
+            "vault = \"{vault}\"\ndata_dir = \"{data}\"\n[[sources]]\nname = \"vault\"\npath = \"{vault}\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = false\n[[session_agents]]\nname = \"screen\"\nscope = \"personal\"\n",
+            vault = vault.display(),
+            data = data.display()
+        ))
+        .unwrap();
+        let writer = Writer::open(&config).unwrap();
+        let file = config.raw_dir().join("screen/2026-12/hour-1.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            "---\nname: hour-1\ntype: session\nscope: personal\nproject: shop\n---\n# Screen\n\n## user\n\nwe decided to ship on Friday\n",
+        )
+        .unwrap();
+        let key = external_id("screen", "hour-1");
+        writer
+            .set_checkpoint(CHECKPOINT_SOURCE, &key, "pushed".into(), 1)
+            .unwrap();
+
+        // NoModel fails the test when the map step runs
+        distill_one(&config, &writer, &NoModel, "screen", "hour-1").unwrap();
+        assert!(writer.get_checkpoint(DISTILLED, &key).unwrap().is_none());
     }
 }

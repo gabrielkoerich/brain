@@ -613,6 +613,14 @@ pub fn map_raw(
     limit: Option<usize>,
 ) -> Result<Vec<(PathBuf, Learnings)>> {
     let mut files = raw_markdown(&config.raw_dir())?;
+    // The folder under raw/ is the agent, and a configured agent's sessions are never distilled
+    files.retain(|path| {
+        path.strip_prefix(config.raw_dir())
+            .ok()
+            .and_then(|rel| rel.iter().next())
+            .and_then(|agent| agent.to_str())
+            .is_none_or(|agent| config.session_agent(agent).is_none())
+    });
     if let Some(limit) = limit {
         files.truncate(limit);
     }

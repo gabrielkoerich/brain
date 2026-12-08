@@ -449,7 +449,9 @@ pub(super) async fn put_session(
         collect_access(&access)?;
         let (agent, id) = (req.agent.clone(), req.id.clone());
         let result = session::receive(&state.config, &state.writer, req).map_err(classify)?;
-        if result.written {
+        // A configured agent pushes a stream of its own, such as screen text, and no coding session.
+        // Distilling it would write learnings and could replace a project's handoff
+        if result.written && state.config.session_agent(&agent).is_none() {
             state.distill.push(&agent, &id);
         }
 

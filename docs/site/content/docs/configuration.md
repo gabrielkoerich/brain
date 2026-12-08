@@ -152,6 +152,17 @@ What a session gets at its start. See [MCP](@/docs/mcp.md#the-start-context).
 |---|---|---|
 | `budget_tokens` | unset | The tokens the profile notes and the entries of the memory index share. The newest entries print whole until the budget is spent, each older one prints as one short line, and one last line counts what does not fit. Always-rules, the handoff and recent sessions keep their own caps outside it. Unset prints the profile and the index whole. Commented out in the example |
 
+### `[[session_agents]]`
+
+brain collects the sessions of four agents itself. A table here lets one more program push sessions of its own through `POST /api/sessions`, under its name. Not in the example.
+
+| Key | Default | What it does |
+|---|---|---|
+| `name` | required | The agent name a push carries, and its folder under `raw/`. Lower case letters, digits, `-` and `_`. A name brain uses itself, such as `claude`, is an error |
+| `scope` | required | The scope of every session it pushes |
+
+The server sets `type: session`, the scope and the agent in the pushed text, so the program cannot choose another scope. Such a session is redacted and indexed like any other, and it is never distilled into learnings or a handoff. A push under a name that is not listed gets 400.
+
 ### `[extract]`
 
 How brain reads files dropped in the inbox.
