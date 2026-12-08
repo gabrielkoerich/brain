@@ -1,7 +1,7 @@
 +++
 title = "Design"
 description = "Why brain is built the way it is, and what each choice costs."
-weight = 12
+weight = 13
 +++
 
 Each row is one decision, the alternative it replaced and what it costs. Every change to brain keeps these.

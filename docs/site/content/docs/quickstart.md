@@ -215,4 +215,5 @@ printf '%s' "$TOKEN" | brain setup --url https://brain.example.com
 
 - What setup adds to each agent, and the tools they get: [MCP](@/docs/mcp.md).
 - Every key of a source, such as its scope: [Configuration](@/docs/configuration.md).
+- Use brain with an Obsidian vault: [Obsidian](@/docs/obsidian.md).
 - Run brain for all your devices on one server: [Operating it](@/docs/operating.md).

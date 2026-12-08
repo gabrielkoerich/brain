@@ -17,7 +17,7 @@ use crate::read::search::get::{
     Part, RELATED_DEFAULT, RelatedQuery, get, get_local, get_with, related, similar_with,
 };
 use crate::read::search::lanes::{matches_up_to, rarest};
-use crate::read::search::{identifiers, loose_words, required_words, search};
+use crate::read::search::{identifiers, loose_words, required_words, search, url_for};
 use crate::store::acl::{Access, Acl, AclDeny};
 use crate::store::db::{Chunk, Doc, Link, Writer};
 use crate::store::filters::Filters;
@@ -26,7 +26,7 @@ use crate::store::sqlite::Db;
 use crate::testing::NO_WAIT;
 use crate::text::props::Props;
 use crate::{
-    clock,
+    clock, config,
     store::{sqlite, vector},
     upkeep::ingest,
 };
@@ -1136,4 +1136,18 @@ fn an_older_note_gets_its_offsets_once_and_a_changed_one_stays_without() {
     let personal = Connection::open(tree.config.personal_db()).unwrap();
     let again = Offsets::new(Arc::default(), Some(&tree.config), &conn, &personal);
     assert_eq!(again.wait(), None);
+}
+
+#[test]
+fn url_path_is_the_path_encoded_for_a_link_and_path_stays_as_written() {
+    let config = config::parse(
+        "vault = \"/v\"\ndata_dir = \"/d\"\n[[sources]]\nname = \"notes\"\npath = \"/n\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = true\nurl_template = \"obsidian://open?vault=V&file={url_value}&at={url_path}&raw={path}\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        url_for(&config, "notes/My Day/Diário.md").as_deref(),
+        Some(
+            "obsidian://open?vault=V&file=My%20Day%2FDi%C3%A1rio.md&at=My%20Day/Di%C3%A1rio.md&raw=My Day/Diário.md"
+        )
+    );
 }
