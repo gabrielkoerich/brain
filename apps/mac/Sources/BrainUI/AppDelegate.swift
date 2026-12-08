@@ -18,6 +18,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var laterTimer: Timer?
     private var journal: JournalPanel?
     private var settingsWindow: SettingsWindow?
+    private lazy var watcher = ActivityWatcher(
+        store: ActivityStore(folder: folder.appendingPathComponent("activity")),
+        settings: { [weak self] in self?.settings ?? Settings() },
+        deliver: { [weak self] entry in self?.keepActivity(entry) ?? false }
+    )
 
     override public init() {
         super.init()
@@ -46,6 +51,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             NotificationCenter.default.addObserver(self, selector: #selector(planJournal), name: name, object: nil)
         }
         planJournal()
+        if settings.activity {
+            watcher.start()
+        }
         Task { await refresh() }
     }
 
@@ -92,6 +100,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         menu.addItem(.separator())
 
+        let activity = item("Screen activity", #selector(toggleActivity))
+        activity.state = settings.activity ? .on : .off
+        menu.addItem(activity)
+        if settings.activity {
+            if !Screen.canReadTitles {
+                menu.addItem(item("Allow Accessibility for window titles…", #selector(openAccessibility)))
+            }
+            if !Screen.canReadFrames {
+                menu.addItem(item("Allow Screen Recording for the screen's text…", #selector(openScreenRecording)))
+            }
+            if (try? settings.sink())?.takes(.activity) != true {
+                menu.addItem(info("brain does not take screen activity yet. It is kept for a folder set in Settings"))
+            }
+        }
+        menu.addItem(.separator())
+
         let pause = item(settings.paused ? "Resume" : "Pause", #selector(togglePause))
         menu.addItem(pause)
         menu.addItem(item("Settings…", #selector(openSettings), key: ","))
@@ -113,6 +137,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func showRefused() {
         NSWorkspace.shared.open(outbox.refusedFolder)
+    }
+
+    /// Off by default. Turning it on shows the system's two permission prompts the first time
+    @objc private func toggleActivity() {
+        settings.activity.toggle()
+        try? settings.save(to: folder)
+        if settings.activity {
+            Screen.askForAccess()
+            watcher.start()
+        } else {
+            watcher.stop()
+        }
+    }
+
+    @objc private func openAccessibility() {
+        Screen.openSettings("Privacy_Accessibility")
+    }
+
+    @objc private func openScreenRecording() {
+        Screen.openSettings("Privacy_ScreenCapture")
+    }
+
+    /// Queues one finished hour when the sink has a place for it. False leaves the hour with the watcher
+    private func keepActivity(_ entry: Entry) -> Bool {
+        guard (try? settings.sink())?.takes(.activity) == true, (try? outbox.add(entry)) != nil else {
+            return false
+        }
+        Task { await refresh() }
+        return true
     }
 
     @objc private func togglePause() {

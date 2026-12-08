@@ -274,6 +274,8 @@ actor SlowSink: Sink {
 
     func status() async -> String { "slow" }
 
+    nonisolated func takes(_ kind: Kind) -> Bool { true }
+
     func deliver(_ entry: Entry) async -> Delivery {
         try? await Task.sleep(nanoseconds: 50_000_000)
         delivered.append(entry.key)
@@ -593,5 +595,148 @@ final class LiveTests: XCTestCase {
         }
         let unknown = await BrainClient(login: Login(url: url, token: "not-a-token")).whoami()
         XCTAssertEqual(unknown, .refused(401))
+    }
+}
+
+final class ActivityTests: XCTestCase {
+    var calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Sao_Paulo")!
+        return calendar
+    }()
+
+    /// 17:00 UTC on 2026-12-08, 14:00 in Sao Paulo
+    let start = Date(timeIntervalSince1970: 1_796_749_200)
+
+    func testExcludedAppsPrivateWindowsAPauseAndAPasswordFieldAreNeverCaptured() {
+        let exclusions = Exclusions()
+        XCTAssertTrue(mayCapture(bundle: "com.apple.Safari", title: "Rust docs", exclusions: exclusions, paused: false, secureInput: false))
+        XCTAssertFalse(mayCapture(bundle: "com.apple.Safari", title: "Rust docs", exclusions: exclusions, paused: true, secureInput: false))
+        XCTAssertFalse(mayCapture(bundle: "com.apple.Safari", title: "Rust docs", exclusions: exclusions, paused: false, secureInput: true))
+        XCTAssertFalse(exclusions.allows(bundle: "com.apple.Safari", title: "Bank — Private Browsing"))
+        XCTAssertFalse(exclusions.allows(bundle: "com.google.Chrome", title: "New Tab (Incognito)"))
+        // A prefix entry ends in a dot, so it takes every app of that maker and no look-alike
+        XCTAssertFalse(exclusions.allows(bundle: "com.1password.1password", title: "Vault"))
+        XCTAssertFalse(exclusions.allows(bundle: "COM.APPLE.Passwords", title: "Passwords"))
+        XCTAssertTrue(exclusions.allows(bundle: "com.1passwordish", title: "x"))
+        XCTAssertFalse(exclusions.allows(bundle: "com.gabrielkoerich.brain.app", title: "About today"))
+
+        let own = Exclusions(bundles: ["com.mybank.app"], titleWords: ["statement"])
+        XCTAssertFalse(own.allows(bundle: "com.mybank.app", title: "Home"))
+        XCTAssertFalse(own.allows(bundle: "com.apple.Preview", title: "Statement 2026.pdf"))
+        XCTAssertTrue(own.allows(bundle: "com.1password.1password", title: "Vault"), "the owner's list replaces the default")
+    }
+
+    func testMomentsAreKeptByHourAndOnlyAFinishedHourIsHandedOver() throws {
+        let store = ActivityStore(folder: tempFolder())
+        try store.add(Moment(at: start, app: "Safari", bundle: "com.apple.Safari", title: "Docs", text: "one"))
+        try store.add(Moment(at: start.addingTimeInterval(600), app: "Xcode", bundle: "com.apple.dt.Xcode", title: "main.swift"))
+        try store.add(Moment(at: start.addingTimeInterval(3700), app: "Mail", bundle: "com.apple.mail", title: "Inbox"))
+
+        XCTAssertEqual(store.finished(now: start.addingTimeInterval(1800)), [])
+        let hours = store.finished(now: start.addingTimeInterval(3800))
+        XCTAssertEqual(hours, ["2026-12-08-17"])
+        XCTAssertEqual(store.moments(of: hours[0]).map(\.app), ["Safari", "Xcode"])
+
+        // A line that does not parse hides nothing else
+        let file = store.folder.appendingPathComponent("2026-12-08-17.jsonl")
+        try (String(contentsOf: file, encoding: .utf8) + "not json\n").write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(store.moments(of: hours[0]).count, 2)
+
+        store.remove(hours[0])
+        XCTAssertEqual(store.finished(now: start.addingTimeInterval(3800)), [])
+        XCTAssertEqual(store.finished(now: start.addingTimeInterval(8000)), ["2026-12-08-18"])
+    }
+
+    func testAnHourRendersEachWindowOnceWithOnlyItsNewText() {
+        let moments = [
+            Moment(at: start, app: "Safari", bundle: "b", title: "Docs", text: "Chapter one\nBorrowing rules\nok"),
+            Moment(at: start.addingTimeInterval(60), app: "Safari", bundle: "b", title: "Docs", text: "Chapter one\nBorrowing rules"),
+            Moment(at: start.addingTimeInterval(120), app: "Safari", bundle: "b", title: "Docs", text: "Chapter one\nLifetimes"),
+            Moment(at: start.addingTimeInterval(300), app: "Xcode", bundle: "x", title: "main.swift"),
+        ]
+        let text = render(hour: "2026-12-08-17", moments: moments, calendar: calendar)
+        XCTAssertEqual(text, """
+        # Screen activity 2026-12-08 14:00
+
+        ## 14:00 Safari: Docs
+
+        Chapter one
+        Borrowing rules
+
+        ## 14:02 Safari: Docs
+
+        Lifetimes
+
+        ## 14:05 Xcode: main.swift
+
+        """)
+        XCTAssertNil(render(hour: "h", moments: [], calendar: calendar))
+    }
+
+    func testALongHourIsCut() {
+        let moments = (0..<50).map { n in
+            Moment(at: start.addingTimeInterval(Double(n) * 60), app: "A", bundle: "b", title: "T\(n)", text: String(repeating: "word\(n) ", count: 100))
+        }
+        let text = render(hour: "h", moments: moments, calendar: calendar, cap: 5_000)!
+        XCTAssertLessThan(text.count, 6_500)
+        XCTAssertTrue(text.contains("(cut at 5000 characters)"), String(text.suffix(80)))
+    }
+
+    func testAFolderTakesAnHourAsAFileOfItsOwnAndBrainDoesNotTakeItYet() async throws {
+        let folder = tempFolder()
+        let sink = FolderSink(folder: folder, calendar: calendar)
+        let entry = Entry(key: "activity-2026-12-08-17", kind: .activity, text: "# Screen activity\n", created: start)
+        XCTAssertTrue(sink.takes(.activity))
+        let first = await sink.deliver(entry)
+        let again = await sink.deliver(entry)
+        XCTAssertEqual(first, .stored)
+        XCTAssertEqual(again, .stored)
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("Activity").path)
+        XCTAssertEqual(files, ["activity-2026-12-08-17.md"])
+
+        let brain = BrainSink(client: BrainClient(login: Login(url: URL(string: "http://127.0.0.1:1")!, token: "t"), transport: FakeTransport([])))
+        XCTAssertFalse(brain.takes(.activity))
+        XCTAssertTrue(brain.takes(.journal))
+    }
+
+    func testAnEntryFromBeforeKindsIsAJournalEntry() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let old = try decoder.decode(Entry.self, from: Data("{\"key\": \"k\", \"text\": \"t\", \"created\": \"2026-12-08T17:00:00Z\"}".utf8))
+        XCTAssertEqual(old.kind, .journal)
+    }
+}
+
+final class FrameTests: XCTestCase {
+    /// Draws lines of text on a white image, as a window would show them
+    func image(_ lines: [String]) -> CGImage {
+        let size = CGSize(width: 900, height: 80 + 60 * lines.count)
+        let context = CGContext(
+            data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(origin: .zero, size: size))
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 30), .foregroundColor: NSColor.black]
+        for (index, line) in lines.enumerated() {
+            let text = CTLineCreateWithAttributedString(NSAttributedString(string: line, attributes: attributes))
+            context.textPosition = CGPoint(x: 40, y: size.height - CGFloat(70 + 60 * index))
+            CTLineDraw(text, context)
+        }
+        return context.makeImage()!
+    }
+
+    func testTheTextOfAFrameIsReadLineByLine() throws {
+        let read = FrameReader.recognise(image(["Borrowing rules in Rust", "cargo build --release", "src/main.rs line 42"]))
+        let text = try XCTUnwrap(read)
+        XCTAssertTrue(text.contains("Borrowing rules in Rust"), text)
+        XCTAssertTrue(text.contains("cargo build --release"), text)
+        XCTAssertTrue(text.contains("src/main.rs"), text)
+        XCTAssertEqual(text.split(separator: "\n").count, 3, text)
+    }
+
+    func testAFrameWithNoTextGivesNothing() {
+        XCTAssertNil(FrameReader.recognise(image([])))
     }
 }

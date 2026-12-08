@@ -1,18 +1,38 @@
 import Foundation
 
-/// One text waiting to reach brain
+/// What an entry is, which decides where a sink puts it
+public enum Kind: String, Codable, Sendable {
+    /// What the owner wrote in the journal window, a bullet of the daily note
+    case journal
+    /// One hour of screen activity, a session of its own
+    case activity
+}
+
+/// One text waiting to reach its destination
 public struct Entry: Codable, Equatable, Sendable {
     public var key: String
+    public var kind: Kind
     public var text: String
     public var created: Date
     /// Why the server refused it, set when the entry moves to `refused/`
     public var refusal: String?
 
-    public init(key: String = UUID().uuidString, text: String, created: Date = Date(), refusal: String? = nil) {
+    public init(key: String = UUID().uuidString, kind: Kind = .journal, text: String, created: Date = Date(), refusal: String? = nil) {
         self.key = key
+        self.kind = kind
         self.text = text
         self.created = created
         self.refusal = refusal
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        key = try values.decode(String.self, forKey: .key)
+        // A file written before entries had a kind is a journal entry
+        kind = try values.decodeIfPresent(Kind.self, forKey: .kind) ?? .journal
+        text = try values.decode(String.self, forKey: .text)
+        created = try values.decode(Date.self, forKey: .created)
+        refusal = try values.decodeIfPresent(String.self, forKey: .refusal)
     }
 }
 

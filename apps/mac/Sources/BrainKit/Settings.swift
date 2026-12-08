@@ -7,6 +7,11 @@ public struct Settings: Codable, Equatable, Sendable {
     public var paused = false
     /// A folder of markdown files that takes the entries in place of brain. Nil sends them to brain
     public var folder: String?
+    /// Screen activity is off until the owner turns it on
+    public var activity = false
+    public var exclusions = Exclusions()
+    /// The least time between two frames of the same window, in seconds
+    public var frameSeconds: Double = 60
 
     public init() {}
 
@@ -17,6 +22,9 @@ public struct Settings: Codable, Equatable, Sendable {
         limits = try values.decodeIfPresent(Limits.self, forKey: .limits) ?? limits
         paused = try values.decodeIfPresent(Bool.self, forKey: .paused) ?? paused
         folder = try values.decodeIfPresent(String.self, forKey: .folder)
+        activity = try values.decodeIfPresent(Bool.self, forKey: .activity) ?? activity
+        exclusions = try values.decodeIfPresent(Exclusions.self, forKey: .exclusions) ?? exclusions
+        frameSeconds = try values.decodeIfPresent(Double.self, forKey: .frameSeconds) ?? frameSeconds
     }
 
     /// The sink the owner chose. With no folder set it is brain, which needs the login `brain setup` saves

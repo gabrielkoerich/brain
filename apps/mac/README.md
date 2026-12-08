@@ -2,7 +2,7 @@
 
 An optional menu bar app that puts what you write and say into brain. It is a client of the brain server: it reads the login `brain setup` saves and sends text over HTTP. It never opens the index.
 
-This first version has the day journal. Dictation, meetings and screen activity are the next steps, listed in the tracking issue.
+It has the day journal and screen activity. Dictation and meetings are the next steps, listed in the tracking issue.
 
 ## Run it
 
@@ -24,6 +24,20 @@ A time that passes while the Mac sleeps or the app is closed opens its window wh
 brain appends to a daily note only in a source marked `ui_writable`, and only for the owner's token. A server that refuses an entry gives its reason, and the menu shows it with a link to the entries it refused.
 
 The server puts an entry in the note of the day it arrives, with its own UTC time. An entry written while the server was away lands in the note of the day it is delivered.
+
+## Screen activity
+
+Off until you turn it on in the menu. It keeps what was on screen as text, and no image.
+
+- **Timeline.** When the window in front changes, one line is kept: the time, the app and the window title. Titles need the Accessibility permission. Without it the line has the app alone.
+- **Text.** Four seconds after a change, and then at most once a minute while you keep working in the same window, one frame of that window is read with the system's text recognition. The frame is in memory only and is gone as soon as its text is read. This needs the Screen Recording permission. With no key or mouse for two minutes no frame is read.
+- **Never captured:** a window of an excluded app, a browser window whose title marks it private, any window while a password field has the keyboard, and everything while the app is paused. An excluded window leaves no line at all. The first list of excluded apps holds password managers, the system's password and keychain apps, System Settings and this app, and `exclusions` in `settings.json` replaces it.
+- **Once an hour** the lines and texts of the hour become one markdown session. A window that stays open adds only the text no earlier frame of the hour showed. The session is cut at 60,000 characters.
+- The resource rule applies to every frame, so none is read on battery, under memory pressure or on a hot Mac. The timeline lines are still kept then.
+
+Where it goes: with a folder set in Settings, each hour is a file in `<folder>/Activity/`. brain does not take screen activity yet, since its server accepts sessions from four agent names only. Until that change is in, the hours stay on this Mac for seven days and are then dropped.
+
+Text recognition took 0.05 to 0.1 s for a small frame on an M4 Max, after a one-time warm-up of about 25 s the first time the system's model is used.
 
 ## Without brain
 
@@ -47,6 +61,9 @@ Set a folder in Settings and the app writes there in place of brain: each entry 
 | The journal entry goes to the daily note | A note type of its own | A long entry is one block in the daily note |
 | The app keeps its schedules | Schedules on the server | Each Mac has its own |
 | One sink at a time | Sending each entry to brain and to a folder | An owner who wants both runs brain and indexes the folder |
+| The screen is kept as text from the system's recognition | A vision model on each frame, which costs seconds and memory and rewords what it reads | A screen with little text is kept as its app and title only |
+| A frame on a change and then once a minute | A frame every few seconds | Text that was on screen for less than a minute between two frames can be missed |
+| No image is stored | Keeping screenshots | Nothing to look at later, only the text |
 
 ## Measured
 
