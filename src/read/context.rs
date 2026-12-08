@@ -206,6 +206,15 @@ fn summary_start(text: &str) -> &str {
             .trim();
     }
     text = text.strip_prefix("Summary:").map_or(text, str::trim_start);
+    // An opencode summary opens with a rule and a heading, which name no request
+    while let Some((first, rest)) = text.split_once('\n') {
+        let first = first.trim();
+        if !first.is_empty() && first != "---" && !first.starts_with('#') {
+            break;
+        }
+
+        text = rest.trim_start();
+    }
     let first = text.lines().next().unwrap_or("");
     let numbered = first
         .split_once(". ")
@@ -1102,6 +1111,23 @@ mod tests {
         line.strip_prefix(POINTER)
             .and_then(|rest| rest.strip_suffix("` for the whole note."))
             .unwrap_or_else(|| panic!("odd pointer line {line}"))
+    }
+
+    #[test]
+    fn a_summary_starts_at_its_request_past_a_lead_in_a_rule_and_a_heading() {
+        assert_eq!(
+            summary_start(
+                "This session is being continued from a previous conversation.\n\nSummary:\n1. Primary Request and Intent: ship the report.\n\n2. Next"
+            ),
+            "ship the report."
+        );
+        for opencode in [
+            "---\n## Goal\n\nShip the weekly report.\n\n## Done\n\nNothing",
+            "## Goal\nShip the weekly report.\n\n## Done",
+        ] {
+            assert_eq!(summary_start(opencode), "Ship the weekly report.");
+        }
+        assert_eq!(summary_start("## Goal"), "## Goal");
     }
 
     #[test]

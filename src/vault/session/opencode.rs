@@ -295,20 +295,28 @@ fn tool(builder: &mut Builder, part: &Value) {
 /// What the tool returned. opencode 2 has `content`, a list where a file part holds base64 that
 /// stays out, and an `error` object in place of opencode 1's string
 fn output(state: &Value) -> String {
-    if let Some(output) = state.get("output") {
+    if let Some(output) = state.get("output").filter(|output| !output.is_null()) {
         return flatten(output);
     }
-    if let Some(content) = state.get("content").and_then(Value::as_array) {
-        return content
+    let content = match state.get("content") {
+        Some(Value::Array(parts)) => parts
             .iter()
             .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
-            .join("\n");
-    }
-    state
+            .join("\n"),
+        Some(other) => flatten(other),
+        None => String::new(),
+    };
+    // A failed tool often has an empty content beside its error, and the error says why
+    let error = state
         .get("error")
         .map(|error| flatten(error.get("message").unwrap_or(error)))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    match (content.trim().is_empty(), error.is_empty()) {
+        (true, _) => error,
+        (false, true) => content,
+        (false, false) => format!("{content}\n{error}"),
+    }
 }
 
 /// `{"id":"claude-opus-5","providerID":"anthropic"}` or a bare model name in older rows
@@ -506,7 +514,9 @@ mod tests {
         assert_eq!(kinds(&copied), ["user", "summary", "assistant"]);
         let text = session::render(&copied, "webapp");
         assert!(
-            text.contains("Earlier the user asked about PR 42."),
+            text.contains(
+                "\n## summary at 2026-10-29T00:00:00Z\n\nEarlier the user asked about PR 42."
+            ),
             "{text}"
         );
         assert!(text.contains("Copied answer."), "{text}");
@@ -550,6 +560,52 @@ mod tests {
         let stored = parse(&rows[3], &parts(&conn, &rows[3].id).unwrap()).unwrap();
         assert_eq!(kinds(&stored), ["user", "thinking", "assistant"]);
         assert_eq!(stored.title.as_deref(), Some("Parts in their own table"));
+    }
+
+    #[test]
+    fn an_opencode_1_compaction_part_is_dropped_and_counted() {
+        let (_dir, path) = fixture();
+        let conn = Connection::open(&path).unwrap();
+        let row = &sessions(&conn).unwrap()[0];
+        let parts = vec![
+            (
+                "user".to_string(),
+                r#"{"type": "text", "text": "hello"}"#.to_string(),
+            ),
+            (
+                "assistant".to_string(),
+                r#"{"type": "compaction", "auto": true}"#.to_string(),
+            ),
+        ];
+        let session = parse(row, &parts).unwrap();
+        assert_eq!(kinds(&session), ["user"]);
+        assert_eq!(session.counts.dropped, 1);
+        assert_eq!(session.counts.unknown, 0);
+    }
+
+    #[test]
+    fn a_tool_output_is_its_text_and_its_error_message() {
+        for (state, want) in [
+            (r#"{"output": "done"}"#, "done"),
+            (r#"{"output": null, "error": "old string"}"#, "old string"),
+            (
+                r#"{"content": [{"type": "text", "text": "a"}, {"type": "file", "uri": "data:X"}, {"type": "text", "text": "b"}]}"#,
+                "a\nb",
+            ),
+            (r#"{"content": "plain"}"#, "plain"),
+            (
+                r#"{"status": "error", "content": [{"type": "text", "text": ""}], "error": {"type": "tool.execution", "message": "boom"}}"#,
+                "boom",
+            ),
+            (
+                r#"{"status": "error", "content": [{"type": "text", "text": "partial"}], "error": {"message": "boom"}}"#,
+                "partial\nboom",
+            ),
+            (r#"{"status": "completed"}"#, ""),
+        ] {
+            let state: Value = serde_json::from_str(state).unwrap();
+            assert_eq!(output(&state), want, "{state}");
+        }
     }
 
     #[test]
