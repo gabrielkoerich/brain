@@ -27,7 +27,8 @@ pub(crate) enum SourceAction {
         /// Who may read its notes: global, project, personal or finance
         #[arg(long, default_value = "global", value_parser = parse_scope)]
         scope: Scope,
-        /// The files to index: **/*.md for every note, *.md for the top folder only, or <folder>/**
+        /// The files to index: **/*.md for every note, *.md for the top folder only, <folder>/** for
+        /// every file in one folder, or the path of one file
         #[arg(long, default_value = "**/*.md")]
         glob: String,
         /// The project of every note in the folder

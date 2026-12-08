@@ -81,7 +81,7 @@ pub fn default_name(path: &Path) -> Option<String> {
 pub fn add_source(text: &str, new: &NewSource) -> Result<String> {
     let before = parse(text)?;
     check_name(&before, &new.name)?;
-    check_glob(&new.glob)?;
+    check_glob(&new.glob, &new.path)?;
     check_path(&before, &new.path)?;
 
     let newline = newline(text);
@@ -224,25 +224,31 @@ fn check_name(config: &Config, name: &str) -> Result<()> {
 }
 
 /// The forms `file_glob_matches` knows: every note, the top folder, one folder or one file. Any other would index nothing
-fn check_glob(glob: &str) -> Result<()> {
-    let pattern = glob.replace('\\', "/");
-    // A part that is empty or starts with a dot never matches, since the matcher skips dot folders
-    let plain = |path: &str| {
-        path.trim() == path
-            && !path.contains('*')
-            && path
-                .split('/')
-                .all(|part| !part.is_empty() && !part.starts_with('.'))
-    };
-    if pattern == "**/*.md"
-        || pattern == "*.md"
-        || plain(pattern.strip_suffix("/**").unwrap_or(&pattern))
-    {
+fn check_glob(glob: &str, source: &Path) -> Result<()> {
+    // The matcher takes the two wildcard forms as written, and a backslash only in a path
+    if glob == "**/*.md" || glob == "*.md" {
         return Ok(());
     }
-    bail!(
-        "glob {glob} is not supported. Use **/*.md, *.md, <folder>/** or the path of one file inside the folder"
-    )
+
+    let pattern = glob.replace('\\', "/");
+    let path = pattern.strip_suffix("/**").unwrap_or(&pattern);
+    // No file's path has an empty part, and the matcher skips every part that starts with a dot
+    let plain = path.trim() == path
+        && !path.contains('*')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'));
+    if !plain {
+        bail!(
+            "glob {glob} is not supported. Use **/*.md, *.md, <folder>/** or the path of one file inside the folder"
+        );
+    }
+    if path == pattern && source.join(path).is_dir() {
+        bail!(
+            "glob {glob} names a folder, which matches no file. Use {glob}/** for every file in it"
+        );
+    }
+    Ok(())
 }
 
 /// A file under two sources would be indexed twice, so the new folder shares none with brain's own
@@ -427,6 +433,7 @@ mod tests {
     fn add_refuses_a_glob_brain_cannot_match() {
         for glob in [
             "docs/**/*.md",
+            "**\\*.md",
             "**/*.txt",
             "*",
             "",
@@ -447,6 +454,16 @@ mod tests {
                 "{glob:?}"
             );
         }
+        // A folder named as one file would match nothing
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("journal")).unwrap();
+        let folder = NewSource {
+            glob: "journal".into(),
+            path: dir.path().to_path_buf(),
+            ..notes("/")
+        };
+        assert!(err(add_source(SAMPLE, &folder)).contains("Use journal/**"));
+
         // Each of these matches a file through the same matcher the index uses
         for (glob, rel) in [
             ("**/*.md", "deep/a.md"),
