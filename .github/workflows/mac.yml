@@ -17,8 +17,10 @@ permissions:
 
 jobs:
   mac:
-    # Package.swift needs Swift 6, which the current image's Xcode has
-    runs-on: macos-latest
+    # The owner's Mac, the runner the release builds the macOS binary on. A pull request from a fork
+    # never runs here, since its code would run on that machine
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, m1]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
