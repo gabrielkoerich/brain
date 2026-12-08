@@ -7,5 +7,8 @@ MainActor.assumeIsolated {
     let delegate = AppDelegate()
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
-    app.run()
+    // The app holds its delegate weakly, so this keeps it for as long as the app runs
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
 }

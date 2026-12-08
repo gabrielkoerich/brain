@@ -38,6 +38,8 @@ public struct Schedule: Codable, Equatable, Identifiable, Sendable {
     /// `"09:00, 21:30"` as schedules. A part that is not a time of day is an error that names it
     public static func parse(times: String, weekdays: Set<Int>, template: String) throws -> [Schedule] {
         let parts = times.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        var seen = Set<String>()
+        // The same time twice would open two windows at once
         return try parts.filter { !$0.isEmpty }.map { part in
             let pieces = part.split(separator: ":")
             guard pieces.count == 2, let hour = Int(pieces[0]), let minute = Int(pieces[1]),
@@ -45,7 +47,7 @@ public struct Schedule: Codable, Equatable, Identifiable, Sendable {
                 throw BadTime(text: part)
             }
             return Schedule(id: String(format: "%02d:%02d", hour, minute), hour: hour, minute: minute, weekdays: weekdays, template: template)
-        }
+        }.filter { seen.insert($0.id).inserted }
     }
 
     public struct BadTime: Error, Equatable, CustomStringConvertible {
@@ -72,12 +74,34 @@ public func fill(template: String, at date: Date, calendar: Calendar = .current)
     return template.replacingOccurrences(of: "{{date}}", with: day).replacingOccurrences(of: "{{time}}", with: time)
 }
 
-/// What a journal entry sends: the trimmed text, or nil when the owner wrote nothing over the template
+/// What a journal entry sends: the trimmed text, or nil when the owner added no word to the template
 public func entryText(_ written: String, template: String, at date: Date, calendar: Calendar = .current) -> String? {
+    // A blank line added or removed is not an entry, so the two are compared without their white space
+    let words = { (text: String) in text.filter { !$0.isWhitespace } }
     let text = written.trimmingCharacters(in: .whitespacesAndNewlines)
-    let untouched = fill(template: template, at: date, calendar: calendar).trimmingCharacters(in: .whitespacesAndNewlines)
-    if text.isEmpty || text == untouched {
+    if text.isEmpty || words(text) == words(fill(template: template, at: date, calendar: calendar)) {
         return nil
     }
     return text
+}
+
+/**
+ * The schedule whose time passed between `since` and `now` with no window, because the Mac slept or
+ * the app was not running. Only a time of today counts, so a Mac opened after a weekend asks once
+ * about today and never about the days it missed
+ **/
+public func missedJournal(_ schedules: [Schedule], since: Date, now: Date, calendar: Calendar = .current) -> Schedule? {
+    schedules
+        .compactMap { schedule -> (Schedule, Date)? in
+            var latest: Date?
+            var from = since
+            while let fire = schedule.next(after: from, calendar: calendar), fire <= now {
+                latest = fire
+                from = fire
+            }
+            return latest.map { (schedule, $0) }
+        }
+        .filter { calendar.isDate($0.1, inSameDayAs: now) }
+        .max { $0.1 < $1.1 }?
+        .0
 }

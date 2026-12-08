@@ -5,11 +5,17 @@ public protocol Transport: Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
 }
 
-public struct URLSessionTransport: Transport {
+/**
+ * Sends a request and returns a redirect as it is. Following one would turn the POST into a GET
+ * without its body, and the page it lands on would answer 200 for an entry that never reached brain
+ **/
+public final class URLSessionTransport: Transport {
+    private let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+
     public init() {}
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -17,16 +23,38 @@ public struct URLSessionTransport: Transport {
     }
 }
 
+private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// What the server did with a write
 public enum Delivery: Equatable, Sendable {
     case stored
-    /// The server is away or failed, so the same request is worth another try
+    /// The server is away, failed or does not take this login now, so the same request is worth another try
     case retry(String)
-    /// The server refused the request itself, and a retry would be refused again
+    /// brain judged the request itself and refused it, and a retry would be refused again
     case refused(String)
 }
 
+/// Who the server says this login is
+public enum Identity: Equatable, Sendable {
+    case client(String)
+    /// brain answered and does not take the login
+    case refused(Int)
+    case away
+}
+
 public struct BrainClient: Sendable {
+    /// Every answer of brain carries this header. An answer without it came from a proxy or a login page
+    static let brainHeader = "x-brain"
+    /// What a request with no token carries, which tells the server a program sent it and not a page
+    static let clientHeader = "x-brain-client"
+
     public let login: Login
     let transport: Transport
 
@@ -41,6 +69,8 @@ public struct BrainClient: Sendable {
         request.timeoutInterval = 15
         if let token = login.token {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        } else {
+            request.setValue("brain-app", forHTTPHeaderField: Self.clientHeader)
         }
         if let json {
             request.setValue("application/json", forHTTPHeaderField: "content-type")
@@ -49,13 +79,16 @@ public struct BrainClient: Sendable {
         return request
     }
 
-    /// The client name the server knows this token by, or nil when it does not answer or refuses the token
-    public func whoami() async -> String? {
-        guard let (data, response) = try? await transport.send(request("api/whoami")), response.statusCode == 200 else {
-            return nil
+    public func whoami() async -> Identity {
+        guard let (data, response) = try? await transport.send(request("api/whoami")),
+              response.value(forHTTPHeaderField: Self.brainHeader) != nil else {
+            return .away
+        }
+        guard response.statusCode == 200 else {
+            return .refused(response.statusCode)
         }
         let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return body?["client"] as? String
+        return .client(body?["client"] as? String ?? "unknown")
     }
 
     /// Appends `text` to today's daily note. The key makes a retry of the same entry land once
@@ -63,17 +96,34 @@ public struct BrainClient: Sendable {
         let body: [String: Any] = ["text": text, "target": "daily", "idempotency_key": key]
         do {
             let (data, response) = try await transport.send(request("api/v1/capture", method: "POST", json: body))
-            switch response.statusCode {
-            case 200..<300:
-                return .stored
-            case 408, 429, 500...:
-                return .retry("the server answered \(response.statusCode)")
-            default:
-                let message = String(data: data, encoding: .utf8) ?? ""
-                return .refused("the server answered \(response.statusCode) \(message)".trimmingCharacters(in: .whitespaces))
-            }
+            return Self.judge(
+                status: response.statusCode,
+                fromBrain: response.value(forHTTPHeaderField: Self.brainHeader) != nil,
+                body: String(data: data, encoding: .utf8) ?? ""
+            )
         } catch {
             return .retry(error.localizedDescription)
+        }
+    }
+
+    /**
+     * The rule of brain's own spool. Only brain can store or refuse an entry, so an answer without its
+     * header is an outage, whatever its status. A 401 or a 429 is about the login or the rate and not
+     * about this entry, so the queue stops and keeps everything
+     **/
+    static func judge(status: Int, fromBrain: Bool, body: String) -> Delivery {
+        guard fromBrain else {
+            return .retry("the answer (\(status)) did not come from brain")
+        }
+        switch status {
+        case 200..<300:
+            return .stored
+        case 401:
+            return .retry("the server does not take this login (401). Run `brain setup`")
+        case 300..<400, 408, 429, 500...:
+            return .retry("the server answered \(status)")
+        default:
+            return .refused("the server answered \(status) \(body)".trimmingCharacters(in: .whitespaces))
         }
     }
 }

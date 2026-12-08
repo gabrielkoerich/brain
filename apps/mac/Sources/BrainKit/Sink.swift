@@ -16,10 +16,11 @@ public struct BrainSink: Sink {
     }
 
     public func status() async -> String {
-        if let name = await client.whoami() {
-            return "brain: connected as \(name)"
+        switch await client.whoami() {
+        case .client(let name): return "brain: connected as \(name)"
+        case .refused(let status): return "brain: the server does not take this login (\(status)). Run `brain setup`"
+        case .away: return "brain: \(client.login.url.host ?? "server") does not answer"
         }
-        return "brain: \(client.login.url.host ?? "server") does not answer"
     }
 
     public func deliver(_ entry: Entry) async -> Delivery {
@@ -30,7 +31,7 @@ public struct BrainSink: Sink {
 /**
  * A folder of markdown files, such as a folder of an Obsidian vault, for use with no brain server.
  * An entry is a bullet in `<folder>/<YYYY-MM-DD>.md`, in the layout brain gives its own daily notes.
- * The day and the time are local, as Obsidian names its daily notes
+ * The day and the time are local and come from when the entry was written, as Obsidian names its notes
  **/
 public struct FolderSink: Sink {
     let folder: URL
@@ -59,18 +60,33 @@ public struct FolderSink: Sink {
         let day = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
         let time = String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
         let file = folder.appendingPathComponent("\(day).md")
-        // Later lines of an entry are indented, so the whole entry stays one bullet
-        let body = entry.text.split(separator: "\n", omittingEmptySubsequences: false).joined(separator: "\n  ")
-        do {
-            var text = (try? String(contentsOf: file, encoding: .utf8)) ?? "# \(day)\n"
-            if !text.hasSuffix("\n") {
-                text += "\n"
+
+        var failure: Delivery?
+        var coordination: NSError?
+        // Another writer of the file, such as a notes app or a sync client, waits for this edit and it for theirs
+        NSFileCoordinator().coordinate(writingItemAt: file, options: .forMerging, error: &coordination) { url in
+            do {
+                var text = (try? String(contentsOf: url, encoding: .utf8)) ?? "# \(day)\n"
+                let newline = text.contains("\r\n") ? "\r\n" : "\n"
+                // Later lines of an entry are indented, so the whole entry stays one bullet
+                let body = entry.text.split(separator: "\n", omittingEmptySubsequences: false).joined(separator: "\(newline)  ")
+                let bullet = "- \(time) \(body)\(newline)"
+                // The file has no place for a key, so an entry sent again after a crash is known by its own text
+                if text.contains("\(newline)\(bullet)") {
+                    return
+                }
+                if text.utf8.last != 10 {
+                    text += newline
+                }
+                text += "\(newline)\(bullet)"
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                failure = .retry(error.localizedDescription)
             }
-            text += "\n- \(time) \(body)\n"
-            try text.write(to: file, atomically: true, encoding: .utf8)
-            return .stored
-        } catch {
-            return .retry(error.localizedDescription)
         }
+        if let coordination {
+            return .retry(coordination.localizedDescription)
+        }
+        return failure ?? .stored
     }
 }

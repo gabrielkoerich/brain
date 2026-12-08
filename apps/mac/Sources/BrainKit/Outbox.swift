@@ -91,3 +91,32 @@ public struct Outbox: Sendable {
         return (stored, refusedCount, 0)
     }
 }
+
+/**
+ * Runs one flush at a time. A timer, a Save and a change of settings each ask for a flush, and two at
+ * once would send the same entry twice. A second call while one runs asks it to go round again, so an
+ * entry added in the meantime still leaves
+ **/
+public actor Courier {
+    private var running = false
+    private var again = false
+
+    public init() {}
+
+    /// The status line of the sink. Nil when another flush runs, which then covers this call too
+    public func run(outbox: Outbox, sink: Sink) async -> String? {
+        if running {
+            again = true
+            return nil
+        }
+        running = true
+        defer { running = false }
+        var status: String
+        repeat {
+            again = false
+            status = await sink.status()
+            await outbox.flush { entry in await sink.deliver(entry) }
+        } while again
+        return status
+    }
+}

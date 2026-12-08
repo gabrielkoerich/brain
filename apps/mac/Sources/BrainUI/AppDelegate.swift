@@ -3,14 +3,19 @@ import BrainKit
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    /// When the journal schedules were last looked at, kept across a quit so a time missed meanwhile is caught up
+    private static let checkedKey = "journalChecked"
+
     private let folder = Settings.folder()
     private lazy var outbox = Outbox(folder: folder.appendingPathComponent("outbox"))
+    private let courier = Courier()
     private var settings = Settings()
-    /// The line the menu shows about the server
+    /// The line the menu shows about the destination
     private var status = "checking brain"
     private var statusItem: NSStatusItem!
     private var healthTimer: Timer?
     private var journalTimer: Timer?
+    private var laterTimer: Timer?
     private var journal: JournalPanel?
     private var settingsWindow: SettingsWindow?
 
@@ -33,10 +38,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         healthTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.refresh() }
         }
-        // A timer set before sleep fires late or not at all, so the next journal is planned again on wake
+        // A timer set before a sleep, a clock change or a new time zone points at the wrong moment
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(planJournal), name: NSWorkspace.didWakeNotification, object: nil
         )
+        for name in [NSNotification.Name.NSSystemClockDidChange, .NSSystemTimeZoneDidChange] {
+            NotificationCenter.default.addObserver(self, selector: #selector(planJournal), name: name, object: nil)
+        }
         planJournal()
         Task { await refresh() }
     }
@@ -45,8 +53,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func refresh() async {
         do {
             let sink = try settings.sink()
-            status = await sink.status()
-            await outbox.flush { entry in await sink.deliver(entry) }
+            if let line = await courier.run(outbox: outbox, sink: sink) {
+                status = line
+            }
         } catch {
             status = "brain: \(error)"
         }
@@ -111,18 +120,29 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     // MARK: Journal
 
+    /// Opens the window for a time of today that passed unseen, then sets the timer for the next one
     @objc private func planJournal() {
         journalTimer?.invalidate()
         journalTimer = nil
-        guard !settings.paused, let next = nextJournal(settings.schedules, after: Date()) else {
+        let now = Date()
+        let defaults = UserDefaults.standard
+        let since = defaults.object(forKey: Self.checkedKey) as? Date ?? now
+        defaults.set(now, forKey: Self.checkedKey)
+        guard !settings.paused else {
+            return
+        }
+
+        if let missed = missedJournal(settings.schedules, since: since, now: now) {
+            openJournal(template: missed.template)
+        }
+        guard let next = nextJournal(settings.schedules, after: now) else {
             return
         }
         let timer = Timer(fire: next.at, interval: 0, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.openJournal(template: next.schedule.template)
-                self?.planJournal()
-            }
+            Task { @MainActor in self?.planJournal() }
         }
+        // A fire up to a minute late is fine, and it lets the system group it with other wake-ups
+        timer.tolerance = 30
         RunLoop.main.add(timer, forMode: .common)
         journalTimer = timer
     }
@@ -132,31 +152,41 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func openJournal(template: String) {
-        // An entry the owner is still writing stays, a second popup would cover it
+        // An entry the owner is still writing stays, a second window would cover it
         if let journal, journal.isVisible {
             journal.show()
             return
         }
         let panel = JournalPanel(template: template, opened: Date())
-        panel.onSave = { [weak self] text in self?.send(text) }
+        panel.onSave = { [weak self] text in self?.keep(text) ?? false }
         panel.onLater = { [weak self] in
-            Timer.scheduledTimer(withTimeInterval: 3600, repeats: false) { _ in
-                Task { @MainActor in self?.openJournal(template: template) }
+            self?.laterTimer?.invalidate()
+            self?.laterTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: false) { _ in
+                Task { @MainActor in
+                    // A pause in that hour also stops this window
+                    if self?.settings.paused == false {
+                        self?.openJournal(template: template)
+                    }
+                }
             }
         }
         journal = panel
         panel.show()
     }
 
-    /// The entry goes to disk first, so it survives a quit, and to the server when it answers
-    private func send(_ text: String) {
+    /// The entry goes to disk first, so it survives a quit, and to the destination when it answers.
+    /// False when it could not be written, and the window then keeps the text
+    private func keep(_ text: String) -> Bool {
         do {
             try outbox.add(Entry(text: text))
         } catch {
-            NSAlert(error: error).runModal()
-            return
+            let alert = NSAlert(error: error)
+            alert.messageText = "The entry was not saved. Its text is still in the window"
+            alert.runModal()
+            return false
         }
         Task { await refresh() }
+        return true
     }
 
     // MARK: Settings

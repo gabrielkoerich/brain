@@ -4,20 +4,34 @@ import XCTest
 @testable import BrainKit
 @testable import BrainUI
 
+/// One answer of the fake server. `brain` says whether it carries the header every answer of brain has
+struct Answer {
+    var status: Int
+    var body = ""
+    var brain = true
+    var error: Error?
+
+    static func fails(_ error: Error) -> Answer { Answer(status: 0, error: error) }
+}
+
 /// Answers each request from a list, and keeps what it was asked
 final class FakeTransport: Transport, @unchecked Sendable {
-    var answers: [Result<(Int, String), Error>]
+    var answers: [Answer]
     private(set) var requests: [URLRequest] = []
 
-    init(_ answers: [Result<(Int, String), Error>]) {
+    init(_ answers: [Answer]) {
         self.answers = answers
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
-        let (status, body) = try answers.removeFirst().get()
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
-        return (Data(body.utf8), response)
+        let answer = answers.removeFirst()
+        if let error = answer.error {
+            throw error
+        }
+        let headers = answer.brain ? ["x-brain": "1"] : [:]
+        let response = HTTPURLResponse(url: request.url!, statusCode: answer.status, httpVersion: nil, headerFields: headers)!
+        return (Data(answer.body.utf8), response)
     }
 }
 
@@ -65,6 +79,39 @@ final class LoginTests: XCTestCase {
         }
     }
 
+    func testALinkToAPrivateFileIsReadAsTheCliReadsIt() throws {
+        let environment = write("url = \"https://brain.example.com\"\n", mode: 0o600)
+        let real = Login.path(environment: environment)
+        let linked = tempFolder()
+        try FileManager.default.createDirectory(at: linked.appendingPathComponent("brain"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: linked.appendingPathComponent("brain/credentials").path, withDestinationPath: real)
+        let login = try Login.load(environment: ["XDG_CONFIG_HOME": linked.path])
+        XCTAssertEqual(login.url.host, "brain.example.com")
+    }
+
+    func testEveryStringFormTheTomlWriterPicksIsRead() {
+        let fields = Login.parse("""
+        a = "plain"
+        b = 'has "double" quotes'
+        c = \"\"\"has 'both' "kinds"\"\"\"
+        d = "tab\\there and \\u00e9"
+        e = '''literal \\n stays'''
+        """)
+        XCTAssertEqual(fields["a"], "plain")
+        XCTAssertEqual(fields["b"], "has \"double\" quotes")
+        XCTAssertEqual(fields["c"], "has 'both' \"kinds\"")
+        XCTAssertEqual(fields["d"], "tab\there and é")
+        XCTAssertEqual(fields["e"], "literal \\n stays")
+    }
+
+    func testAUrlThatIsNotAnHttpAddressIsNamed() {
+        for bad in ["localhost:8787", "brain.example.com", "ftp://brain.example.com"] {
+            XCTAssertThrowsError(try Login.load(environment: ["BRAIN_URL": bad, "BRAIN_TOKEN": "t"])) { error in
+                XCTAssertEqual(error as? Login.Failure, .badURL(bad))
+            }
+        }
+    }
+
     func testNoFileSaysToRunSetup() {
         let environment = ["XDG_CONFIG_HOME": tempFolder().path]
         XCTAssertThrowsError(try Login.load(environment: environment)) { error in
@@ -77,7 +124,7 @@ final class ClientTests: XCTestCase {
     let login = Login(url: URL(string: "https://brain.example.com")!, token: "secret")
 
     func testCaptureSendsTheTextToTheDailyNoteWithItsKey() async throws {
-        let transport = FakeTransport([.success((200, "{}"))])
+        let transport = FakeTransport([Answer(status: 200, body: "{}")])
         let client = BrainClient(login: login, transport: transport)
         let delivery = await client.capture(text: "a good day", key: "k1")
         XCTAssertEqual(delivery, .stored)
@@ -86,41 +133,83 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(request.url?.absoluteString, "https://brain.example.com/api/v1/capture")
         XCTAssertEqual(request.httpMethod, "POST")
         XCTAssertEqual(request.value(forHTTPHeaderField: "authorization"), "Bearer secret")
+        XCTAssertNil(request.value(forHTTPHeaderField: "x-brain-client"))
         let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: String]
         XCTAssertEqual(body, ["text": "a good day", "target": "daily", "idempotency_key": "k1"])
     }
 
-    func testAServerThatIsAwayOrFailingIsWorthARetryAndARefusalIsNot() async {
-        let transport = FakeTransport([
-            .failure(URLError(.cannotConnectToHost)), .success((503, "")), .success((403, "owner only")),
-        ])
-        let client = BrainClient(login: login, transport: transport)
-        for expected in ["retry", "retry", "refused"] {
+    /// Each row is what brain's own spool does with that answer
+    func testOnlyBrainStoresOrRefusesAnEntry() async {
+        let cases: [(Answer, String)] = [
+            (.fails(URLError(.cannotConnectToHost)), "retry"),
+            (Answer(status: 503), "retry"),
+            (Answer(status: 429), "retry"),
+            // A revoked token is about the login, so the queue keeps every entry
+            (Answer(status: 401), "retry"),
+            // A redirect is returned as it is, and would have lost the body
+            (Answer(status: 302), "retry"),
+            // A login page of a proxy or a captive portal answers 200 and is not brain
+            (Answer(status: 200, body: "<html>sign in</html>", brain: false), "retry"),
+            (Answer(status: 404, body: "not here", brain: false), "retry"),
+            (Answer(status: 403, body: "owner only"), "refused"),
+            (Answer(status: 400, body: "bad"), "refused"),
+            (Answer(status: 200, body: "{}"), "stored"),
+        ]
+        for (answer, expected) in cases {
+            let client = BrainClient(login: login, transport: FakeTransport([answer]))
+            let got: String
             switch await client.capture(text: "x", key: "k") {
-            case .retry: XCTAssertEqual(expected, "retry")
-            case .refused(let why):
-                XCTAssertEqual(expected, "refused")
-                XCTAssertTrue(why.contains("403") && why.contains("owner only"), why)
-            case .stored: XCTFail("nothing was stored")
+            case .stored: got = "stored"
+            case .retry: got = "retry"
+            case .refused: got = "refused"
             }
+            XCTAssertEqual(got, expected, "status \(answer.status), from brain \(answer.brain)")
         }
     }
 
-    func testWhoamiNamesTheClientAndIsNilWhenRefused() async {
-        let transport = FakeTransport([.success((200, "{\"client\": \"gb-mac\"}")), .success((401, ""))])
+    func testARefusalCarriesTheServersReasonAndA401SaysToLogInAgain() async {
+        let transport = FakeTransport([Answer(status: 403, body: "owner only"), Answer(status: 401)])
         let client = BrainClient(login: login, transport: transport)
-        let known = await client.whoami()
-        let refused = await client.whoami()
-        XCTAssertEqual(known, "gb-mac")
-        XCTAssertNil(refused)
-        XCTAssertEqual(transport.requests[0].url?.absoluteString, "https://brain.example.com/api/whoami")
+        guard case .refused(let why) = await client.capture(text: "x", key: "k") else {
+            return XCTFail("a 403 of brain is a refusal")
+        }
+        XCTAssertTrue(why.contains("403") && why.contains("owner only"), why)
+        guard case .retry(let login) = await client.capture(text: "x", key: "k") else {
+            return XCTFail("a 401 keeps the entry")
+        }
+        XCTAssertTrue(login.contains("brain setup"), login)
     }
 
-    func testALoginWithNoTokenSendsNoBearerHeader() async {
-        let transport = FakeTransport([.success((200, "{}"))])
-        let open = Login(url: login.url, token: nil)
-        _ = await BrainClient(login: open, transport: transport).whoami()
-        XCTAssertNil(transport.requests[0].value(forHTTPHeaderField: "authorization"))
+    func testWhoamiTellsAClientARefusedLoginAndASilentServerApart() async {
+        let transport = FakeTransport([
+            Answer(status: 200, body: "{\"client\": \"gb-mac\"}"), Answer(status: 401),
+            Answer(status: 200, body: "<html>", brain: false), .fails(URLError(.timedOut)),
+        ])
+        let client = BrainClient(login: login, transport: transport)
+        var seen: [Identity] = []
+        for _ in 0..<4 {
+            seen.append(await client.whoami())
+        }
+        XCTAssertEqual(seen, [.client("gb-mac"), .refused(401), .away, .away])
+        XCTAssertEqual(transport.requests[0].url?.absoluteString, "https://brain.example.com/api/whoami")
+
+        let lines = FakeTransport([Answer(status: 401), .fails(URLError(.timedOut))])
+        let sink = BrainSink(client: BrainClient(login: login, transport: lines))
+        let refused = await sink.status()
+        let away = await sink.status()
+        XCTAssertTrue(refused.contains("does not take this login"), refused)
+        XCTAssertTrue(away.contains("does not answer"), away)
+    }
+
+    func testALoginWithNoTokenSendsTheClientHeaderTheServerAsksFor() async {
+        let transport = FakeTransport([Answer(status: 200, body: "{}"), Answer(status: 200, body: "{}")])
+        let client = BrainClient(login: Login(url: login.url, token: nil), transport: transport)
+        _ = await client.whoami()
+        _ = await client.capture(text: "x", key: "k")
+        for request in transport.requests {
+            XCTAssertNil(request.value(forHTTPHeaderField: "authorization"))
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "x-brain-client"))
+        }
     }
 }
 
@@ -177,6 +266,39 @@ final class OutboxTests: XCTestCase {
     }
 }
 
+/// A sink that takes a while, and counts what it was given
+actor SlowSink: Sink {
+    private(set) var delivered: [String] = []
+
+    func status() async -> String { "slow" }
+
+    func deliver(_ entry: Entry) async -> Delivery {
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        delivered.append(entry.key)
+        return .stored
+    }
+}
+
+final class CourierTests: XCTestCase {
+    func testFlushesAskedForAtTheSameTimeSendEachEntryOnce() async throws {
+        let outbox = Outbox(folder: tempFolder())
+        try outbox.add(Entry(key: "a", text: "first", created: Date(timeIntervalSince1970: 100)))
+        try outbox.add(Entry(key: "b", text: "second", created: Date(timeIntervalSince1970: 200)))
+        let sink = SlowSink()
+        let courier = Courier()
+
+        async let one = courier.run(outbox: outbox, sink: sink)
+        async let two = courier.run(outbox: outbox, sink: sink)
+        async let three = courier.run(outbox: outbox, sink: sink)
+        let lines = await [one, two, three]
+        // One call did the work and the others left it to that call
+        XCTAssertEqual(lines.compactMap { $0 }, ["slow"])
+        let delivered = await sink.delivered
+        XCTAssertEqual(delivered.sorted(), ["a", "b"])
+        XCTAssertEqual(outbox.pending(), [])
+    }
+}
+
 final class SinkTests: XCTestCase {
     var calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
@@ -201,6 +323,22 @@ final class SinkTests: XCTestCase {
         XCTAssertEqual(text, "# \(stamp)\n\n- 22:30 one\n  \n  two\n\n- 22:31 three\n")
         let status = await sink.status()
         XCTAssertEqual(status, "writes to \(folder.path)")
+    }
+
+    func testAnEntrySentAgainAfterACrashIsWrittenOnceAndACrlfFileStaysOne() async throws {
+        let folder = tempFolder()
+        let sink = FolderSink(folder: folder, calendar: calendar)
+        let entry = Entry(key: "a", text: "one\ntwo", created: Date(timeIntervalSince1970: 1_796_693_400))
+        let day = calendar.dateComponents([.year, .month, .day], from: entry.created)
+        let file = folder.appendingPathComponent(String(format: "%04d-%02d-%02d.md", day.year!, day.month!, day.day!))
+        try "# Day\r\n\r\nkept by hand\r\n".write(to: file, atomically: true, encoding: .utf8)
+
+        let first = await sink.deliver(entry)
+        let again = await sink.deliver(entry)
+        XCTAssertEqual(first, .stored)
+        XCTAssertEqual(again, .stored)
+        let text = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertEqual(text, "# Day\r\n\r\nkept by hand\r\n\r\n- 22:30 one\r\n  two\r\n")
     }
 
     func testAMissingFolderKeepsTheEntryAndMakesNoFolder() async {
@@ -319,6 +457,34 @@ final class JournalTests: XCTestCase {
         }
     }
 
+    func testTheSameTimeTwiceIsOneSchedule() throws {
+        XCTAssertEqual(try Schedule.parse(times: "21:30, 21:30,9:00", weekdays: [], template: "t").map(\.time), ["21:30", "09:00"])
+    }
+
+    func testATimeThatPassedWhileTheMacSleptIsCaughtUpOnTheSameDayOnly() {
+        let schedules = [Schedule(id: "noon", hour: 12, minute: 0), Schedule(id: "night", hour: 21, minute: 30)]
+        // Asleep from 21:00 to 21:45: the 21:30 window is due
+        XCTAssertEqual(
+            missedJournal(schedules, since: date("2026-12-08 21:00"), now: date("2026-12-08 21:45"), calendar: calendar)?.id, "night"
+        )
+        // The timer fired on time, which is the same question
+        XCTAssertEqual(
+            missedJournal(schedules, since: date("2026-12-08 20:00"), now: date("2026-12-08 21:30"), calendar: calendar)?.id, "night"
+        )
+        // Both passed: one window, for the later time
+        XCTAssertEqual(
+            missedJournal(schedules, since: date("2026-12-08 08:00"), now: date("2026-12-08 23:00"), calendar: calendar)?.id, "night"
+        )
+        // Nothing passed
+        XCTAssertNil(missedJournal(schedules, since: date("2026-12-08 21:31"), now: date("2026-12-08 22:00"), calendar: calendar))
+        // Closed on Friday night, opened on Monday morning: the days missed are not asked about
+        XCTAssertNil(missedJournal(schedules, since: date("2026-12-04 20:00"), now: date("2026-12-07 09:00"), calendar: calendar))
+        // Opened on Monday afternoon: today's noon is
+        XCTAssertEqual(
+            missedJournal(schedules, since: date("2026-12-04 20:00"), now: date("2026-12-07 13:00"), calendar: calendar)?.id, "noon"
+        )
+    }
+
     func testATemplateFillsItsDateAndTime() {
         let text = fill(template: "{{date}} at {{time}}: ", at: date("2026-12-08 21:30"), calendar: calendar)
         XCTAssertEqual(text, "2026-12-08 at 21:30: ")
@@ -329,6 +495,9 @@ final class JournalTests: XCTestCase {
         let template = "Day {{date}}\n\n"
         XCTAssertNil(entryText("Day 2026-12-08\n\n", template: template, at: at, calendar: calendar))
         XCTAssertNil(entryText("  \n", template: template, at: at, calendar: calendar))
+        // A blank line more or less is not an entry
+        XCTAssertNil(entryText("Day 2026-12-08\n\n\n\n", template: template, at: at, calendar: calendar))
+        XCTAssertNil(entryText("Day  2026-12-08", template: template, at: at, calendar: calendar))
         XCTAssertEqual(
             entryText("Day 2026-12-08\n\nshipped the app\n", template: template, at: at, calendar: calendar),
             "Day 2026-12-08\n\nshipped the app"
@@ -392,15 +561,20 @@ final class LiveTests: XCTestCase {
         }
         let client = BrainClient(login: Login(url: url, token: token))
         let name = await client.whoami()
-        XCTAssertNotNil(name)
+        guard case .client = name else {
+            return XCTFail("whoami gave \(name)")
+        }
         let text = "journal-live-check line one\n\nline two with \"quotes\" and ação"
         let first = await client.capture(text: text, key: "live-check-1")
         let again = await client.capture(text: text, key: "live-check-1")
         XCTAssertEqual(first, .stored)
         XCTAssertEqual(again, .stored)
         let wrong = await BrainClient(login: Login(url: url, token: "not-a-token")).capture(text: "x", key: "live-check-2")
-        guard case .refused = wrong else {
+        // A token the server does not know is a 401, which keeps the entry in the queue
+        guard case .retry = wrong else {
             return XCTFail("a bad token gave \(wrong)")
         }
+        let unknown = await BrainClient(login: Login(url: url, token: "not-a-token")).whoami()
+        XCTAssertEqual(unknown, .refused(401))
     }
 }

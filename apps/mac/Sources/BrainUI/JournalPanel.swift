@@ -4,7 +4,8 @@ import BrainKit
 /// The window that asks about the day. It floats above other windows and takes the keyboard when it opens
 @MainActor
 final class JournalPanel: NSPanel {
-    var onSave: ((String) -> Void)?
+    /// Returns false when the entry could not be kept, and the window then stays open with its text
+    var onSave: ((String) -> Bool)?
     var onLater: (() -> Void)?
 
     private let template: String
@@ -53,6 +54,11 @@ final class JournalPanel: NSPanel {
     }
 
     func show() {
+        // A window the owner is writing in stays where it is, with its cursor
+        if isVisible {
+            orderFrontRegardless()
+            return
+        }
         center()
         NSApp.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
@@ -62,8 +68,8 @@ final class JournalPanel: NSPanel {
 
     @objc private func save() {
         // Nothing written over the template sends nothing
-        if let entry = entryText(text.string, template: template, at: opened) {
-            onSave?(entry)
+        if let entry = entryText(text.string, template: template, at: opened), onSave?(entry) == false {
+            return
         }
         close()
     }
