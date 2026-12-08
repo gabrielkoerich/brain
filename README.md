@@ -25,6 +25,12 @@ brain remember --name deploy-order --title "Deploy order" --body "Roll back the 
 brain search "what do we roll back first"
 ```
 
+Index a folder of notes you already have. brain reads it in place:
+
+```sh
+brain source add ~/notes
+```
+
 The web UI is at http://127.0.0.1:8787/ui. It asks for a token, which `brain token add owner` prints. `brain stop` stops the server and keeps your notes.
 
 ## What it does

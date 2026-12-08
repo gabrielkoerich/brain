@@ -28,6 +28,7 @@ use self::cli::read::{
 };
 use self::cli::serve::bridge;
 use self::cli::setup::{login, setup, setup_all};
+use self::cli::source::{SourceAction, source};
 use self::cli::start::{config_path, start, stop};
 use self::cli::write::{
     HandoffAction, HandoffWrite, capture, collect_skips_config, run_collect_job, save, save_hook,
@@ -58,6 +59,11 @@ enum Command {
     },
     /// Read the links of every indexed note again and write them, with no chunking or embedding
     Relink,
+    /// Add, list and remove the folders brain indexes
+    Source {
+        #[command(subcommand)]
+        action: SourceAction,
+    },
     /// Delete the docs of a source that is empty or gone on purpose
     ForgetSource {
         /// Source name from brain.toml
@@ -428,6 +434,8 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Start { listen } => start(&config, listen),
         Command::Stop => stop(),
+        // It reads and writes the config file as text
+        Command::Source { action } => source(&config, action),
         // The bridge needs a URL and a token only, so an agent machine runs it with no config file
         Command::Mcp { url, project } => bridge(url, project),
         Command::Setup {
@@ -923,6 +931,7 @@ mod tests {
                 "ingest",
                 "reindex",
                 "relink",
+                "source",
                 "forget-source",
                 "purge",
                 "start",

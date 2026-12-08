@@ -25,6 +25,12 @@ brain remember --name deploy-order --title "Deploy order" --body "Roll back the 
 brain search "what do we roll back first"
 ```
 
+To index a folder of notes you already have, add it as a source. brain reads the folder in place and never writes to it:
+
+```sh
+brain source add ~/notes
+```
+
 The web UI is at `http://127.0.0.1:8787/ui` and asks for a token, which `brain token add owner` prints. `brain stop` stops the server and removes it from login. The notes and the index stay.
 
 ## With Docker
@@ -208,5 +214,5 @@ printf '%s' "$TOKEN" | brain setup --url https://brain.example.com
 ## Next steps
 
 - What setup adds to each agent, and the tools they get: [MCP](@/docs/mcp.md).
-- Add your own notes as a source: [Configuration](@/docs/configuration.md).
+- Every key of a source, such as its scope: [Configuration](@/docs/configuration.md).
 - Run brain for all your devices on one server: [Operating it](@/docs/operating.md).

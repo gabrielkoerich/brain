@@ -12,7 +12,7 @@ A few kinds of state exist only in SQLite, such as tokens, the forget ledger and
 
 ## The vault and sources
 
-A **source** is a folder of markdown files that brain indexes. You list sources in `brain.toml`, each with a name, a path, a glob and a scope.
+A **source** is a folder of markdown files that brain indexes. You list sources in `brain.toml`, each with a name, a path, a glob and a scope. `brain source add <folder>` adds one for you.
 
 The **vault** is brain's own source. It is the folder where agents write: notes, learnings by topic, project memory and handoffs. brain commits the vault to git three minutes after a change, and creates the repository the first time.
 

@@ -5,6 +5,7 @@ pub(crate) mod project;
 pub(crate) mod read;
 pub(crate) mod serve;
 pub(crate) mod setup;
+pub(crate) mod source;
 pub(crate) mod start;
 pub(crate) mod write;
 

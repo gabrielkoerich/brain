@@ -119,7 +119,7 @@ pub fn plist(service: &Service, home: &Path, log: &Path) -> String {
 }
 
 pub fn unit(service: &Service) -> String {
-    let quote = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+    let quote = unit_quote;
     format!(
         "[Unit]\nDescription=brain\n\n[Service]\nExecStart={} serve --config {} --listen {}\nWorkingDirectory={}\nEnvironment={}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
         quote(&service.exe.to_string_lossy()),
@@ -128,6 +128,10 @@ pub fn unit(service: &Service) -> String {
         quote(&service.data_dir.to_string_lossy()),
         quote(&format!("PATH={}", service.path)),
     )
+}
+
+fn unit_quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Writes the service file and starts it, replacing one that runs
@@ -179,6 +183,34 @@ pub fn uninstall(home: &Path, activate: Activate) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+/// Starts the installed service again, so it reads `config`. False when no service runs that config
+pub fn restart(home: &Path, config: &Path, activate: Activate) -> Result<bool> {
+    let path = file(home);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    // The whole argument, so brain.toml never matches a service that runs brain.toml.bak
+    let config = config.to_string_lossy();
+    let argument = if cfg!(target_os = "macos") {
+        format!("<string>{}</string>", xml(&config))
+    } else {
+        format!("--config {} ", unit_quote(&config))
+    };
+    if !text.contains(&argument) {
+        return Ok(false);
+    }
+
+    if activate == Activate::Now {
+        if cfg!(target_os = "macos") {
+            load_agent(&path)?;
+        } else {
+            systemctl(&["restart", UNIT])?;
+        }
+    }
+
+    Ok(true)
+}
+
 fn systemctl(args: &[&str]) -> Result<()> {
     let status = Command::new("systemctl")
         .arg("--user")
@@ -218,6 +250,27 @@ mod tests {
         assert_eq!(config.sources.len(), 1);
         assert_eq!(config.sources[0].name, "vault");
         assert_eq!(config.sources[0].path, config.vault);
+    }
+
+    #[test]
+    fn restart_takes_only_the_service_that_runs_the_config() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Path::new("/h/.config/brain/brain.toml");
+        assert!(!restart(home.path(), config, Activate::Skip).unwrap());
+
+        install(home.path(), &service(), Activate::Skip).unwrap();
+        assert!(restart(home.path(), config, Activate::Skip).unwrap());
+        // A path that only holds the config's path, or is held by it, is another config
+        for other in [
+            "/elsewhere/brain.toml",
+            "/h/.config/brain/brain",
+            "/.config/brain/brain.toml",
+        ] {
+            assert!(
+                !restart(home.path(), Path::new(other), Activate::Skip).unwrap(),
+                "{other}"
+            );
+        }
     }
 
     #[test]
