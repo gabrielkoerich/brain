@@ -18,7 +18,7 @@ On the server's host, `remember`, `edit`, `forget`, `handoff`, `rule approve`, `
 | `stop` | Stop the background server and remove it from login | `brain stop` |
 | `source add` | Index a folder of markdown notes, read in place. It adds a `[[sources]]` table to `brain.toml` and restarts the server that `brain start` installed. The name defaults to the folder's name and the scope to `global`. `--name`, `--scope`, `--glob` and `--project` set the keys, and `--writable` sets `ui_writable` | `brain source add ~/notes --scope personal` |
 | `source list` | List the sources in `brain.toml`: name, scope, who writes to it and path | `brain source list` |
-| `source remove` | Take a source out of `brain.toml`, restart the server that `brain start` installed and delete the source's notes from the index. The files stay. It refuses the vault. Beside a server you started yourself it prints the command that deletes them after a restart | `brain source remove notes` |
+| `source remove` | Take a source out of `brain.toml`, restart the server that `brain start` installed and delete the source's notes from the index. The files stay. It refuses the vault. Beside a server you started yourself, or a job that holds the index, it prints the command that deletes them | `brain source remove notes` |
 | `serve` | Watch the sources and serve the HTTP API, MCP and the web UI. Listens on `127.0.0.1:8787` unless `--listen` says otherwise | `brain serve --listen 0.0.0.0:8787 --acl acl.toml` |
 | `token add` | Print a new token for a client, replacing the one it has. `--expires 12h` or `30d` limits it | `brain token add agents --expires 30d` |
 | `token list` | List each client's token: created, last used and expiry | `brain token list --json` |

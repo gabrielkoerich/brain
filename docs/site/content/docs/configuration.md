@@ -26,7 +26,7 @@ One table per source. The example has the vault as a source and two more read-on
 |---|---|---|
 | `name` | required | A unique name, used in search filters and note ids |
 | `path` | required | The folder to index |
-| `glob` | required | The files to index, such as `**/*.md` |
+| `glob` | required | The files to index: `**/*.md` for every note, `*.md` for the top folder only, `<folder>/**` for every file in one folder, not only `.md`, or the path of one file |
 | `scope` | required | `global`, `project`, `personal` or `finance` |
 | `read_only` | required | `true` for a source brain must never write. Set `false` for the vault |
 | `ui_writable` | `false` | The owner may edit, create, rename and delete its notes from the web UI and with the owner token |

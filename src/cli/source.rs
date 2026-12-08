@@ -27,7 +27,8 @@ pub(crate) enum SourceAction {
         /// Who may read its notes: global, project, personal or finance
         #[arg(long, default_value = "global", value_parser = parse_scope)]
         scope: Scope,
-        /// The files to index: **/*.md for every note, *.md for the top folder only
+        /// The files to index: **/*.md for every note, *.md for the top folder only, <folder>/** for
+        /// every file in one folder, or the path of one file
         #[arg(long, default_value = "**/*.md")]
         glob: String,
         /// The project of every note in the folder
@@ -145,7 +146,7 @@ pub(crate) fn source(config_path: &Path, action: SourceAction) -> anyhow::Result
     }
 }
 
-/// Deletes the docs of a source the config no longer lists. None when a server may still run the old config
+/// Deletes the docs of a source the config no longer lists. None while a server or a job holds the index
 fn forget(config_path: &Path, name: &str) -> anyhow::Result<Option<usize>> {
     let (applied, config) = apply(config_path)?;
     if applied == Applied::RunsOldConfig || applied == Applied::Busy {
