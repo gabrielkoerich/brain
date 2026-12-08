@@ -30,12 +30,12 @@ The server puts an entry in the note of the day it arrives, with its own UTC tim
 Off until you turn it on in the menu. It keeps what was on screen as text, and no image.
 
 - **Timeline.** When the window in front changes, one line is kept: the time, the app and the window title. Titles need the Accessibility permission. Without it the line has the app alone.
-- **Text.** Four seconds after a change, and then at most once a minute while you keep working in the same window, one frame of that window is read with the system's text recognition. The frame is in memory only and is gone as soon as its text is read. This needs the Screen Recording permission. With no key or mouse for two minutes no frame is read.
+- **Text.** Four seconds after a change, and then at most once a minute while you keep working in the same window, one frame of that window is read with the system's text recognition. The frame is in memory only and is gone as soon as its text is read. This needs the Screen Recording permission and the Accessibility one: a frame is taken only of the window whose title was checked, so a window with no readable title is never read, and neither is another window of the same app, such as a private one behind it. With no key or mouse for two minutes no frame is read.
 - **Never captured:** a window of an excluded app, a browser window whose title marks it private, any window while a password field has the keyboard, and everything while the app is paused. An excluded window leaves no line at all. The first list of excluded apps holds password managers, the system's password and keychain apps, System Settings and this app, and `exclusions` in `settings.json` replaces it.
 - **Once an hour** the lines and texts of the hour become one markdown session. A window that stays open adds only the text no earlier frame of the hour showed. The session is cut at 60,000 characters.
 - The resource rule applies to every frame, so none is read on battery, under memory pressure or on a hot Mac. The timeline lines are still kept then.
 
-Where it goes: with a folder set in Settings, each hour is a file in `<folder>/Activity/`. brain does not take screen activity yet, since its server accepts sessions from four agent names only. Until that change is in, the hours stay on this Mac for seven days and are then dropped.
+Where it goes: with a folder set in Settings, each hour is a file in `<folder>/Activity/`. brain does not take screen activity yet, since its server accepts sessions from four agent names only. Until that change is in, the hours stay on this Mac for seven days and are then dropped. Screen text is never moved to the refused folder, where it would stay for good.
 
 Text recognition took 0.05 to 0.1 s for a small frame on an M4 Max, after a one-time warm-up of about 25 s the first time the system's model is used.
 

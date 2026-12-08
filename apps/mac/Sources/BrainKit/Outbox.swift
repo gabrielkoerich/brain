@@ -85,12 +85,23 @@ public struct Outbox: Sendable {
             .sorted { ($0.created, $0.key) < ($1.created, $1.key) }
     }
 
-    /// Sends every entry. It stops at the first one worth a retry, since the server is then away for all of them
+    /// Removes the queued entries of one kind that are older than `date`, so captured text never stays for good
+    public func drop(_ kind: Kind, olderThan date: Date) {
+        for entry in pending() where entry.kind == kind && entry.created < date {
+            try? FileManager.default.removeItem(at: file(entry, in: folder))
+        }
+    }
+
+    /**
+     * Sends every entry the destination takes. It stops at the first one worth a retry, since the
+     * server is then away for all of them. An entry of a kind the destination has no place for stays
+     * in the queue untouched: it is never sent, so it can never be refused and set aside
+     **/
     @discardableResult
-    public func flush(_ send: (Entry) async -> Delivery) async -> (stored: Int, refused: Int, left: Int) {
+    public func flush(takes: (Kind) -> Bool = { _ in true }, _ send: (Entry) async -> Delivery) async -> (stored: Int, refused: Int, left: Int) {
         var stored = 0
         var refusedCount = 0
-        let entries = pending()
+        let entries = pending().filter { takes($0.kind) }
         for (index, entry) in entries.enumerated() {
             switch await send(entry) {
             case .stored:
@@ -132,7 +143,9 @@ public actor Courier {
         again = false
         defer { running = false }
         let status = await sink.status()
-        await outbox.flush { entry in await sink.deliver(entry) }
+        // Screen text that no destination took in a week is dropped
+        outbox.drop(.activity, olderThan: Date().addingTimeInterval(-7 * 86_400))
+        await outbox.flush(takes: sink.takes) { entry in await sink.deliver(entry) }
         return (status, again)
     }
 }

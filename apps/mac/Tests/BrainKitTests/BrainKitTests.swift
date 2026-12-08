@@ -700,6 +700,40 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(brain.takes(.journal))
     }
 
+    func testOnlyTheWindowThatWasCheckedIsRead() {
+        let exclusions = Exclusions()
+        let allows = { (title: String) in exclusions.allows(bundle: "com.apple.Safari", title: title) }
+        // The private window is larger and also on screen, and it is never the one picked
+        XCTAssertEqual(FrameReader.pick(["Bank — Private Browsing", "Rust docs"], title: "Rust docs", allows: allows), 1)
+        // The window in front is the private one: nothing
+        XCTAssertNil(FrameReader.pick(["Bank — Private Browsing", "Rust docs"], title: "Bank — Private Browsing", allows: allows))
+        // No title, no match or two windows of one title cannot be told apart: nothing
+        XCTAssertNil(FrameReader.pick(["Rust docs"], title: "", allows: allows))
+        XCTAssertNil(FrameReader.pick(["", "Other"], title: "Rust docs", allows: allows))
+        XCTAssertNil(FrameReader.pick(["Rust docs", "Rust docs"], title: "Rust docs", allows: allows))
+    }
+
+    func testActivityTheSinkDoesNotTakeStaysQueuedIsNeverRefusedAndIsDroppedAfterAWeek() async throws {
+        let outbox = Outbox(folder: tempFolder())
+        let now = Date()
+        try outbox.add(Entry(key: "activity-old", kind: .activity, text: "old screen text", created: now.addingTimeInterval(-8 * 86_400)))
+        try outbox.add(Entry(key: "activity-new", kind: .activity, text: "screen text", created: now.addingTimeInterval(-3600)))
+        try outbox.add(Entry(key: "j", kind: .journal, text: "a day", created: now))
+        let transport = FakeTransport([Answer(status: 200, body: "{\"client\": \"gb\"}"), Answer(status: 200, body: "{}")])
+        let sink = BrainSink(client: BrainClient(login: Login(url: URL(string: "https://brain.example.com")!, token: "t"), transport: transport))
+
+        _ = await Courier().run(outbox: outbox, sink: sink)
+        // The journal entry behind the activity still left, and only it was sent
+        XCTAssertEqual(outbox.pending().map(\.key), ["activity-new"])
+        XCTAssertEqual(outbox.refused(), [])
+        XCTAssertEqual(transport.requests.count, 2)
+
+        let direct = await sink.deliver(Entry(kind: .activity, text: "x"))
+        guard case .retry = direct else {
+            return XCTFail("activity must never be refused and set aside, got \(direct)")
+        }
+    }
+
     func testAnEntryFromBeforeKindsIsAJournalEntry() throws {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

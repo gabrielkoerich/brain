@@ -93,7 +93,9 @@ final class ActivityWatcher {
 
     /// Reads one frame of the window in front, and keeps its text when it is new
     private func read() async {
-        guard !reading, Screen.canReadFrames, let window = last, window == Screen.front(), allowed(window) else {
+        // With no title a private window cannot be told from another, so no frame is read without Accessibility
+        guard !reading, Screen.canReadFrames, Screen.canReadTitles, let window = last, !window.title.isEmpty,
+              window == Screen.front(), allowed(window) else {
             return
         }
         let settings = settings()
@@ -103,8 +105,10 @@ final class ActivityWatcher {
         reading = true
         defer { reading = false }
         lastFrame = Date()
-        let pid = window.pid
-        let text = await Task.detached(priority: .utility) { await FrameReader.text(of: pid) }.value
+        let (pid, bundle, title, exclusions) = (window.pid, window.bundle, window.title, settings.exclusions)
+        let text = await Task.detached(priority: .utility) {
+            await FrameReader.text(of: pid, title: title) { exclusions.allows(bundle: bundle, title: $0) }
+        }.value
         // The owner may have moved on while the frame was read, to a window that must not be kept
         guard let text, text != lastText, window == Screen.front(), allowed(window) else {
             return
