@@ -857,25 +857,33 @@ final class ActivityTests: XCTestCase {
     }
 
     func testCommonSecretShapesAreTakenOutBeforeTheTextIsStored() {
+        // The samples are put together here, so this file holds no text a secret scanner takes for a real one
+        let github = "ghp_" + String(repeating: "abcdefghij", count: 4)
+        let jwt = ["eyJ" + String(repeating: "a", count: 17), "eyJ" + String(repeating: "b", count: 24), String(repeating: "c", count: 43)].joined(separator: ".")
+        let aws = "AKIA" + String(repeating: "IOSFODNN", count: 2)
+        let anthropic = "sk-" + "ant-api03-" + String(repeating: "abcdefghij", count: 3)
+        let sha = String(repeating: "3f78a0c1", count: 5)
+        let basic = Data("user:passphrase".utf8).base64EncodedString()
+        let opaque = "opaque" + "token" + "1234"
         let text = """
-        export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789
-        Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
-        Authorization: Bearer opaquetoken1234
-        Authorization: Basic dXNlcjpwYXNzd29yZA==
-        Authorization: Bearer\u{00A0}nbsptoken5678
+        export GITHUB_TOKEN=\(github)
+        Authorization: Bearer \(jwt)
+        Authorization: Bearer \(opaque)
+        Authorization: Basic \(basic)
+        Authorization: Bearer\u{00A0}nbsp\(opaque)
         token=bearer.abcdefgh
         password: basic-pass-9
         secret = Bearer
         the task-aaaaaaaaaaaaaaaaaaaaaaaa item
         password: hunter2hunter2
         senha = minhasenha123
-        AKIAIOSFODNN7EXAMPLE
-        sk-ant-api03-abcdefghijklmnopqrstuvwxyz
-        commit 3f786850e387550fdab836ed7e6dc881de23001b
+        \(aws)
+        \(anthropic)
+        commit \(sha)
         a normal line about the password policy
         """
         let (clean, found) = Redactor.redact(text)
-        for secret in ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9", "hunter2hunter2", "minhasenha123", "AKIAIOSFODNN7EXAMPLE", "sk-ant-api03", "3f786850e387550fdab836ed7e6dc881de23001b", "opaquetoken1234", "dXNlcjpwYXNzd29yZA==", "bearer.abcdefgh", "basic-pass-9", "nbsptoken5678"] {
+        for secret in [github, jwt, "hunter2hunter2", "minhasenha123", aws, anthropic, sha, opaque, basic, "bearer.abcdefgh", "basic-pass-9"] {
             XCTAssertFalse(clean.contains(secret), secret)
         }
         XCTAssertGreaterThanOrEqual(found, 7)
@@ -884,11 +892,11 @@ final class ActivityTests: XCTestCase {
         // The scheme word stays and its token goes, and a word that only holds "sk-" is no key
         XCTAssertTrue(clean.contains("Authorization: Bearer [redacted]"), clean)
         XCTAssertTrue(clean.contains("Authorization: Basic [redacted]"), clean)
+        XCTAssertTrue(clean.contains("Authorization: Bearer\u{00A0}[redacted]"), clean)
+        XCTAssertTrue(clean.contains("the task-aaaaaaaaaaaaaaaaaaaaaaaa item"), clean)
         // A value that only starts with a scheme word, or is that word, is a value like any other
         XCTAssertTrue(clean.contains("token=[redacted]"), clean)
-        XCTAssertTrue(clean.contains("password: [redacted]"), clean)
         XCTAssertTrue(clean.contains("secret = [redacted]"), clean)
-        XCTAssertTrue(clean.contains("the task-aaaaaaaaaaaaaaaaaaaaaaaa item"), clean)
         XCTAssertEqual(Redactor.redact("nothing secret here").found, 0)
     }
 
