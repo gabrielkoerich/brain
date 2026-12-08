@@ -53,6 +53,8 @@ enum Applied {
     Restarted,
     /// A server runs that brain did not install, so only its owner can restart it
     RunsOldConfig,
+    /// Another process holds the index and no server answers: a job such as ingest, or a stuck server
+    Busy,
     NotRunning,
 }
 
@@ -106,6 +108,9 @@ pub(crate) fn source(config_path: &Path, action: SourceAction) -> anyhow::Result
                 Applied::RunsOldConfig => {
                     println!("restart `brain serve` to index it");
                 }
+                Applied::Busy => println!(
+                    "another brain process holds the index and no server answered. A server that runs needs a restart to index it"
+                ),
                 Applied::NotRunning => {
                     println!("brain is not running. `brain start` indexes it");
                 }
@@ -121,25 +126,42 @@ pub(crate) fn source(config_path: &Path, action: SourceAction) -> anyhow::Result
             let text = read(config_path)?;
             edit::write(config_path, &edit::remove_source(&text, &name)?)?;
             println!("removed source {name} from {}", config_path.display());
-            let (applied, config) = apply(config_path)?;
-            if applied == Applied::RunsOldConfig {
-                println!(
-                    "restart `brain serve`, then run `brain forget-source {name}` to delete its docs"
-                );
-                return Ok(());
+            // The table is gone, so a second remove cannot finish the job. The error names what can
+            match forget(config_path, &name).with_context(|| {
+                format!(
+                    "brain.toml no longer lists {name}, but its docs are still in the index. Run `brain forget-source {name}` when brain answers"
+                )
+            })? {
+                Some(deleted) => {
+                    println!("deleted {deleted} docs of {name} from the index. Its files stay");
+                }
+                None => println!(
+                    "its docs are still in the index. Restart `brain serve` if it runs, then run `brain forget-source {name}`"
+                ),
             }
 
-            let deleted: usize = match maintenance(&config, Writer::open)? {
-                Maintenance::Local(writer) => ingest::forget_source(&config, &writer, &name)?,
-                Maintenance::Server { base, token } => {
-                    let req = ForgetSourceReq { name: name.clone() };
-                    http::remote_admin(&base, &token, "forget-source", &req)?
-                }
-            };
-            println!("deleted {deleted} docs of {name} from the index. Its files stay");
             Ok(())
         }
     }
+}
+
+/// Deletes the docs of a source the config no longer lists. None when a server may still run the old config
+fn forget(config_path: &Path, name: &str) -> anyhow::Result<Option<usize>> {
+    let (applied, config) = apply(config_path)?;
+    if applied == Applied::RunsOldConfig || applied == Applied::Busy {
+        return Ok(None);
+    }
+
+    let deleted = match maintenance(&config, Writer::open)? {
+        Maintenance::Local(writer) => ingest::forget_source(&config, &writer, name)?,
+        Maintenance::Server { base, token } => {
+            let req = ForgetSourceReq {
+                name: name.to_string(),
+            };
+            http::remote_admin(&base, &token, "forget-source", &req)?
+        }
+    };
+    Ok(Some(deleted))
 }
 
 fn read(config_path: &Path) -> anyhow::Result<String> {
@@ -156,10 +178,12 @@ fn apply(config_path: &Path) -> anyhow::Result<(Applied, Config)> {
             Ok(_free) => return Ok((Applied::NotRunning, config)),
             Err(err) if err.downcast_ref::<WriterBusy>().is_none() => return Err(err),
             // A server that is still starting holds the writer and may have read the old config
-            Err(_busy) => wait_ready(&config, &home).context(
-                "brain.toml is saved, but the process that holds the index did not answer. Restart brain to use it",
-            )?,
-        };
+            Err(_busy) => {
+                if wait_ready(&config, &home).is_err() {
+                    return Ok((Applied::Busy, config));
+                }
+            }
+        }
     }
 
     let real = fs::canonicalize(config_path)

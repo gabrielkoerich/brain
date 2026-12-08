@@ -238,3 +238,25 @@ fn a_server_that_is_still_starting_is_not_read_as_no_server() {
         assert!(out.contains("restart `brain serve` to index it"), "{out}");
     });
 }
+
+#[test]
+fn remove_beside_a_job_that_holds_the_index_names_forget_source_and_passes() {
+    let tree = Tree::new();
+    let (ok, out) = tree.brain(&["source", "add", "My Notes"]);
+    assert!(ok, "{out}");
+    let config = config::load(&tree.config_path).unwrap();
+    ingest::run(&config).unwrap();
+    // A job such as ingest holds the writer, and no server ever answers
+    let _writer = Writer::open(&config).unwrap();
+
+    let (ok, out) = tree.brain(&["source", "remove", "my-notes"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("brain forget-source my-notes"), "{out}");
+    assert!(
+        config::load(&tree.config_path)
+            .unwrap()
+            .source("my-notes")
+            .is_none()
+    );
+    assert_eq!(tree.docs("my-notes"), 2);
+}
