@@ -1,7 +1,7 @@
 +++
 title = "Operating it"
 description = "The data folder, backups, upgrades, health checks and what happens when the server is down."
-weight = 10
+weight = 11
 +++
 
 ## Where to run it

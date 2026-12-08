@@ -1,7 +1,7 @@
 +++
 title = "Evaluation"
 description = "What brain eval measures and how to run LoCoMo."
-weight = 11
+weight = 12
 +++
 
 brain measures its own search with `brain eval`. A change to search, chunking or fusion is judged on three numbers together, since a gain in one has hidden a loss in another:

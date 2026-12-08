@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod obsidian;
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};

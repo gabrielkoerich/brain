@@ -238,3 +238,44 @@ fn a_server_that_is_still_starting_is_not_read_as_no_server() {
         assert!(out.contains("restart `brain serve` to index it"), "{out}");
     });
 }
+
+#[test]
+fn an_obsidian_vault_gets_its_link_and_its_daily_notes() {
+    let tree = Tree::new();
+    let vault = tree.root.join("My Notes");
+    fs::create_dir_all(vault.join(".obsidian")).unwrap();
+    fs::create_dir_all(vault.join("Journal")).unwrap();
+    fs::write(
+        vault.join(".obsidian/daily-notes.json"),
+        r#"{"folder": "Journal", "format": "YYYY-MM-DD"}"#,
+    )
+    .unwrap();
+
+    let (ok, out) = tree.brain(&["source", "add", "My Notes"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("it is an Obsidian vault"), "{out}");
+    assert!(out.contains("Add it with --writable"), "{out}");
+    let config = config::load(&tree.config_path).unwrap();
+    assert_eq!(
+        config.source("my-notes").unwrap().url_template.as_deref(),
+        Some("obsidian://open?vault=My%20Notes&file={url_path}")
+    );
+    assert_eq!(config.daily, config::Daily::default());
+
+    let (ok, out) = tree.brain(&["source", "remove", "my-notes"]);
+    assert!(ok, "{out}");
+    let (ok, out) = tree.brain(&["source", "add", "My Notes", "--writable"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("[daily] now names its daily notes, my-notes/Journal/YYYY-MM-DD.md"),
+        "{out}"
+    );
+    let config = config::load(&tree.config_path).unwrap();
+    assert!(config.source("my-notes").unwrap().ui_writable);
+    assert_eq!(config.daily.folder, "my-notes/Journal");
+    assert_eq!(config.daily.format, "YYYY-MM-DD.md");
+
+    // The settings folder is never indexed
+    ingest::run(&config).unwrap();
+    assert_eq!(tree.docs("my-notes"), 2);
+}

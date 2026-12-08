@@ -26,6 +26,7 @@ brain is open source under the MIT license. The embedding model and the reranker
 | [MCP](@/docs/mcp.md) | Each tool an agent gets, with its arguments |
 | [HTTP API](@/docs/http-api.md) | The routes a client calls, with `curl` examples |
 | [Daily notes and capture](@/docs/capture.md) | Daily notes, and capture from the CLI, Raycast, a Shortcut or a bookmarklet |
+| [Obsidian](@/docs/obsidian.md) | Index an Obsidian vault and open each hit in Obsidian |
 | [Operating it](@/docs/operating.md) | The data folder, backups, upgrades, `/health` and what happens when the server is down |
 | [Evaluation](@/docs/evaluation.md) | How brain measures its own search |
 | [Design](@/docs/design.md) | Why brain is built the way it is |

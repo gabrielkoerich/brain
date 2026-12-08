@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use toml::Value;
 
-use super::{Config, SESSIONS, Scope, Source, parse};
+use super::{Config, Daily, SESSIONS, Scope, Source, parse};
 
 const HEADER: &str = "[[sources]]";
 
@@ -19,6 +19,7 @@ pub struct NewSource {
     pub glob: String,
     pub scope: Scope,
     pub project: Option<String>,
+    pub url_template: Option<String>,
     pub ui_writable: bool,
 }
 
@@ -31,7 +32,7 @@ impl NewSource {
             scope: self.scope,
             project: self.project.clone(),
             scope_rules: Vec::new(),
-            url_template: None,
+            url_template: self.url_template.clone(),
             read_only: true,
             ui_writable: self.ui_writable,
         }
@@ -52,6 +53,9 @@ impl NewSource {
         lines.push("read_only = true".to_string());
         if self.ui_writable {
             lines.push("ui_writable = true".to_string());
+        }
+        if let Some(url_template) = &self.url_template {
+            lines.push(format!("url_template = {}", quote(url_template)));
         }
         lines.push(String::new());
         lines.join("\n")
@@ -91,6 +95,41 @@ pub fn add_source(text: &str, new: &NewSource) -> Result<String> {
     want.push(new.source());
     verify(&next, &want)?;
     Ok(next)
+}
+
+/**
+ * The config text with a `[daily]` table at its end, or None when the file already has one. The
+ * owner's own table always stays, also one that only repeats the defaults
+ **/
+pub fn set_daily(text: &str, daily: &Daily) -> Result<Option<String>> {
+    let before = parse(text)?;
+    if before.daily != Daily::default()
+        || text
+            .lines()
+            .any(|line| line.trim_start().starts_with("[daily]"))
+    {
+        return Ok(None);
+    }
+
+    let quote = |text: &str| Value::String(text.to_string()).to_string();
+    let mut lines = vec![
+        "[daily]".to_string(),
+        format!("folder = {}", quote(&daily.folder)),
+        format!("format = {}", quote(&daily.format)),
+    ];
+    if let Some(template) = &daily.template {
+        lines.push(format!("template = {}", quote(template)));
+    }
+    lines.push(String::new());
+    let mut next = text.trim_end().to_string();
+    next.push_str("\n\n");
+    next.push_str(&lines.join("\n"));
+
+    let after = parse(&next).context("the daily notes of the vault do not fit [daily]")?;
+    if after.daily != *daily || after.sources != before.sources {
+        bail!("the edit would change other keys");
+    }
+    Ok(Some(next))
 }
 
 /// The config text without the source `name`. The vault stays, since every write goes to it
@@ -275,6 +314,7 @@ mod tests {
             glob: "**/*.md".into(),
             scope: Scope::Global,
             project: None,
+            url_template: None,
             ui_writable: false,
         }
     }
@@ -372,6 +412,41 @@ mod tests {
         let last = remove_source(&next, "blog").unwrap();
         assert_eq!(parse(&last).unwrap().sources.len(), 1);
         assert_eq!(parse(&last).unwrap().decay.exempt_folders, ["keep"]);
+    }
+
+    #[test]
+    fn add_writes_the_link_template() {
+        let new = NewSource {
+            url_template: Some("obsidian://open?vault=My%20Vault&file={url_path}".into()),
+            ..notes("/home/me/My Vault")
+        };
+        let config = parse(&add_source(SAMPLE, &new).unwrap()).unwrap();
+        assert_eq!(
+            config.source("notes").unwrap().url_template,
+            new.url_template
+        );
+    }
+
+    #[test]
+    fn set_daily_adds_the_table_once_and_keeps_the_owners() {
+        let daily = Daily {
+            folder: "notes/Journal".into(),
+            format: "YYYY-MM-DD.md".into(),
+            template: Some("notes/Templates/Daily.md".into()),
+        };
+        let next = set_daily(MINIMAL, &daily).unwrap().unwrap();
+        assert!(next.starts_with(MINIMAL.trim_end()), "{next}");
+        assert_eq!(parse(&next).unwrap().daily, daily);
+
+        assert_eq!(set_daily(&next, &Daily::default()).unwrap(), None);
+        // The sample has a [daily] table of its own
+        assert_eq!(set_daily(SAMPLE, &daily).unwrap(), None);
+
+        let bad = Daily {
+            folder: "Journal".into(),
+            ..daily
+        };
+        assert!(set_daily(MINIMAL, &bad).is_err());
     }
 
     #[test]

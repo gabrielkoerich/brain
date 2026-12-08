@@ -20,7 +20,7 @@ brain finds `brain.toml` from `--config`, then `BRAIN_CONFIG`, then `brain.toml`
 
 ### `[[sources]]`
 
-One table per source. The example has the vault as a source and two more read-only sources, commented out. `brain source add <folder>` writes a table for you and `brain source remove <name>` takes one out, see [CLI](@/docs/cli.md#run-the-server). Both leave every other line and comment of the file as it is. Set `url_template` and `scope_rules` by hand.
+One table per source. The example has the vault as a source and two more read-only sources, commented out. `brain source add <folder>` writes a table for you and `brain source remove <name>` takes one out, see [CLI](@/docs/cli.md#run-the-server). Both leave every other line and comment of the file as it is. Set `scope_rules` by hand, and `url_template` too, except for an [Obsidian vault](@/docs/obsidian.md).
 
 | Key | Default | What it does |
 |---|---|---|
@@ -30,7 +30,7 @@ One table per source. The example has the vault as a source and two more read-on
 | `scope` | required | `global`, `project`, `personal` or `finance` |
 | `read_only` | required | `true` for a source brain must never write. Set `false` for the vault |
 | `ui_writable` | `false` | The owner may edit, create, rename and delete its notes from the web UI and with the owner token |
-| `url_template` | unset | A link to the note elsewhere, such as `https://notes.example.com/{path}`. Search hits carry it as `url` |
+| `url_template` | unset | A link to the note elsewhere, such as `https://notes.example.com/{path}`. Search hits carry it as `url`. `{path}` is the note's path as written, and `{url_path}` is the path percent-encoded with its `/` kept |
 | `project` | unset | The project of every note in the source. Not in the example |
 | `[[sources.scope_rules]]` | none | A `glob` and a `scope`. The first rule that matches a file gives it that scope, such as `money/**` to `finance` |
 

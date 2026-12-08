@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use brain::config::edit::{self, NewSource};
-use brain::config::{self, Config, Scope};
+use brain::config::obsidian::{self, DailyNotes};
+use brain::config::{self, Config, Daily, Scope};
 use brain::serve::http::{self, ForgetSourceReq};
 use brain::serve::service::{self, Activate};
 use brain::store::db::Writer;
@@ -85,22 +86,31 @@ pub(crate) fn source(config_path: &Path, action: SourceAction) -> anyhow::Result
             let name = name
                 .or_else(|| edit::default_name(&path))
                 .with_context(|| format!("{} has no name, pass one with --name", path.display()))?;
+            let vault = obsidian::detect(&path);
             let new = NewSource {
                 name,
                 path,
                 glob,
                 scope,
                 project,
+                url_template: vault.as_ref().map(|vault| vault.url_template.clone()),
                 ui_writable: writable,
             };
-            let text = read(config_path)?;
-            edit::write(config_path, &edit::add_source(&text, &new)?)?;
+            let mut text = edit::add_source(&read(config_path)?, &new)?;
+            let daily = vault.and_then(|vault| daily(&mut text, &new, vault.daily));
+            edit::write(config_path, &text)?;
             println!(
                 "added source {} at {} to {}",
                 new.name,
                 new.path.display(),
                 config_path.display()
             );
+            if new.url_template.is_some() {
+                println!("it is an Obsidian vault, so each hit links to its note in Obsidian");
+            }
+            if let Some(daily) = daily {
+                println!("{daily}");
+            }
             match apply(config_path)?.0 {
                 Applied::Restarted => println!("restarted brain, which indexes it now"),
                 Applied::RunsOldConfig => {
@@ -139,6 +149,44 @@ pub(crate) fn source(config_path: &Path, action: SourceAction) -> anyhow::Result
             println!("deleted {deleted} docs of {name} from the index. Its files stay");
             Ok(())
         }
+    }
+}
+
+/// Sets `[daily]` from the vault's daily notes when capture may write to it. Returns what to tell the owner
+fn daily(text: &mut String, new: &NewSource, notes: DailyNotes) -> Option<String> {
+    let (folder, format, template) = match notes {
+        DailyNotes::Unset => return None,
+        DailyNotes::Unsupported(why) => {
+            return Some(format!("[daily] is left as it is: {why}"));
+        }
+        DailyNotes::Found {
+            folder,
+            format,
+            template,
+        } => (folder, format, template),
+    };
+    if !new.ui_writable {
+        return Some(
+            "its daily notes are not set in [daily], since capture cannot write to a read-only source. Add it with --writable for that"
+                .to_string(),
+        );
+    }
+
+    let daily = Daily {
+        folder: format!("{}/{folder}", new.name),
+        format,
+        template: template.map(|template| format!("{}/{template}", new.name)),
+    };
+    match edit::set_daily(text, &daily) {
+        Ok(Some(next)) => {
+            *text = next;
+            Some(format!(
+                "[daily] now names its daily notes, {}/{}",
+                daily.folder, daily.format
+            ))
+        }
+        Ok(None) => Some("[daily] is already set and stays as it is".to_string()),
+        Err(err) => Some(format!("[daily] is left as it is: {err:#}")),
     }
 }
 
