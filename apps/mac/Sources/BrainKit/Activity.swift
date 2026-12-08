@@ -172,15 +172,20 @@ public struct CapturePolicy: Equatable, Sendable {
         case frame(FrontWindow)
     }
 
-    /// What a look at the screen leads to, given the window of the last look and the time since the last frame
-    public func step(_ state: ScreenState, last: FrontWindow?, sinceLastFrame: Double) -> Step {
+    /**
+     * What a look at the screen leads to, given the window of the last look, whether a frame of it
+     * was tried yet, and the time since the last frame of any window. A window with no frame yet
+     * gets one as soon as the gap allows, so a quick switch of windows does not cost it its text
+     **/
+    public func step(_ state: ScreenState, last: FrontWindow?, framed: Bool, sinceLastFrame: Double) -> Step {
         guard let front = window(state) else {
             return .forget
         }
         if front != last {
             return .line(front)
         }
-        return sinceLastFrame >= frameSeconds && state.idleSeconds < idleLimit ? .frame(front) : .nothing
+        let due = sinceLastFrame >= (framed ? frameSeconds : minimumGap)
+        return due && state.idleSeconds < idleLimit ? .frame(front) : .nothing
     }
 
     /**
@@ -370,9 +375,19 @@ public func render(moments: [Moment], calendar: Calendar = .current, cap: Int = 
             block += "\n\(fence)text\n" + fresh.joined(separator: "\n") + "\n\(fence)\n"
         }
         if out.count + block.count > cap {
-            // The heading always fits, and the text is what gives way
-            out += "\n## \(stamp(moment.at)) \(heading)\n" + cut
-            return out
+            // The heading always goes in. Of the text, as many lines as still fit
+            out += "\n## \(stamp(moment.at)) \(heading)\n"
+            var kept: [String] = []
+            var room = cap - out.count - cut.count - 16
+            for line in fresh where line.count + 1 <= room {
+                kept.append(line)
+                room -= line.count + 1
+            }
+            if !kept.isEmpty {
+                let fence = String(repeating: "~", count: max(3, (kept.map { run(of: "~", in: $0) }.max() ?? 0) + 1))
+                out += "\n\(fence)text\n" + kept.joined(separator: "\n") + "\n\(fence)\n"
+            }
+            return out + cut
         }
         out += block
     }

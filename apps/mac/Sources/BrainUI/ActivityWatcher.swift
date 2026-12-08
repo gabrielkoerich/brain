@@ -24,6 +24,8 @@ final class ActivityWatcher {
     private var last: FrontWindow?
     private var lastFrame = Date.distantPast
     private var lastText = ""
+    /// Whether a frame of the window in front was tried since it came to the front
+    private var framed = false
     private var reading = false
     private var lastBatch = Date.distantPast
     private(set) var running = false
@@ -78,7 +80,7 @@ final class ActivityWatcher {
             return
         }
         handOver(all: false)
-        switch policy.step(Screen.state(), last: last, sinceLastFrame: Date().timeIntervalSince(lastFrame)) {
+        switch policy.step(Screen.state(), last: last, framed: framed, sinceLastFrame: Date().timeIntervalSince(lastFrame)) {
         case .forget:
             // An excluded window leaves no line, not even its name
             last = nil
@@ -88,6 +90,7 @@ final class ActivityWatcher {
         case .line(let window):
             last = window
             lastText = ""
+            framed = false
             try? store.add(Moment(at: Date(), app: window.app, bundle: window.bundle, title: Redactor.redact(window.title).text))
             settleTimer?.invalidate()
             settleTimer = Timer.scheduledTimer(withTimeInterval: Self.settle, repeats: false) { [weak self] _ in
@@ -109,6 +112,9 @@ final class ActivityWatcher {
         reading = true
         defer { reading = false }
         lastFrame = Date()
+        if window == last {
+            framed = true
+        }
         let (pid, bundle, title, exclusions) = (window.pid, window.bundle, window.title, settings.exclusions)
         // Read now, while the checked window is still the one in front
         let frame = Screen.focusedFrame(of: pid)
@@ -124,6 +130,14 @@ final class ActivityWatcher {
             at: Date(), app: window.app, bundle: window.bundle,
             title: Redactor.redact(window.title).text, text: Redactor.redact(text).text
         ))
+    }
+
+    /// Hands over what a crash or a kill left in the store while capture is off. A stop does this by
+    /// itself, and the app calls it once at start
+    func handOverLeftovers() {
+        if !running {
+            handOver(all: true)
+        }
     }
 
     /// Drops the hours that are too old, also while capture is off. The app calls it on its own timer

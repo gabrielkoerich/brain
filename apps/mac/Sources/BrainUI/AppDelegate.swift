@@ -56,6 +56,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         planJournal()
         syncWatcher()
+        watcher.handOverLeftovers()
         Task { await refresh() }
     }
 

@@ -683,19 +683,22 @@ final class ActivityTests: XCTestCase {
         XCTAssertNil(policy().window(state(vault)))
         // Each of them forgets the last window, so nothing of it is written, not even its name
         for blocked in [state(safari, secure: true), state(vault), state(safari, locked: true)] {
-            XCTAssertEqual(policy().step(blocked, last: safari, sinceLastFrame: 999), .forget)
+            XCTAssertEqual(policy().step(blocked, last: safari, framed: true, sinceLastFrame: 999), .forget)
         }
-        XCTAssertEqual(policy(paused: true).step(state(safari), last: safari, sinceLastFrame: 999), .forget)
+        XCTAssertEqual(policy(paused: true).step(state(safari), last: safari, framed: true, sinceLastFrame: 999), .forget)
     }
 
     func testANewWindowGetsALineAndTheSameWindowAFrameOnlyWhenOneIsDueAndTheOwnerIsThere() {
-        XCTAssertEqual(policy().step(state(safari), last: nil, sinceLastFrame: 999), .line(safari))
+        XCTAssertEqual(policy().step(state(safari), last: nil, framed: false, sinceLastFrame: 999), .line(safari))
         var other = safari
         other.title = "Another page"
-        XCTAssertEqual(policy().step(state(other), last: safari, sinceLastFrame: 0), .line(other))
-        XCTAssertEqual(policy().step(state(safari), last: safari, sinceLastFrame: 59), .nothing)
-        XCTAssertEqual(policy().step(state(safari), last: safari, sinceLastFrame: 60), .frame(safari))
-        XCTAssertEqual(policy().step(state(safari, idle: 121), last: safari, sinceLastFrame: 600), .nothing)
+        XCTAssertEqual(policy().step(state(other), last: safari, framed: true, sinceLastFrame: 0), .line(other))
+        XCTAssertEqual(policy().step(state(safari), last: safari, framed: true, sinceLastFrame: 59), .nothing)
+        XCTAssertEqual(policy().step(state(safari), last: safari, framed: true, sinceLastFrame: 60), .frame(safari))
+        XCTAssertEqual(policy().step(state(safari, idle: 121), last: safari, framed: true, sinceLastFrame: 600), .nothing)
+        // A window that came to the front right after a frame of another has none yet, and gets it once the gap allows
+        XCTAssertEqual(policy().step(state(safari), last: safari, framed: false, sinceLastFrame: 6), .nothing)
+        XCTAssertEqual(policy().step(state(safari), last: safari, framed: false, sinceLastFrame: 10), .frame(safari))
     }
 
     func testAFrameIsReadOnlyWithBothPermissionsATitleTheSameWindowAnIdleMacAndAGapSinceTheLast() {
@@ -829,8 +832,11 @@ final class ActivityTests: XCTestCase {
     func testTheCutHoldsAlsoForOneDenseFrame() {
         let dense = [Moment(at: start, app: "A", bundle: "b", title: "T", text: (0..<20_000).map { "line number \($0) of a long page" }.joined(separator: "\n"))]
         let one = render(moments: dense, calendar: calendar, cap: 5_000)!
-        XCTAssertLessThan(one.count, 5_200, "one frame alone must not pass the cut")
+        XCTAssertLessThanOrEqual(one.count, 5_000, "one frame alone must not pass the cut")
         XCTAssertTrue(one.contains("(cut at 5000 characters)"))
+        // The frame is cut, and what fits of it is kept
+        XCTAssertTrue(one.contains("line number 0 of a long page"), String(one.prefix(200)))
+        XCTAssertGreaterThan(one.count, 4_000)
 
         let many = (0..<50).map { n in
             Moment(at: start.addingTimeInterval(Double(n) * 60), app: "A", bundle: "b", title: "T\(n)", text: String(repeating: "word\(n) ", count: 100))
@@ -854,6 +860,9 @@ final class ActivityTests: XCTestCase {
         let text = """
         export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789
         Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
+        Authorization: Bearer opaquetoken1234
+        Authorization: Basic dXNlcjpwYXNzd29yZA==
+        the task-aaaaaaaaaaaaaaaaaaaaaaaa item
         password: hunter2hunter2
         senha = minhasenha123
         AKIAIOSFODNN7EXAMPLE
@@ -862,12 +871,16 @@ final class ActivityTests: XCTestCase {
         a normal line about the password policy
         """
         let (clean, found) = Redactor.redact(text)
-        for secret in ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9", "hunter2hunter2", "minhasenha123", "AKIAIOSFODNN7EXAMPLE", "sk-ant-api03", "3f786850e387550fdab836ed7e6dc881de23001b"] {
+        for secret in ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9", "hunter2hunter2", "minhasenha123", "AKIAIOSFODNN7EXAMPLE", "sk-ant-api03", "3f786850e387550fdab836ed7e6dc881de23001b", "opaquetoken1234", "dXNlcjpwYXNzd29yZA=="] {
             XCTAssertFalse(clean.contains(secret), secret)
         }
         XCTAssertGreaterThanOrEqual(found, 7)
         XCTAssertTrue(clean.contains("a normal line about the password policy"), clean)
         XCTAssertTrue(clean.contains("password: [redacted]"), clean)
+        // The scheme word stays and its token goes, and a word that only holds "sk-" is no key
+        XCTAssertTrue(clean.contains("Authorization: Bearer [redacted]"), clean)
+        XCTAssertTrue(clean.contains("Authorization: Basic [redacted]"), clean)
+        XCTAssertTrue(clean.contains("the task-aaaaaaaaaaaaaaaaaaaaaaaa item"), clean)
         XCTAssertEqual(Redactor.redact("nothing secret here").found, 0)
     }
 
@@ -1016,7 +1029,8 @@ final class LiveActivityTests: XCTestCase {
         }
         let sink = BrainSink(client: BrainClient(login: Login(url: url, token: token)))
         let text = "# Screen activity 2026-12-08 14:00\n\n## 14:00 Safari: Docs\n\nliveactivityword on a page, with [[a link]]\n"
-        let entry = Entry(key: "activity-2026-12-08-17", kind: .activity, text: text, created: Date(timeIntervalSince1970: 1_796_749_200))
+        let at = Date(timeIntervalSince1970: 1_796_749_200)
+        let entry = Entry(key: activityKey(host: "live-test", hour: "2026-12-08-17", first: at), kind: .activity, text: text, created: at)
         let first = await sink.deliver(entry)
         let again = await sink.deliver(entry)
         XCTAssertEqual(first, .stored)

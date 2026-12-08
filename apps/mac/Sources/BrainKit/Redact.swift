@@ -13,7 +13,7 @@ public enum Redactor {
     private static let shapes: [NSRegularExpression] = [
         #"gh[pousr]_[A-Za-z0-9]{20,}"#,
         #"github_pat_[A-Za-z0-9_]{20,}"#,
-        #"sk-[A-Za-z0-9_\-]{20,}"#,
+        #"\bsk-[A-Za-z0-9_\-]{20,}"#,
         #"xox[baprs]-[A-Za-z0-9\-]{10,}"#,
         #"AKIA[0-9A-Z]{16}"#,
         #"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"#,
@@ -21,11 +21,15 @@ public enum Redactor {
         #"\b[A-Fa-f0-9]{40,}\b"#,
     ].map { try! NSRegularExpression(pattern: $0) }
 
-    /// A name that announces a secret, then its value in the last group. The name stays and the value goes.
-    /// A plain word after the name is no value, so the name needs `:` or `=`, and only `Bearer` takes a space
+    /**
+     * A name that announces a secret, then its value in the group. The name stays and the value goes.
+     * The scheme rules come first: after `Authorization:` the secret is the word after `Bearer` or
+     * `Basic`, and the scheme word itself is no value. A plain word after a name is no value either,
+     * so a name needs `:` or `=`
+     **/
     private static let named: [NSRegularExpression] = [
-        #"(?i)\b(?:password|passwd|senha|secret|token|api[_\- ]?key|authorization)\b\s*[:=]\s*(\S{6,})"#,
-        #"(?i)\bbearer\s+(\S{6,})"#,
+        #"(?i)\b(?:bearer|basic)\s+(\S{6,})"#,
+        #"(?i)\b(?:password|passwd|senha|secret|token|api[_\- ]?key|authorization)\b\s*[:=]\s*(?!(?:bearer|basic)\b)(\S{6,})"#,
     ].map { try! NSRegularExpression(pattern: $0) }
 
     public static func redact(_ text: String) -> (text: String, found: Int) {
