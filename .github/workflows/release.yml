@@ -14,6 +14,7 @@ on:
       - "Dockerfile"
       - "SKILL.md"
       - "brain.toml.example"
+      - "apps/mac/**"
       - ".github/workflows/release.yml"
   workflow_dispatch: {}
 
@@ -192,6 +193,42 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The optional Mac app, signed with the Developer ID and notarized by apps/mac/release.sh. Until
+  # its five secrets are set the job warns and the release goes out without the app
+  build-app:
+    needs: [check-release]
+    if: github.ref == 'refs/heads/main' && needs.check-release.outputs.skip == 'false'
+    runs-on: [self-hosted, macOS, ARM64, m1]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build, sign and notarize
+        env:
+          VERSION: ${{ needs.check-release.outputs.version }}
+          P12: ${{ secrets.MACOS_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [ -z "$P12" ] || [ -z "$NOTARY_KEY" ]; then
+            echo "::warning::MACOS_P12 or NOTARY_KEY is not set, this release has no brain-mac-app.zip"
+            exit 0
+          fi
+
+          apps/mac/release.sh "$VERSION" dist/brain-mac-app.zip
+
+      - name: Upload the app
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: brain-mac-app
+          path: dist/brain-mac-app.zip
+          if-no-files-found: ignore
+          retention-days: 1
+
   # The server image, pushed before the tag exists. A failed run leaves images the next run overwrites
   build-image:
     needs: [check-release]
@@ -259,7 +296,7 @@ jobs:
 
   # Tag the commit and publish the client binary with its checksum
   release:
-    needs: [check-release, build-client, build-image]
+    needs: [check-release, build-client, build-app, build-image]
     if: github.ref == 'refs/heads/main' && needs.check-release.outputs.skip == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -337,6 +374,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check-release.outputs.version }}
         run: |
+          # The Mac app is in the release only when build-app had its signing secrets
+          app=()
+          if [ -f dist/brain-mac-app.zip ]; then
+            app=(dist/brain-mac-app.zip)
+          fi
+
           gh release create "$VERSION" \
             --verify-tag \
             --title "$VERSION" \
@@ -344,6 +387,7 @@ jobs:
             dist/brain-x86_64-unknown-linux-gnu \
             dist/brain-aarch64-unknown-linux-gnu \
             dist/brain-aarch64-apple-darwin \
+            "${app[@]}" \
             checksums.txt
 
           echo "Created release $VERSION"

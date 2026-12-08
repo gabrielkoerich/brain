@@ -15,6 +15,19 @@ open ~/Applications/brain.app
 
 A third argument signs the app with an identity from your keychain, such as `"Developer ID Application: Name (TEAM)"`. Without it the app is signed ad hoc. The later steps need system permissions, and macOS keeps those across builds only for an app signed with the same identity.
 
+## Release
+
+`release.sh VERSION OUT_ZIP` builds the app, signs it with the Developer ID and the hardened runtime, has Apple notarize it, staples the ticket when `stapler` is there, and zips it. The release workflow runs it in its `build-app` job on the self-hosted Mac and adds `brain-mac-app.zip` to the GitHub release. A change under `apps/mac/` starts a release.
+
+| Variable | What it is |
+|---|---|
+| `IDENTITY` | The signing identity. Default: the owner's Developer ID Application certificate |
+| `P12`, `P12_PASSWORD` | The certificate as base64 and its password, for a runner with an empty keychain. Without them the identity must be in a keychain of the user |
+| `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | An App Store Connect API key for `notarytool` |
+| `ALLOW_UNNOTARIZED` | `1` signs and zips with no notarization, for a local try. Gatekeeper refuses such an app on another Mac |
+
+The workflow reads them from the repository secrets `MACOS_P12`, `MACOS_P12_PASSWORD`, `NOTARY_KEY`, `NOTARY_KEY_ID` and `NOTARY_ISSUER_ID`. Until those are set, `build-app` warns and the release goes out without the app.
+
 ## The day journal
 
 At each time you set, a window opens with your template. Save appends the text to today's daily note, through `POST /api/v1/capture`. "In an hour" asks again later, and "Skip today" closes it. The menu's "Write about today" opens the same window at any time.
