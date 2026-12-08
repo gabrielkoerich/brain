@@ -612,15 +612,7 @@ pub fn map_raw(
     config: &Config,
     limit: Option<usize>,
 ) -> Result<Vec<(PathBuf, Learnings)>> {
-    let mut files = raw_markdown(&config.raw_dir())?;
-    // The folder under raw/ is the agent, and a configured agent's sessions are never distilled
-    files.retain(|path| {
-        path.strip_prefix(config.raw_dir())
-            .ok()
-            .and_then(|rel| rel.iter().next())
-            .and_then(|agent| agent.to_str())
-            .is_none_or(|agent| config.session_agent(agent).is_none())
-    });
+    let mut files = undistilled_raw(config)?;
     if let Some(limit) = limit {
         files.truncate(limit);
     }
@@ -631,6 +623,20 @@ pub fn map_raw(
             Ok((path, learnings))
         })
         .collect()
+}
+
+/// Every archived session the batch may map. The folder under raw/ is the agent, and a configured
+/// agent's sessions are never distilled
+fn undistilled_raw(config: &Config) -> Result<Vec<PathBuf>> {
+    let mut files = raw_markdown(&config.raw_dir())?;
+    files.retain(|path| {
+        path.strip_prefix(config.raw_dir())
+            .ok()
+            .and_then(|rel| rel.iter().next())
+            .and_then(|agent| agent.to_str())
+            .is_none_or(|agent| config.session_agent(agent).is_none())
+    });
+    Ok(files)
 }
 
 fn raw_markdown(root: &Path) -> Result<Vec<PathBuf>> {
@@ -1309,5 +1315,24 @@ read_only = false
         let err = client.map_text("session").unwrap_err().to_string();
         assert!(err.contains("busy"), "{err}");
         assert!(mock.requests().is_empty());
+    }
+
+    #[test]
+    fn the_batch_walk_leaves_a_configured_agents_sessions_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, data) = (dir.path().join("vault"), dir.path().join("data"));
+        let config = config::parse(&format!(
+            "vault = \"{vault}\"\ndata_dir = \"{data}\"\n[[sources]]\nname = \"vault\"\npath = \"{vault}\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = false\n[[session_agents]]\nname = \"screen\"\nscope = \"personal\"\n",
+            vault = vault.display(),
+            data = data.display()
+        ))
+        .unwrap();
+        for file in ["claude/2026-12/a.md", "screen/2026-12/hour.md"] {
+            let path = config.raw_dir().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "# s\n\n## user\n\nhello\n").unwrap();
+        }
+        let files = undistilled_raw(&config).unwrap();
+        assert_eq!(files, [config.raw_dir().join("claude/2026-12/a.md")]);
     }
 }

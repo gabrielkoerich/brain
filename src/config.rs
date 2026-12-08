@@ -16,13 +16,14 @@ use crate::text::props::PropType;
 
 pub const SESSIONS: &str = "sessions";
 
-/// Names a configured session agent cannot take: the four agents brain collects, the author of
-/// compaction handoffs, the eval writers, and the two folders the client's spool keeps beside its agents
-const RESERVED_AGENTS: [&str; 9] = [
+/// Names a configured session agent cannot take: the four agents brain collects, the names brain
+/// signs its own notes with, the eval writers, and the two folders the client's spool keeps beside its agents
+const RESERVED_AGENTS: [&str; 10] = [
     CLAUDE,
     CODEX,
     OPENCODE,
     GROK,
+    "brain",
     "compaction",
     "locomo",
     "longmemeval",
@@ -76,6 +77,10 @@ pub struct Source {
     /// The owner may edit, create, rename and delete its notes from the web UI
     #[serde(default)]
     pub ui_writable: bool,
+    /// Scopes the server sets and no file can change: a match here wins over the file's own
+    /// frontmatter. Filled from `[[session_agents]]` for the sessions source, never read from the file
+    #[serde(skip)]
+    pub forced_scopes: Vec<ScopeRule>,
 }
 
 /// A session agent beyond the four brain collects itself: a program that pushes its own sessions
@@ -833,7 +838,19 @@ impl Config {
             url_template: None,
             read_only: true,
             ui_writable: false,
+            forced_scopes: self.agent_scopes(),
         }
+    }
+
+    /// One rule per configured agent, for its folder under `raw/`
+    fn agent_scopes(&self) -> Vec<ScopeRule> {
+        self.session_agents
+            .iter()
+            .map(|agent| ScopeRule {
+                glob: format!("{}/**", agent.name),
+                scope: agent.scope,
+            })
+            .collect()
     }
 
     pub fn source_named(&self, name: &str) -> Option<Source> {
@@ -857,6 +874,15 @@ impl Config {
 }
 
 impl Source {
+    /// The scope the server set for this file, which its frontmatter cannot change
+    pub fn forced_scope(&self, path: impl AsRef<Path>) -> Option<Scope> {
+        let rel = self.rel(path);
+        self.forced_scopes
+            .iter()
+            .find(|rule| glob_matches(&rule.glob, &rel))
+            .map(|rule| rule.scope)
+    }
+
     pub fn scope_for(&self, path: impl AsRef<Path>) -> Scope {
         let rel = self.rel(path);
         for rule in &self.scope_rules {
@@ -887,6 +913,13 @@ pub fn load(path: impl AsRef<Path>) -> Result<Config> {
 pub fn parse(text: &str) -> Result<Config> {
     let mut config: Config = toml::from_str(text)?;
     config.validate()?;
+    // A sessions source the owner wrote out holds the same forced scopes as the built-in one
+    let forced = config.agent_scopes();
+    for source in &mut config.sources {
+        if source.name == SESSIONS {
+            source.forced_scopes.clone_from(&forced);
+        }
+    }
     config.extract.lock_under(&config.data_dir);
     Ok(config)
 }

@@ -314,7 +314,7 @@ pub fn distill_one(
     agent: &str,
     id: &str,
 ) -> Result<()> {
-    // The one gate every path to a distill passes: a configured agent's stream is no coding session
+    // The queue's gate: a configured agent's stream is no coding session. The batch walk has its own
     if config.session_agent(agent).is_some() {
         return Ok(());
     }

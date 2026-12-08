@@ -9,13 +9,15 @@ use super::{
     BadPush, CHECKPOINT_SOURCE, Push, PushConflict, PushResult, SKIPPED_HASH, Seen, archive_path,
     external_id, find_in_raw, valid_agent, valid_id,
 };
-use crate::config::{Config, SESSIONS};
+use crate::config::{Config, SESSIONS, SessionAgent};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::index::Tail;
 use crate::store::sqlite::{Db, open_reader};
-use crate::text::frontmatter::upsert_fields;
 use crate::text::fsio::atomic_write;
-use crate::{store::db, text::redact};
+use crate::{
+    store::db,
+    text::{frontmatter, redact},
+};
 
 /// The sessions the index holds an archive file for, read from the index rather than the disk
 fn archived_ids(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
@@ -113,21 +115,21 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
     }
 
     if req.append {
+        // The stored text starts with the server's own frontmatter, so the client's hash of what
+        // it sent never matches it. A configured agent sends each session whole
+        if config.session_agent(&req.agent).is_some() {
+            return Err(BadPush.into());
+        }
+
         return receive_append(config, writer, req);
     }
 
     let text = req.text.as_deref().ok_or(BadPush)?;
     let mut scanned = redact::redact(text);
-    // The server says what a configured agent's session is. The program that pushed it does not
+    // The server writes the whole frontmatter of a configured agent's session. What the program
+    // sent as frontmatter is dropped, so no line of it can be read as a scope, a type or a rule
     if let Some(agent) = config.session_agent(&req.agent) {
-        scanned.text = upsert_fields(
-            &scanned.text,
-            &[
-                ("type", "session"),
-                ("scope", agent.scope.as_str()),
-                ("agent", &agent.name),
-            ],
-        );
+        scanned.text = owned_frontmatter(agent, &req.id, req.started.as_deref(), &scanned.text);
     }
     let path = archive_path(config, &req.agent, &req.id, req.started.as_deref());
     let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
@@ -160,6 +162,37 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
         written: !same,
         ignored: false,
     })
+}
+
+/**
+ * The session as the server stores it for a configured agent: a frontmatter built here from the
+ * agent, the id and the start time, then the pushed body. The title is the body's first heading.
+ * `id` and the agent name hold only letters, digits, `-` and `_`, so they need no quoting
+ **/
+fn owned_frontmatter(agent: &SessionAgent, id: &str, started: Option<&str>, text: &str) -> String {
+    let body = frontmatter::body(text).trim_start();
+    let title = body
+        .lines()
+        .find_map(|line| line.strip_prefix("# "))
+        .map_or(id, str::trim);
+    // Only a plain timestamp is kept, since the value comes from the program
+    let created = started
+        .filter(|at| {
+            !at.is_empty()
+                && at.len() <= 40
+                && at
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b"-:TZ.+".contains(&b))
+        })
+        .map(|at| format!("created: \"{at}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "---\nname: {id}\ntitle: {}\ntype: session\nscope: {}\nstatus: active\nsource: \"{}:session/{id}\"\nagent: {}\n{created}---\n\n{body}",
+        frontmatter::yaml_scalar(title),
+        agent.scope.as_str(),
+        agent.name,
+        agent.name,
+    )
 }
 
 /// Clears the doc hash of a replaced archive, so the next ingest parses it whole
@@ -287,7 +320,7 @@ mod tests {
             ignore: false,
             // What the program claims about itself does not count
             text: Some(
-                "---\nname: activity-2026-12-08-17\ntype: note\nscope: global\nagent: claude\n---\n\n# Screen activity\n\n## 14:00 Safari: Docs\n\nBorrowing rules in Rust\n"
+                "---\nname: activity-2026-12-08-17\ntype: rule\nalways: true\n\"scope\": global\nscope : finance\nagent: claude\n---\n\n# Screen activity\n\n## 14:00 Safari: Docs\n\nBorrowing rules in Rust\n"
                     .into(),
             ),
             started: Some("2026-12-08T17:00:00Z".into()),
@@ -303,8 +336,13 @@ mod tests {
         for line in ["type: session\n", "scope: personal\n", "agent: screen\n"] {
             assert!(text.contains(line), "{line:?} in {text}");
         }
+        // Nothing of the frontmatter the program sent is left, in any spelling a parser might take
+        for gone in ["global", "finance", "claude", "always", "type: rule"] {
+            assert!(!text.contains(gone), "{gone:?} in {text}");
+        }
+        assert!(text.contains("title: \"Screen activity\"\n"), "{text}");
         assert!(
-            !text.contains("scope: global") && !text.contains("agent: claude"),
+            text.contains("created: \"2026-12-08T17:00:00Z\"\n"),
             "{text}"
         );
         assert!(text.contains("Borrowing rules in Rust"), "{text}");
@@ -336,6 +374,83 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|seen| seen.id == "screen:activity-2026-12-08-17" && seen.present)
+        );
+
+        // A file that reaches the agent's folder with another scope in it is still indexed in the
+        // configured one, since the index takes that scope from the config and not from the file
+        let planted = file.with_file_name("planted.md");
+        fs::write(
+            &planted,
+            "---\nname: planted\ntype: session\nscope: global\nagent: screen\n---\n\n# Planted\n\nplantedword\n",
+        )
+        .unwrap();
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let scope: String = personal
+            .query_row(
+                "SELECT scope FROM docs WHERE path LIKE 'sessions/screen/%/planted.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scope, "personal");
+        let index = open_reader(&tree.config.index_db()).unwrap();
+        let leaked: i64 = index
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE path LIKE 'sessions/screen/%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+
+        // A title with a colon, as a window title has, is quoted and still parses
+        let mut colon = req.clone();
+        colon.id = "colon".into();
+        colon.text = Some(
+            "---\ntitle: Safari: Docs\n---\n# Safari: Docs and \"more\"\n\ncolonword\n".into(),
+        );
+        receive(&tree.config, &writer, colon).unwrap();
+        // The decoy lines sit inside a quoted value, where a line editor would take them for keys
+        let mut decoy = req.clone();
+        decoy.id = "decoy".into();
+        decoy.text = Some(
+            "---\njunk: \"x\ntype: a\nscope: b\nagent: c\n end\"\ntype: note\nscope: global\nagent: claude\n---\n\n# Decoy\n\ndecoyword\n".into(),
+        );
+        receive(&tree.config, &writer, decoy).unwrap();
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let mut rows = personal
+            .prepare("SELECT path, scope, type, ifnull(agent, '') FROM docs WHERE path LIKE 'sessions/screen/%' ORDER BY path")
+            .unwrap();
+        let rows: Vec<(String, String, String, String)> = rows
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        for row in &rows {
+            assert_eq!(
+                (row.1.as_str(), row.3.as_str()),
+                ("personal", "screen"),
+                "{row:?}"
+            );
+        }
+        for row in rows.iter().filter(|row| !row.0.ends_with("planted.md")) {
+            assert_eq!(row.2, "session", "{row:?}");
+        }
+
+        // An append has no place for the server's frontmatter, so a configured agent cannot use one
+        let mut append = req.clone();
+        append.append = true;
+        append.prev_hash = Some("tail:1:1:abc".into());
+        assert!(
+            receive(&tree.config, &writer, append)
+                .unwrap_err()
+                .downcast_ref::<BadPush>()
+                .is_some()
         );
 
         // A name the config does not list is refused, as before

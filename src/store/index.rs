@@ -467,7 +467,12 @@ fn drop_doc(
     Ok(())
 }
 
+/// A scope the server forces for the file wins. Then the file's own frontmatter, then the source's rules
 pub(crate) fn row_scope(source: &Source, file: &Path, named: Option<&str>) -> Scope {
+    if let Some(forced) = source.forced_scope(file) {
+        return forced;
+    }
+
     named
         .and_then(Scope::parse_name)
         .unwrap_or_else(|| source.scope_for(file))

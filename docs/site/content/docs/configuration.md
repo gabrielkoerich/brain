@@ -161,7 +161,9 @@ brain collects the sessions of four agents itself. A table here lets one more pr
 | `name` | required | The agent name a push carries, and its folder under `raw/`. Lower case letters, digits, `-` and `_`. A name brain uses itself, such as `claude`, is an error |
 | `scope` | required | The scope of every session it pushes |
 
-The server sets `type: session`, the scope and the agent in the pushed text, so the program cannot choose another scope. Such a session is redacted and indexed like any other, and it is never distilled into learnings or a handoff. A push under a name that is not listed gets 400.
+The server writes the whole frontmatter of such a session: name, title (the first heading of the text), `type: session`, the configured scope, the agent and the start time. Frontmatter the program sends is dropped, and the index takes the scope of the agent's folder from this table, so the program cannot choose another scope. The text is redacted and indexed like any other session, and it is never distilled into learnings or a handoff.
+
+The program sends each session whole: a push with `append` gets 400, and so does a push under a name that is not listed.
 
 ### `[extract]`
 

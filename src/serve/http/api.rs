@@ -486,6 +486,11 @@ pub(super) async fn queue_distill(
     let queued = spawn_blocking(move || {
         let access = authed(&state, &token)?;
         collect_access(&access)?;
+        // Nothing is queued for a configured agent, whose sessions are never distilled
+        if state.config.session_agent(&req.agent).is_some() {
+            return Ok(false);
+        }
+
         state
             .distill
             .push_if_new(&state.writer, &req.agent, &req.id)
