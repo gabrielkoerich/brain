@@ -398,6 +398,7 @@ impl Brain {
         self.run(&parts, move |config, writer, caller| {
             let limit = args.limit.unwrap_or(10).clamp(1, SEARCH_MAX);
             let filters = Filters {
+                hide_agents: Vec::new(),
                 scope: args.scope,
                 project: args.project,
                 source: args.source,

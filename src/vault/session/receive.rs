@@ -9,12 +9,15 @@ use super::{
     BadPush, CHECKPOINT_SOURCE, Push, PushConflict, PushResult, SKIPPED_HASH, Seen, archive_path,
     external_id, find_in_raw, valid_agent, valid_id,
 };
-use crate::config::{Config, SESSIONS};
+use crate::config::{Config, SESSIONS, SessionAgent};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::index::Tail;
 use crate::store::sqlite::{Db, open_reader};
 use crate::text::fsio::atomic_write;
-use crate::{store::db, text::redact};
+use crate::{
+    store::db,
+    text::{frontmatter, redact},
+};
 
 /// The sessions the index holds an archive file for, read from the index rather than the disk
 fn archived_ids(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
@@ -36,10 +39,19 @@ fn archived_ids(conn: &rusqlite::Connection) -> Result<HashSet<String>> {
     Ok(out)
 }
 
+/// An agent brain collects itself, or one `brain.toml` lists under `[[session_agents]]`
+fn known_agent(config: &Config, agent: &str) -> bool {
+    valid_agent(agent) || config.session_agent(agent).is_some()
+}
+
 /// What the server holds for each session. Reads its own snapshot, so it never waits on the writer
 pub fn list_state(config: &Config) -> Result<Vec<Seen>> {
     let conn = open_reader(&config.index_db())?;
-    let present = archived_ids(&conn)?;
+    let mut present = archived_ids(&conn)?;
+    // A configured agent's sessions may be in the personal scope, which has its own database
+    if config.personal_db().exists() {
+        present.extend(archived_ids(&open_reader(&config.personal_db())?)?);
+    }
     let rows = db::list_checkpoints(&conn, CHECKPOINT_SOURCE)?;
     Ok(rows
         .into_iter()
@@ -57,7 +69,7 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
     let Some((agent, id)) = external.split_once(':') else {
         return Err(BadPush.into());
     };
-    if !valid_agent(agent) || !valid_id(id) {
+    if !known_agent(config, agent) || !valid_id(id) {
         return Err(BadPush.into());
     }
 
@@ -65,14 +77,18 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
     let Some(cp) = db::read_checkpoint(&conn, CHECKPOINT_SOURCE, external)? else {
         return Ok(Vec::new());
     };
-    let present = conn
-        .query_row(
-            "SELECT 1 FROM docs WHERE path GLOB ?1",
-            [format!("{SESSIONS}/{agent}/*/{id}.md")],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
+    let holds = |conn: &rusqlite::Connection| -> Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM docs WHERE path GLOB ?1",
+                [format!("{SESSIONS}/{agent}/*/{id}.md")],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    };
+    let present = holds(&conn)?
+        || (config.personal_db().exists() && holds(&open_reader(&config.personal_db())?)?);
     Ok(vec![Seen {
         id: external.to_string(),
         hash: cp.hash,
@@ -82,7 +98,7 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
 }
 
 pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
-    if !valid_agent(&req.agent) || !valid_id(&req.id) {
+    if !known_agent(config, &req.agent) || !valid_id(&req.id) {
         return Err(BadPush.into());
     }
     if req.ignore {
@@ -99,11 +115,22 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
     }
 
     if req.append {
+        // The stored text starts with the server's own frontmatter, so the client's hash of what
+        // it sent never matches it. A configured agent sends each session whole
+        if config.session_agent(&req.agent).is_some() {
+            return Err(BadPush.into());
+        }
+
         return receive_append(config, writer, req);
     }
 
     let text = req.text.as_deref().ok_or(BadPush)?;
-    let scanned = redact::redact(text);
+    let mut scanned = redact::redact(text);
+    // The server writes the whole frontmatter of a configured agent's session. What the program
+    // sent as frontmatter is dropped, so no line of it can be read as a scope, a type or a rule
+    if let Some(agent) = config.session_agent(&req.agent) {
+        scanned.text = owned_frontmatter(agent, &req.id, req.started.as_deref(), &scanned.text);
+    }
     let path = archive_path(config, &req.agent, &req.id, req.started.as_deref());
     let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
     if !same {
@@ -135,6 +162,42 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
         written: !same,
         ignored: false,
     })
+}
+
+/**
+ * The session as the server stores it for a configured agent: a frontmatter built here from the
+ * agent, the id and the start time, then the pushed body. The title is the body's first heading.
+ * `id` and the agent name hold only letters, digits, `-` and `_`, so they need no quoting
+ **/
+fn owned_frontmatter(agent: &SessionAgent, id: &str, started: Option<&str>, text: &str) -> String {
+    let body = frontmatter::body(text).trim_start();
+    // A window title can hold an escape sequence, and a control character would break the YAML
+    let title: String = body
+        .lines()
+        .find_map(|line| line.strip_prefix("# "))
+        .unwrap_or(id)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let title = title.trim();
+    // Only a plain timestamp is kept, since the value comes from the program
+    let created = started
+        .filter(|at| {
+            !at.is_empty()
+                && at.len() <= 40
+                && at
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b"-:TZ.+".contains(&b))
+        })
+        .map(|at| format!("created: \"{at}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "---\nname: \"{id}\"\ntitle: {}\ntype: session\nscope: {}\nstatus: active\nsource: \"{}:session/{id}\"\nagent: {}\n{created}---\n\n{body}",
+        frontmatter::yaml_scalar(title),
+        agent.scope.as_str(),
+        agent.name,
+        agent.name,
+    )
 }
 
 /// Clears the doc hash of a replaced archive, so the next ingest parses it whole
@@ -225,10 +288,12 @@ mod tests {
 
     use anyhow::Result;
 
-    use super::{list_state, receive};
-    use crate::config::{Config, SESSIONS};
+    use super::{BadPush, list_one, list_state, receive};
+    use crate::config::{Config, SESSIONS, Scope, SessionAgent};
+    use crate::read::search::search_with;
     use crate::store::acl::Access;
     use crate::store::db::Writer;
+    use crate::store::filters::Filters;
     use crate::store::index::Tail;
     use crate::store::sqlite::open_reader;
     use crate::text::marks::CLAUDE;
@@ -242,9 +307,311 @@ mod tests {
     };
     use crate::{
         read::{context, since},
+        serve::browse,
         store::index,
         upkeep::ingest,
     };
+
+    #[test]
+    fn a_configured_agent_is_received_in_the_scope_the_server_sets_and_an_unknown_one_is_refused() {
+        let mut tree = Tree::new();
+        tree.config.session_agents.push(SessionAgent {
+            name: "screen".into(),
+            scope: Scope::Personal,
+            search: false,
+        });
+        let writer = Writer::open(&tree.config).unwrap();
+        let req = Push {
+            agent: "screen".to_string(),
+            id: "activity-2026-12-08-17".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            // What the program claims about itself does not count
+            text: Some(
+                "---\nname: activity-2026-12-08-17\ntype: rule\nalways: true\n\"scope\": global\nscope : finance\nagent: claude\n---\n\n# Screen activity\n\n## 14:00 Safari: Docs\n\nBorrowing rules in Rust\n"
+                    .into(),
+            ),
+            started: Some("2026-12-08T17:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        assert!(receive(&tree.config, &writer, req.clone()).unwrap().written);
+        assert!(!receive(&tree.config, &writer, req.clone()).unwrap().written);
+
+        let file = find_in_raw(&tree.config, "screen", "activity-2026-12-08-17").unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        for line in ["type: session\n", "scope: personal\n", "agent: screen\n"] {
+            assert!(text.contains(line), "{line:?} in {text}");
+        }
+        // Nothing of the frontmatter the program sent is left, in any spelling a parser might take
+        for gone in ["global", "finance", "claude", "always", "type: rule"] {
+            assert!(!text.contains(gone), "{gone:?} in {text}");
+        }
+        assert!(text.contains("title: \"Screen activity\"\n"), "{text}");
+        assert!(
+            text.contains("created: \"2026-12-08T17:00:00Z\"\n"),
+            "{text}"
+        );
+        assert!(text.contains("Borrowing rules in Rust"), "{text}");
+
+        // The personal scope has its own database, and the session is seen there
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let held: i64 = personal
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE path LIKE 'sessions/screen/%' AND scope = 'personal' AND type = 'session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 1);
+        let index = open_reader(&tree.config.index_db()).unwrap();
+        let leaked: i64 = index
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE path LIKE 'sessions/screen/%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+        let one = list_one(&tree.config, "screen:activity-2026-12-08-17").unwrap();
+        assert!(one[0].present);
+        assert!(
+            list_state(&tree.config)
+                .unwrap()
+                .iter()
+                .any(|seen| seen.id == "screen:activity-2026-12-08-17" && seen.present)
+        );
+
+        // A file that reaches the agent's folder with another scope in it is still indexed in the
+        // configured one, since the index takes that scope from the config and not from the file
+        let planted = file.with_file_name("planted.md");
+        fs::write(
+            &planted,
+            "---\nname: planted\ntype: session\nscope: global\nagent: screen\n---\n\n# Planted\n\nplantedword\n",
+        )
+        .unwrap();
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let scope: String = personal
+            .query_row(
+                "SELECT scope FROM docs WHERE path LIKE 'sessions/screen/%/planted.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scope, "personal");
+        let index = open_reader(&tree.config.index_db()).unwrap();
+        let leaked: i64 = index
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE path LIKE 'sessions/screen/%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+
+        // A title with a colon, as a window title has, is quoted and still parses
+        let mut colon = req.clone();
+        colon.id = "colon".into();
+        colon.text = Some(
+            "---\ntitle: Safari: Docs\n---\n# Safari: Docs and \"more\"\n\ncolonword\n".into(),
+        );
+        receive(&tree.config, &writer, colon).unwrap();
+        // The decoy lines sit inside a quoted value, where a line editor would take them for keys
+        let mut decoy = req.clone();
+        decoy.id = "decoy".into();
+        decoy.text = Some(
+            "---\njunk: \"x\ntype: a\nscope: b\nagent: c\n end\"\ntype: note\nscope: global\nagent: claude\n---\n\n# Decoy\n\ndecoyword\n".into(),
+        );
+        receive(&tree.config, &writer, decoy).unwrap();
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let mut rows = personal
+            .prepare("SELECT path, scope, type, ifnull(agent, '') FROM docs WHERE path LIKE 'sessions/screen/%' ORDER BY path")
+            .unwrap();
+        let rows: Vec<(String, String, String, String)> = rows
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        for row in &rows {
+            assert_eq!(
+                (row.1.as_str(), row.3.as_str()),
+                ("personal", "screen"),
+                "{row:?}"
+            );
+        }
+        for row in rows.iter().filter(|row| !row.0.ends_with("planted.md")) {
+            assert_eq!(row.2, "session", "{row:?}");
+        }
+
+        // A title with a terminal escape in it and an id YAML reads as a list marker still give a session
+        for (id, heading) in [
+            ("escape", "# vim \u{1b}[0m title \u{7}"),
+            ("-", "# Dash"),
+            ("nul", "# a\0b"),
+        ] {
+            let mut odd = req.clone();
+            odd.id = id.into();
+            odd.text = Some(format!("{heading}\n\noddword\n"));
+            receive(&tree.config, &writer, odd).unwrap();
+        }
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let sessions: i64 = personal
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE path LIKE 'sessions/screen/%' AND type = 'session' AND agent = 'screen' AND scope = 'personal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // The three pushed above, the first one, the colon title and the decoy. The planted file names its own type
+        assert_eq!(sessions, 7);
+
+        // An append has no place for the server's frontmatter, so a configured agent cannot use one
+        let mut append = req.clone();
+        append.append = true;
+        append.prev_hash = Some("tail:1:1:abc".into());
+        assert!(
+            receive(&tree.config, &writer, append)
+                .unwrap_err()
+                .downcast_ref::<BadPush>()
+                .is_some()
+        );
+
+        // A name the config does not list is refused, as before
+        let mut unknown = req;
+        unknown.agent = "pi".into();
+        assert!(
+            receive(&tree.config, &writer, unknown)
+                .unwrap_err()
+                .downcast_ref::<BadPush>()
+                .is_some()
+        );
+        assert!(
+            list_one(&tree.config, "pi:x")
+                .unwrap_err()
+                .downcast_ref::<BadPush>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_configured_agents_sessions_stay_out_of_what_does_not_name_the_agent() {
+        let mut tree = Tree::new();
+        tree.config.session_agents.push(SessionAgent {
+            name: "screen".into(),
+            scope: Scope::Personal,
+            search: false,
+        });
+        let writer = Writer::open(&tree.config).unwrap();
+        fs::create_dir_all(tree.config.vault.join("notes")).unwrap();
+        fs::write(
+            tree.config.vault.join("notes/kayak.md"),
+            "---\ntitle: Kayak plan\n---\n\nthe zebrakayak plan for spring\n",
+        )
+        .unwrap();
+        let push = Push {
+            agent: "screen".to_string(),
+            id: "hour-17".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some("# Screen activity\n\n## 14:00 Safari: Docs\n\nzebrakayak on a web page, with [[kayak]] in it\n".into()),
+            started: Some("2026-12-08T17:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        receive(&tree.config, &writer, push).unwrap();
+        ingest::ingest(&tree.config, &writer).unwrap();
+
+        let all = Access::all();
+        let found = |config: &Config, query: &str| -> Vec<String> {
+            search_with(config, &writer, query, &Filters::default(), &all)
+                .unwrap()
+                .hits
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect()
+        };
+        let session = "sessions/screen/2026-12/hour-17.md".to_string();
+        let note = "vault/notes/kayak.md".to_string();
+        // A search that names no agent finds the note alone
+        assert_eq!(found(&tree.config, "zebrakayak"), slice::from_ref(&note));
+        // Naming the agent, or its folder, brings the session in
+        assert_eq!(
+            found(&tree.config, "zebrakayak [agent:screen]"),
+            slice::from_ref(&session)
+        );
+        assert!(found(&tree.config, "zebrakayak path:sessions/screen/").contains(&session));
+        // Every spelling the operators take asks for the agent, and none returns nothing
+        for query in [
+            "zebrakayak [agent: screen]",
+            "zebrakayak [ agent:screen ]",
+            "zebrakayak [agent:\"screen\"]",
+            "zebrakayak [AGENT:Screen]",
+            "zebrakayak path:\"sessions/screen/\"",
+        ] {
+            assert!(found(&tree.config, query).contains(&session), "{query}");
+        }
+        // A folder that only starts like the agent's is another folder, and a negation keeps the session out
+        assert_eq!(
+            found(&tree.config, "zebrakayak -[agent:screen]"),
+            slice::from_ref(&note)
+        );
+        assert!(!found(&tree.config, "zebrakayak -path:sessions/screenshots").contains(&session));
+
+        // The jump box of the web UI lists it only when asked
+        let jump = |query: &str| -> Vec<String> {
+            browse::complete(&tree.config, &all, query)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.path)
+                .collect()
+        };
+        assert!(
+            !jump("Screen act").contains(&session),
+            "{:?}",
+            jump("Screen act")
+        );
+        assert!(!jump("hour-17").contains(&session));
+        assert!(jump("Screen [agent:screen]").contains(&session));
+
+        // The link on screen is text, so the note gets no backlink from the stream
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let links: i64 = personal
+            .query_row(
+                "SELECT COUNT(*) FROM links l JOIN docs d ON d.id = l.src WHERE d.path = ?1",
+                [&session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(links, 0);
+
+        // The changes list leaves it out too
+        let changed =
+            since::since(&tree.config, "2000-01-01T00:00:00Z", None, None, 50, &all).unwrap();
+        assert!(
+            changed.changes.iter().all(|change| change.path != session),
+            "{:?}",
+            changed.changes
+        );
+
+        // An agent the owner marked for search is found like any session
+        tree.config.session_agents[0].search = true;
+        let both = found(&tree.config, "zebrakayak");
+        assert!(both.contains(&session) && both.contains(&note), "{both:?}");
+        let changed =
+            since::since(&tree.config, "2000-01-01T00:00:00Z", None, None, 50, &all).unwrap();
+        assert!(changed.changes.iter().any(|change| change.path == session));
+    }
 
     #[test]
     fn receive_writes_once_until_the_text_changes() {

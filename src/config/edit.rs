@@ -35,6 +35,7 @@ impl NewSource {
             url_template: self.url_template.clone(),
             read_only: true,
             ui_writable: self.ui_writable,
+            forced_scopes: Vec::new(),
         }
     }
 

@@ -7,9 +7,10 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::config::{self, Config};
 use crate::read::context::{Recent, check_project, note_body, recent_sessions};
-use crate::read::search::{Hit, Note};
+use crate::read::search::{Hit, Note, hidden_agents};
 use crate::read::since::{Change, recent};
 use crate::store::acl::Access;
+use crate::store::filters::hide_sql;
 use crate::store::sqlite::{Db, open_granted};
 use crate::text::operators::DocFilter;
 use crate::text::props::{PropType, Schema};
@@ -513,8 +514,14 @@ pub(crate) fn complete(config: &Config, access: &Access, query: &str) -> Result<
 
     let conns = open_granted(config, access)?;
     let (grant, grant_args) = access.sql();
-    let grant = format!("{grant}{}", doc.clauses);
-    let grant_args: Vec<String> = grant_args.into_iter().chain(doc.args).collect();
+    // A configured agent's stream is no note to jump to, unless the query names the agent
+    let (hide, hide_args) = hide_sql(&hidden_agents(config, &parsed));
+    let grant = format!("{grant}{}{hide}", doc.clauses);
+    let grant_args: Vec<String> = grant_args
+        .into_iter()
+        .chain(doc.args)
+        .chain(hide_args)
+        .collect();
     let like = format!("%{}%", like_escape(query));
     let prefix = format!("{}%", like_escape(query));
     let titles = tree::renumber(

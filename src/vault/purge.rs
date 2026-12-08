@@ -277,7 +277,7 @@ fn resolve(
     let path = file_doc_path(config, Path::new(target)).unwrap_or_else(|| target.to_string());
     let mut found = by_path(index, personal, &path)?;
     if found.is_empty() {
-        found = by_session(index, target)?;
+        found = by_session(index, personal, target)?;
     }
     match found.as_slice() {
         [] => Err(DocMissing(target.to_string()).into()),
@@ -323,7 +323,7 @@ fn by_path(index: &Connection, personal: &Connection, path: &str) -> Result<Vec<
 }
 
 /// A session by its id, or by `agent:id` as the collector names it
-fn by_session(index: &Connection, target: &str) -> Result<Vec<(Db, i64)>> {
+fn by_session(index: &Connection, personal: &Connection, target: &str) -> Result<Vec<(Db, i64)>> {
     let (agent, id) = target.split_once(':').unwrap_or(("*", target));
     let plain = |part: &str| {
         !part.is_empty()
@@ -336,11 +336,14 @@ fn by_session(index: &Connection, target: &str) -> Result<Vec<(Db, i64)>> {
         return Ok(Vec::new());
     }
 
-    let mut stmt = index.prepare("SELECT id FROM docs WHERE path GLOB ?1 ORDER BY id")?;
-    let rows = stmt.query_map([format!("{SESSIONS}/{agent}/*/{id}.md")], |row| row.get(0))?;
     let mut out = Vec::new();
-    for id in rows {
-        out.push((Db::Index, id?));
+    // A configured agent's sessions may be in the personal scope, which has its own database
+    for (db, conn) in [(Db::Index, index), (Db::Personal, personal)] {
+        let mut stmt = conn.prepare("SELECT id FROM docs WHERE path GLOB ?1 ORDER BY id")?;
+        let rows = stmt.query_map([format!("{SESSIONS}/{agent}/*/{id}.md")], |row| row.get(0))?;
+        for id in rows {
+            out.push((db, id?));
+        }
     }
     Ok(out)
 }
