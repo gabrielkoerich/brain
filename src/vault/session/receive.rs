@@ -171,10 +171,15 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
  **/
 fn owned_frontmatter(agent: &SessionAgent, id: &str, started: Option<&str>, text: &str) -> String {
     let body = frontmatter::body(text).trim_start();
-    let title = body
+    // A window title can hold an escape sequence, and a control character would break the YAML
+    let title: String = body
         .lines()
         .find_map(|line| line.strip_prefix("# "))
-        .map_or(id, str::trim);
+        .unwrap_or(id)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let title = title.trim();
     // Only a plain timestamp is kept, since the value comes from the program
     let created = started
         .filter(|at| {
@@ -187,7 +192,7 @@ fn owned_frontmatter(agent: &SessionAgent, id: &str, started: Option<&str>, text
         .map(|at| format!("created: \"{at}\"\n"))
         .unwrap_or_default();
     format!(
-        "---\nname: {id}\ntitle: {}\ntype: session\nscope: {}\nstatus: active\nsource: \"{}:session/{id}\"\nagent: {}\n{created}---\n\n{body}",
+        "---\nname: \"{id}\"\ntitle: {}\ntype: session\nscope: {}\nstatus: active\nsource: \"{}:session/{id}\"\nagent: {}\n{created}---\n\n{body}",
         frontmatter::yaml_scalar(title),
         agent.scope.as_str(),
         agent.name,
@@ -441,6 +446,29 @@ mod tests {
         for row in rows.iter().filter(|row| !row.0.ends_with("planted.md")) {
             assert_eq!(row.2, "session", "{row:?}");
         }
+
+        // A title with a terminal escape in it and an id YAML reads as a list marker still give a session
+        for (id, heading) in [
+            ("escape", "# vim \u{1b}[0m title \u{7}"),
+            ("-", "# Dash"),
+            ("nul", "# a\0b"),
+        ] {
+            let mut odd = req.clone();
+            odd.id = id.into();
+            odd.text = Some(format!("{heading}\n\noddword\n"));
+            receive(&tree.config, &writer, odd).unwrap();
+        }
+        ingest::ingest(&tree.config, &writer).unwrap();
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let sessions: i64 = personal
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE path LIKE 'sessions/screen/%' AND type = 'session' AND agent = 'screen' AND scope = 'personal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // The three pushed above, the first one, the colon title and the decoy. The planted file names its own type
+        assert_eq!(sessions, 7);
 
         // An append has no place for the server's frontmatter, so a configured agent cannot use one
         let mut append = req.clone();

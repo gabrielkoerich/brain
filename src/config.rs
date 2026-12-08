@@ -1287,6 +1287,26 @@ sources = []
             )));
             assert!(message.contains(why), "{name}: {message}");
         }
+        // A sessions source the owner wrote out gets the same forced scopes as the built-in one
+        let own = with(
+            "[[sources]]\nname = \"sessions\"\npath = \"/srv/data/brain/raw\"\nglob = \"**/*.md\"\nscope = \"project\"\nread_only = true\n\n[[session_agents]]\nname = \"screen\"\nscope = \"personal\"",
+        );
+        let own = parse(&own).unwrap();
+        for source in [own.source(SESSIONS).unwrap().clone(), cfg.sessions_source()] {
+            assert_eq!(
+                source.forced_scope(source.path.join("screen/2026-12/a.md")),
+                Some(Scope::Personal)
+            );
+            assert_eq!(
+                source.forced_scope(source.path.join("claude/2026-12/a.md")),
+                None
+            );
+            assert_eq!(
+                source.forced_scope(source.path.join("screenshots/a.md")),
+                None
+            );
+        }
+
         let twice = "[[session_agents]]\nname = \"screen\"\nscope = \"personal\"\n[[session_agents]]\nname = \"screen\"\nscope = \"global\"";
         assert!(err(&with(twice)).contains("duplicate session agent screen"));
         assert!(err(&with("[[session_agents]]\nname = \"screen\"")).contains("scope"));
