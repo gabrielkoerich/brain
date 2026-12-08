@@ -862,6 +862,7 @@ final class ActivityTests: XCTestCase {
         Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
         Authorization: Bearer opaquetoken1234
         Authorization: Basic dXNlcjpwYXNzd29yZA==
+        Authorization: Bearer\u{00A0}nbsptoken5678
         token=bearer.abcdefgh
         password: basic-pass-9
         secret = Bearer
@@ -874,7 +875,7 @@ final class ActivityTests: XCTestCase {
         a normal line about the password policy
         """
         let (clean, found) = Redactor.redact(text)
-        for secret in ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9", "hunter2hunter2", "minhasenha123", "AKIAIOSFODNN7EXAMPLE", "sk-ant-api03", "3f786850e387550fdab836ed7e6dc881de23001b", "opaquetoken1234", "dXNlcjpwYXNzd29yZA==", "bearer.abcdefgh", "basic-pass-9"] {
+        for secret in ["ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9", "hunter2hunter2", "minhasenha123", "AKIAIOSFODNN7EXAMPLE", "sk-ant-api03", "3f786850e387550fdab836ed7e6dc881de23001b", "opaquetoken1234", "dXNlcjpwYXNzd29yZA==", "bearer.abcdefgh", "basic-pass-9", "nbsptoken5678"] {
             XCTAssertFalse(clean.contains(secret), secret)
         }
         XCTAssertGreaterThanOrEqual(found, 7)
