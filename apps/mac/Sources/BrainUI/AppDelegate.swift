@@ -52,9 +52,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     /// Asks the sink how it is and sends what waits. The login is read again each time, so a new `brain setup` is picked up
     private func refresh() async {
         do {
-            let sink = try settings.sink()
-            if let line = await courier.run(outbox: outbox, sink: sink) {
-                status = line
+            // The sink is read again for each round, so a round after a change of settings goes to the new one
+            while let round = await courier.run(outbox: outbox, sink: try settings.sink()) {
+                status = round.status
+                if !round.again {
+                    break
+                }
             }
         } catch {
             status = "brain: \(error)"
@@ -115,7 +118,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func togglePause() {
         settings.paused.toggle()
         try? settings.save(to: folder)
-        planJournal()
+        planAfresh()
     }
 
     // MARK: Journal
@@ -145,6 +148,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         timer.tolerance = 30
         RunLoop.main.add(timer, forMode: .common)
         journalTimer = timer
+    }
+
+    /// After the owner changed the schedules or resumed, only times from now on count. A time that
+    /// passed before the change would otherwise open its window on Save
+    private func planAfresh() {
+        UserDefaults.standard.set(Date(), forKey: Self.checkedKey)
+        planJournal()
     }
 
     @objc private func writeNow() {
@@ -185,6 +195,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             alert.runModal()
             return false
         }
+        // The owner wrote today's entry, so "In an hour" has nothing left to ask
+        laterTimer?.invalidate()
+        laterTimer = nil
         Task { await refresh() }
         return true
     }
@@ -200,7 +213,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
                 self.settings = changed
                 try? changed.save(to: self.folder)
-                self.planJournal()
+                self.planAfresh()
                 Task { await self.refresh() }
             }
             settingsWindow = window

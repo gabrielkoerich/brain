@@ -42,6 +42,18 @@ public struct FolderSink: Sink {
         self.calendar = calendar
     }
 
+    /// Whether the whole bullet is in the text. A longer entry that starts with the same line goes on with an indented line
+    static func holds(_ text: String, bullet: String) -> Bool {
+        var from = text.startIndex
+        while let found = text.range(of: bullet, range: from..<text.endIndex) {
+            if !text[found.upperBound...].hasPrefix("  ") {
+                return true
+            }
+            from = found.upperBound
+        }
+        return false
+    }
+
     private var exists: Bool {
         var isFolder: ObjCBool = false
         return FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder) && isFolder.boolValue
@@ -72,7 +84,7 @@ public struct FolderSink: Sink {
                 let body = entry.text.split(separator: "\n", omittingEmptySubsequences: false).joined(separator: "\(newline)  ")
                 let bullet = "- \(time) \(body)\(newline)"
                 // The file has no place for a key, so an entry sent again after a crash is known by its own text
-                if text.contains("\(newline)\(bullet)") {
+                if Self.holds(text, bullet: "\(newline)\(bullet)") {
                     return
                 }
                 if text.utf8.last != 10 {

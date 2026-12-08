@@ -191,6 +191,8 @@ final class ClientTests: XCTestCase {
             seen.append(await client.whoami())
         }
         XCTAssertEqual(seen, [.client("gb-mac"), .refused(401), .away, .away])
+        let broken = await BrainClient(login: login, transport: FakeTransport([Answer(status: 500)])).whoami()
+        XCTAssertEqual(broken, .away, "a failing server is not a refused login")
         XCTAssertEqual(transport.requests[0].url?.absoluteString, "https://brain.example.com/api/whoami")
 
         let lines = FakeTransport([Answer(status: 401), .fails(URLError(.timedOut))])
@@ -292,7 +294,10 @@ final class CourierTests: XCTestCase {
         async let three = courier.run(outbox: outbox, sink: sink)
         let lines = await [one, two, three]
         // One call did the work and the others left it to that call
-        XCTAssertEqual(lines.compactMap { $0 }, ["slow"])
+        XCTAssertEqual(lines.compactMap { $0?.status }, ["slow"])
+        XCTAssertEqual(lines.compactMap { $0?.again }, [true], "the calls that were turned away ask for one more round")
+        let quiet = await courier.run(outbox: outbox, sink: sink)
+        XCTAssertEqual(quiet?.again, false)
         let delivered = await sink.delivered
         XCTAssertEqual(delivered.sorted(), ["a", "b"])
         XCTAssertEqual(outbox.pending(), [])
@@ -339,6 +344,18 @@ final class SinkTests: XCTestCase {
         XCTAssertEqual(again, .stored)
         let text = try String(contentsOf: file, encoding: .utf8)
         XCTAssertEqual(text, "# Day\r\n\r\nkept by hand\r\n\r\n- 22:30 one\r\n  two\r\n")
+    }
+
+    func testAShortEntryIsStillWrittenAfterALongerOneThatStartsTheSame() async throws {
+        let folder = tempFolder()
+        let sink = FolderSink(folder: folder, calendar: calendar)
+        let at = Date(timeIntervalSince1970: 1_796_693_400)
+        _ = await sink.deliver(Entry(key: "a", text: "ok\nmore", created: at))
+        _ = await sink.deliver(Entry(key: "b", text: "ok", created: at))
+        _ = await sink.deliver(Entry(key: "b", text: "ok", created: at))
+        let file = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)[0]
+        let text = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(text.hasSuffix("\n- 22:30 ok\n  more\n\n- 22:30 ok\n"), text)
     }
 
     func testAMissingFolderKeepsTheEntryAndMakesNoFolder() async {

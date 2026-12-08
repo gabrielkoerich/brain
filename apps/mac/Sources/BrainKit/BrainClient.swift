@@ -9,13 +9,14 @@ public protocol Transport: Sendable {
  * Sends a request and returns a redirect as it is. Following one would turn the POST into a GET
  * without its body, and the page it lands on would answer 200 for an entry that never reached brain
  **/
-public final class URLSessionTransport: Transport {
-    private let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+public struct URLSessionTransport: Transport {
+    // One session for the life of the app. A session lives until it is invalidated, so one per client would leak
+    private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
 
     public init() {}
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -84,8 +85,9 @@ public struct BrainClient: Sendable {
               response.value(forHTTPHeaderField: Self.brainHeader) != nil else {
             return .away
         }
+        // Only these two are about the login. A 500 of brain is a server in trouble
         guard response.statusCode == 200 else {
-            return .refused(response.statusCode)
+            return [401, 403].contains(response.statusCode) ? .refused(response.statusCode) : .away
         }
         let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         return .client(body?["client"] as? String ?? "unknown")
