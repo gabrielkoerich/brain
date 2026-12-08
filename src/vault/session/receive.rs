@@ -307,6 +307,7 @@ mod tests {
     };
     use crate::{
         read::{context, since},
+        serve::browse,
         store::index,
         upkeep::ingest,
     };
@@ -522,9 +523,7 @@ mod tests {
             hash: "h1".to_string(),
             mtime: 1,
             ignore: false,
-            text: Some(
-                "# Screen activity\n\n## 14:00 Safari: Docs\n\nzebrakayak on a web page\n".into(),
-            ),
+            text: Some("# Screen activity\n\n## 14:00 Safari: Docs\n\nzebrakayak on a web page, with [[kayak]] in it\n".into()),
             started: Some("2026-12-08T17:00:00Z".into()),
             rules: Vec::new(),
             append: false,
@@ -552,6 +551,50 @@ mod tests {
             slice::from_ref(&session)
         );
         assert!(found(&tree.config, "zebrakayak path:sessions/screen/").contains(&session));
+        // Every spelling the operators take asks for the agent, and none returns nothing
+        for query in [
+            "zebrakayak [agent: screen]",
+            "zebrakayak [ agent:screen ]",
+            "zebrakayak [agent:\"screen\"]",
+            "zebrakayak [AGENT:Screen]",
+            "zebrakayak path:\"sessions/screen/\"",
+        ] {
+            assert!(found(&tree.config, query).contains(&session), "{query}");
+        }
+        // A folder that only starts like the agent's is another folder, and a negation keeps the session out
+        assert_eq!(
+            found(&tree.config, "zebrakayak -[agent:screen]"),
+            slice::from_ref(&note)
+        );
+        assert!(!found(&tree.config, "zebrakayak -path:sessions/screenshots").contains(&session));
+
+        // The jump box of the web UI lists it only when asked
+        let jump = |query: &str| -> Vec<String> {
+            browse::complete(&tree.config, &all, query)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.path)
+                .collect()
+        };
+        assert!(
+            !jump("Screen act").contains(&session),
+            "{:?}",
+            jump("Screen act")
+        );
+        assert!(!jump("hour-17").contains(&session));
+        assert!(jump("Screen [agent:screen]").contains(&session));
+
+        // The link on screen is text, so the note gets no backlink from the stream
+        let personal = open_reader(&tree.config.personal_db()).unwrap();
+        let links: i64 = personal
+            .query_row(
+                "SELECT COUNT(*) FROM links l JOIN docs d ON d.id = l.src WHERE d.path = ?1",
+                [&session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(links, 0);
+
         // The changes list leaves it out too
         let changed =
             since::since(&tree.config, "2000-01-01T00:00:00Z", None, None, 50, &all).unwrap();

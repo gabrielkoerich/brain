@@ -166,7 +166,9 @@ The server writes the whole frontmatter of such a session: name, title (the firs
 
 The program sends each session whole: a push with `append` gets 400, and so does a push under a name that is not listed.
 
-With `search` off, the agent's sessions stay out of search, of a note's similar list and of the changes list. A query brings them in by naming the agent: `[agent:screen]`, or `path:sessions/screen/`. A config with no such agent adds nothing to a search's SQL.
+With `search` off, the agent's sessions stay out of search, of the jump box in the web UI, of a note's similar list and of the changes list. A query brings them in by naming the agent: `[agent:screen]`, or `path:sessions/screen/`. A config with no such agent adds nothing to a search's SQL.
+
+A wiki link in such a session is kept as text and makes no link, so a note that was on screen gets no backlink from it.
 
 ### `[extract]`
 

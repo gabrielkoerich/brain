@@ -555,7 +555,13 @@ pub(crate) fn prepare(
             Tasks::scan(text, &parsed.tags)
         },
         meta: meta::meta_of(&parsed),
-        links: parsed.links,
+        // A link in a stream a program pushed is text that was on screen. As a real link it would
+        // list the stream as a backlink of every note it shows
+        links: if source.forced_scope(file).is_some() {
+            Vec::new()
+        } else {
+            parsed.links
+        },
         redacted: scanned.rules,
     }
 }

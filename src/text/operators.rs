@@ -288,6 +288,23 @@ impl Parsed {
         }) && self.groups.iter().all(|group| group.len() == 1)
     }
 
+    /**
+     * True when the query asks for a session agent by name: a property operator on `agent` with
+     * that value, or a `path:` inside the agent's folder of the sessions source. A negated operator
+     * counts too, since it then keeps the agent's docs out by itself
+     **/
+    pub fn names_agent(&self, name: &str) -> bool {
+        let folder = format!("sessions/{name}");
+        self.groups.iter().flatten().any(|item| match &item.atom {
+            Atom::Prop { key, value } => key == "agent" && value.as_deref() == Some(name),
+            Atom::Path(path) => {
+                let path = path.trim_matches(|c| c == '"' || c == '(' || c == ')');
+                path == folder || path.starts_with(&format!("{folder}/"))
+            }
+            _ => false,
+        })
+    }
+
     /// True when the query holds an operator or a negation, so it can run with no word
     pub fn narrows(&self) -> bool {
         self.groups
