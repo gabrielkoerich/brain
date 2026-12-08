@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::slice;
 
 #[cfg(test)]
 use anyhow::bail;
@@ -11,15 +12,18 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
-use crate::clock::{minute_utc, stamp_secs};
+use crate::clock::{format_utc, minute_utc, stamp_secs};
 use crate::config::Config;
 use crate::read::search::{Note, get_with};
 use crate::store::acl::{Access, AclDeny};
+use crate::store::catalog::{is_external, join_rel, percent_decode, stem};
 use crate::store::db::Writer;
 use crate::store::errors::{BadQuery, check_slug};
 use crate::store::filters::source_prefix;
 use crate::store::sqlite::{Db, WriterBusy, open_granted};
+use crate::text::chunk::count_tokens;
 use crate::text::frontmatter::split_raw;
+use crate::text::links::extract_links;
 use crate::text::marks::{self, cut_note, last_turns, one_line, strip_marks};
 
 pub const CONTEXT_LINE_CAP: usize = 200;
@@ -68,6 +72,7 @@ struct DocRow {
     name: Option<String>,
     doc_type: String,
     scope: String,
+    updated: Option<String>,
 }
 
 /// `session` is the session that is starting, which Recent sessions leaves out
@@ -102,15 +107,18 @@ pub fn context_text(
         &mut out,
         section("Always", &note_blocks(config, &always, None)?),
     );
-    append_capped(
-        &mut out,
-        section(
-            "Profile",
-            &note_blocks(config, &profile, Some(PROFILE_NOTE_CAP))?,
+    let (profile, memory) = match config.context.budget_tokens {
+        Some(budget) => budgeted(config, &conns, &grant, &profile, &memory, budget)?,
+        None => (
+            section(
+                "Profile",
+                &note_blocks(config, &profile, Some(PROFILE_NOTE_CAP))?,
+            ),
+            memory_section(config, &memory)?,
         ),
-        CONTEXT_LINE_CAP,
-    );
-    append_capped(&mut out, memory_section(config, &memory)?, CONTEXT_LINE_CAP);
+    };
+    append_capped(&mut out, profile, CONTEXT_LINE_CAP);
+    append_capped(&mut out, memory, CONTEXT_LINE_CAP);
     // A session starts without this section rather than without its context
     let recent = match project {
         Some(project) => {
@@ -206,6 +214,15 @@ fn summary_start(text: &str) -> &str {
             .trim();
     }
     text = text.strip_prefix("Summary:").map_or(text, str::trim_start);
+    // An opencode summary opens with a rule and a heading, which name no request
+    while let Some((first, rest)) = text.split_once('\n') {
+        let first = first.trim();
+        if !first.is_empty() && first != "---" && !first.starts_with('#') {
+            break;
+        }
+
+        text = rest.trim_start();
+    }
     let first = text.lines().next().unwrap_or("");
     let numbered = first
         .split_once(". ")
@@ -631,12 +648,25 @@ fn handoff_blocks(config: &Config, rows: &[DocRow]) -> Result<Vec<String>> {
 }
 
 fn docs_where(conns: &[(Db, Connection)], extra: &str, args: &[String]) -> Result<Vec<DocRow>> {
+    docs_in(conns, None, extra, args)
+}
+
+/// `docs_where` on the one database `only` names, or on all of them
+fn docs_in(
+    conns: &[(Db, Connection)],
+    only: Option<Db>,
+    extra: &str,
+    args: &[String],
+) -> Result<Vec<DocRow>> {
     let sql = format!(
-        "SELECT d.id, d.path, d.title, d.name, d.type, d.scope
+        "SELECT d.id, d.path, d.title, d.name, d.type, d.scope, d.updated
          FROM docs d WHERE {extra}"
     );
     let mut rows = Vec::new();
     for (db, conn) in conns {
+        if only.is_some_and(|only| only != *db) {
+            continue;
+        }
         let mut stmt = conn.prepare(&sql)?;
         let found = stmt.query_map(rusqlite::params_from_iter(args), |row| {
             Ok(DocRow {
@@ -646,6 +676,7 @@ fn docs_where(conns: &[(Db, Connection)], extra: &str, args: &[String]) -> Resul
                 name: row.get(3)?,
                 doc_type: row.get(4)?,
                 scope: row.get(5)?,
+                updated: row.get(6)?,
             })
         })?;
         for row in found {
@@ -707,6 +738,353 @@ fn memory_section(config: &Config, rows: &[DocRow]) -> Result<Vec<String>> {
         note_blocks(config, &picked, None)?
     };
     Ok(section("Memory", &body))
+}
+
+/// A profile note or a line of a memory index, which the budget prints whole, short or not at all
+struct Part {
+    full: Vec<String>,
+    /// None for a heading or a line that links no note, which always prints whole
+    entry: Option<Entry>,
+}
+
+struct Entry {
+    /// The title, the date and the id to `get`, on one line
+    short: String,
+    /// Seconds of the newest of the note's `updated` and its last use, 0 with neither
+    last: u64,
+}
+
+impl Part {
+    fn fixed(line: String) -> Self {
+        Self {
+            full: vec![line],
+            entry: None,
+        }
+    }
+
+    fn tokens(&self, mode: Shown) -> usize {
+        match (mode, &self.entry) {
+            (Shown::Full, _) => lines_tokens(&self.full),
+            (Shown::Short, Some(entry)) => count_tokens(&entry.short) + 1,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Full,
+    Short,
+    Left,
+}
+
+/// The tokens of `lines` with a newline after each, as the context joins them
+fn lines_tokens(lines: &[String]) -> usize {
+    lines.iter().map(|line| count_tokens(line) + 1).sum()
+}
+
+/// The newest of the note's `updated` and its last use in `uses`, in seconds
+fn last_touch(conns: &[(Db, Connection)], row: &DocRow) -> Result<u64> {
+    let mut last = row.updated.as_deref().and_then(stamp_secs).unwrap_or(0);
+    for (_, conn) in conns {
+        let used: Option<String> = conn.query_row(
+            "SELECT MAX(ts) FROM uses WHERE path = ?1",
+            [&row.path],
+            |row| row.get(0),
+        )?;
+        last = last.max(used.as_deref().and_then(stamp_secs).unwrap_or(0));
+    }
+    Ok(last)
+}
+
+fn entry_for(conns: &[(Db, Connection)], row: &DocRow, title: &str) -> Result<Entry> {
+    let last = last_touch(conns, row)?;
+    let short = if last == 0 {
+        format!("- {title} (`get {}`)", row.id)
+    } else {
+        format!("- {title} ({}, `get {}`)", &format_utc(last)[..10], row.id)
+    };
+    Ok(Entry { short, last })
+}
+
+/// The notes the index at `index` links to and the caller may read
+fn linked_docs(
+    conns: &[(Db, Connection)],
+    index: &DocRow,
+    grant: &(String, Vec<String>),
+) -> Result<Vec<DocRow>> {
+    let Some((db, id)) = index
+        .id
+        .split_once(':')
+        .and_then(|(db, id)| Some((Db::parse_name(db)?, id.parse::<i64>().ok()?)))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut dsts = Vec::new();
+    for (_, conn) in conns.iter().filter(|(at, _)| *at == db) {
+        let mut stmt = conn.prepare("SELECT dst FROM links WHERE src = ?1")?;
+        let found = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+        for dst in found {
+            dsts.push(dst?);
+        }
+    }
+    let sql = format!("d.id = ? AND d.status IN ('active', 'stale'){}", grant.0);
+    let mut rows = Vec::new();
+    for dst in dsts {
+        let Some((db, id)) = dst
+            .split_once(':')
+            .and_then(|(db, id)| Some((Db::parse_name(db)?, id.to_string())))
+        else {
+            continue;
+        };
+        let mut args = vec![id];
+        args.extend(grant.1.clone());
+        rows.extend(docs_in(conns, Some(db), &sql, &args)?);
+    }
+    Ok(rows)
+}
+
+/// The linked note a line of the index at `from` names first, among `docs`
+fn line_doc<'a>(from: &str, line: &str, docs: &'a [DocRow]) -> Option<&'a DocRow> {
+    extract_links(line).into_iter().find_map(|link| {
+        if is_external(&link.target) {
+            return None;
+        }
+        let target = percent_decode(link.target.split('#').next().unwrap_or_default());
+        let target = target.trim().trim_end_matches(".md");
+        if target.is_empty() {
+            return None;
+        }
+        let joined = join_rel(from, target);
+        docs.iter().find(|doc| {
+            let path = doc.path.trim_end_matches(".md");
+            joined.as_deref() == Some(path)
+                || path == target
+                || path.ends_with(&format!("/{target}"))
+                || stem(&doc.path) == target
+                || doc.name.as_deref() == Some(target)
+                || doc.title.eq_ignore_ascii_case(target)
+        })
+    })
+}
+
+fn memory_parts(
+    config: &Config,
+    conns: &[(Db, Connection)],
+    grant: &(String, Vec<String>),
+    rows: &[DocRow],
+) -> Result<Vec<Part>> {
+    let indexes: Vec<_> = rows.iter().filter(|row| is_memory_index(row)).collect();
+    let mut parts = Vec::new();
+    if indexes.is_empty() {
+        for row in rows {
+            parts.push(Part {
+                full: vec![format!("- {}", row.title)],
+                entry: Some(entry_for(conns, row, &row.title)?),
+            });
+        }
+        return Ok(parts);
+    }
+    for index in indexes {
+        if !parts.is_empty() {
+            parts.push(Part::fixed(String::new()));
+        }
+        parts.push(Part::fixed(format!("## {}", index.title)));
+        let docs = linked_docs(conns, index, grant)?;
+        for line in note_body(config, &index.path)?.lines() {
+            let part = match line_doc(&index.path, line, &docs) {
+                Some(doc) => Part {
+                    full: vec![line.to_string()],
+                    entry: Some(entry_for(conns, doc, &one_line(&doc.title, TITLE_CAP))?),
+                },
+                None => Part::fixed(line.to_string()),
+            };
+            parts.push(part);
+        }
+    }
+    Ok(parts)
+}
+
+/**
+ * How each entry prints. When the short line of every entry fits beside the newest whole, the newest
+ * print whole as long as the short lines of the older ones still fit. Else the newest print whole
+ * while they fit, then the older ones short, then the rest are left out, each step keeping room for
+ * `trailer` tokens while an older entry is still to place
+ **/
+fn fit_budget(parts: &[&Part], room: usize, trailer: usize) -> Vec<Shown> {
+    let mut order: Vec<usize> = (0..parts.len())
+        .filter(|at| parts[*at].entry.is_some())
+        .collect();
+    order.sort_by_key(|at| Reverse(parts[*at].entry.as_ref().map_or(0, |entry| entry.last)));
+    let mut shown: Vec<Shown> = parts
+        .iter()
+        .map(|part| {
+            if part.entry.is_some() {
+                Shown::Left
+            } else {
+                Shown::Full
+            }
+        })
+        .collect();
+
+    let shorts: usize = order.iter().map(|at| parts[*at].tokens(Shown::Short)).sum();
+    if let Some(mut room) = room.checked_sub(shorts) {
+        let mut planned = shown.clone();
+        let mut whole = true;
+        for &at in &order {
+            let (full, short) = (
+                parts[at].tokens(Shown::Full),
+                parts[at].tokens(Shown::Short),
+            );
+            whole = whole && full.saturating_sub(short) <= room;
+            if whole {
+                room -= full.saturating_sub(short);
+                planned[at] = Shown::Full;
+            } else {
+                planned[at] = Shown::Short;
+            }
+        }
+        if order.first().is_none_or(|at| planned[*at] == Shown::Full) {
+            return planned;
+        }
+    }
+
+    let mut room = room;
+    let mut next = 0;
+    for mode in [Shown::Full, Shown::Short] {
+        while let Some(&at) = order.get(next) {
+            let reserve = if next + 1 < order.len() { trailer } else { 0 };
+            let cost = parts[at].tokens(mode);
+            if cost + reserve > room {
+                break;
+            }
+            room -= cost;
+            shown[at] = mode;
+            next += 1;
+        }
+    }
+    shown
+}
+
+fn left_out_line(count: usize, ids: &[String]) -> String {
+    let noun = if count == 1 {
+        "entry is"
+    } else {
+        "entries are"
+    };
+    if ids.is_empty() {
+        return format!("{count} older {noun} left out. `search` the project to find them.");
+    }
+    let calls: Vec<_> = ids.iter().map(|id| format!("`get {id}`")).collect();
+    format!(
+        "{count} older {noun} left out. Call {} to list them.",
+        calls.join(", ")
+    )
+}
+
+/**
+ * The Profile and Memory sections in `budget` tokens. The headings and the index lines that link
+ * no note count first, then the entries, newest first. See `fit_budget`
+ **/
+fn budgeted(
+    config: &Config,
+    conns: &[(Db, Connection)],
+    grant: &(String, Vec<String>),
+    profile: &[DocRow],
+    memory: &[DocRow],
+    budget: usize,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut profile_parts = Vec::new();
+    for row in profile {
+        profile_parts.push(Part {
+            full: note_blocks(config, slice::from_ref(row), Some(PROFILE_NOTE_CAP))?,
+            entry: Some(entry_for(conns, row, &one_line(&row.title, TITLE_CAP))?),
+        });
+    }
+    let memory_parts = memory_parts(config, conns, grant, memory)?;
+    let all: Vec<&Part> = profile_parts.iter().chain(&memory_parts).collect();
+
+    // Each section heading, and the blank line before the second
+    let headings = [
+        "# Profile".to_string(),
+        "# Memory".to_string(),
+        String::new(),
+    ];
+    let mut fixed = lines_tokens(&headings);
+    // The blank line between two profile notes
+    fixed += profile_parts.len();
+    fixed += all
+        .iter()
+        .filter(|part| part.entry.is_none())
+        .map(|part| lines_tokens(&part.full))
+        .sum::<usize>();
+    let index_ids: Vec<String> = memory
+        .iter()
+        .filter(|row| is_memory_index(row))
+        .map(|row| row.id.clone())
+        .collect();
+    let mut every_id = index_ids.clone();
+    every_id.extend(profile.iter().map(|row| row.id.clone()));
+    let trailer = count_tokens(&left_out_line(all.len(), &every_id)) + 2;
+    let shown = fit_budget(&all, budget.saturating_sub(fixed), trailer);
+    let (profile_shown, memory_shown) = shown.split_at(profile_parts.len());
+
+    let mut profile_body = Vec::new();
+    let mut after_full = false;
+    for (part, mode) in profile_parts.iter().zip(profile_shown) {
+        match mode {
+            Shown::Full => {
+                if !profile_body.is_empty() {
+                    profile_body.push(String::new());
+                }
+                profile_body.extend(part.full.iter().cloned());
+                after_full = true;
+            }
+            Shown::Short => {
+                if after_full {
+                    profile_body.push(String::new());
+                }
+                profile_body.extend(part.entry.as_ref().map(|entry| entry.short.clone()));
+                after_full = false;
+            }
+            Shown::Left => {}
+        }
+    }
+    let mut memory_body = Vec::new();
+    for (part, mode) in memory_parts.iter().zip(memory_shown) {
+        match mode {
+            Shown::Full => memory_body.extend(part.full.iter().cloned()),
+            Shown::Short => {
+                memory_body.extend(part.entry.as_ref().map(|entry| entry.short.clone()));
+            }
+            Shown::Left => {}
+        }
+    }
+
+    let left = shown.iter().filter(|mode| **mode == Shown::Left).count();
+    if left > 0 {
+        let mut ids = Vec::new();
+        if memory_shown.contains(&Shown::Left) {
+            // A memory folder with no index lists its notes by title, which `search` finds
+            ids.extend(index_ids);
+        }
+        for (row, mode) in profile.iter().zip(profile_shown) {
+            if *mode == Shown::Left {
+                ids.push(row.id.clone());
+            }
+        }
+        let body = if memory_parts.is_empty() {
+            &mut profile_body
+        } else {
+            &mut memory_body
+        };
+        body.push(String::new());
+        body.push(left_out_line(left, &ids));
+    }
+    Ok((
+        section("Profile", &profile_body),
+        section("Memory", &memory_body),
+    ))
 }
 
 fn section(name: &str, body: &[String]) -> Vec<String> {
@@ -1102,6 +1480,23 @@ mod tests {
         line.strip_prefix(POINTER)
             .and_then(|rest| rest.strip_suffix("` for the whole note."))
             .unwrap_or_else(|| panic!("odd pointer line {line}"))
+    }
+
+    #[test]
+    fn a_summary_starts_at_its_request_past_a_lead_in_a_rule_and_a_heading() {
+        assert_eq!(
+            summary_start(
+                "This session is being continued from a previous conversation.\n\nSummary:\n1. Primary Request and Intent: ship the report.\n\n2. Next"
+            ),
+            "ship the report."
+        );
+        for opencode in [
+            "---\n## Goal\n\nShip the weekly report.\n\n## Done\n\nNothing",
+            "## Goal\nShip the weekly report.\n\n## Done",
+        ] {
+            assert_eq!(summary_start(opencode), "Ship the weekly report.");
+        }
+        assert_eq!(summary_start("## Goal"), "## Goal");
     }
 
     #[test]
@@ -1727,6 +2122,210 @@ mod tests {
                 .map(|at| &whole[..at])
                 .map(str::trim_end),
             Some(ctx.text.as_str())
+        );
+    }
+
+    /// A shop with a profile, a memory index of six notes a day apart, an always-rule, a handoff and a session
+    fn budget_shop(dir: &Path, budget: Option<usize>) -> Config {
+        let mut config = config_at(dir);
+        config.context.budget_tokens = budget;
+        let vault = dir.join("vault");
+        write(
+            &vault.join("global/always-rule.md"),
+            "---\ntitle: Global rule\nscope: global\nalways: true\n---\n\nNever hard-wrap markdown.\n",
+        );
+        write(
+            &vault.join("global/profile.md"),
+            "---\ntitle: Profile\nname: profile\ntype: user\nscope: global\nupdated: 2026-01-01T00:00:00Z\n---\n\nAlice writes Rust and deploys on Fridays.\n",
+        );
+        let mut index = vec!["Shop memory, one line per note.".to_string(), String::new()];
+        for day in 1..=6 {
+            write(
+                &vault.join(format!("projects/shop/memory/m{day}.md")),
+                &format!(
+                    "---\ntitle: Memory {day}\nscope: project\nproject: shop\nupdated: 2026-11-0{day}T10:00:00Z\n---\n\nFact {day}.\n"
+                ),
+            );
+            index.push(format!(
+                "- [Memory {day}](m{day}.md): fact {day} holds while the proxy rolls back before the app, the cache warms, the queue drains, the workers restart one at a time and the health check turns green again"
+            ));
+        }
+        write(
+            &vault.join("projects/shop/memory/MEMORY.md"),
+            &format!(
+                "---\ntitle: Memory\nname: MEMORY\nscope: project\nproject: shop\n---\n\n{}\n",
+                index.join("\n")
+            ),
+        );
+        write(
+            &vault.join("projects/shop/handoff.md"),
+            "---\ntitle: Handoff\nname: handoff\ntype: handoff\nscope: project\nproject: shop\n---\n\nLeave the server running.\n",
+        );
+        session_doc(
+            dir,
+            "shop",
+            "s1",
+            "2026-11-18T10:00:00Z",
+            talk("ask s1", "reply s1"),
+        );
+        ingest::run(&config).unwrap();
+        config
+    }
+
+    fn doc_id(config: &Config, path: &str) -> String {
+        let id: i64 = open_reader(&config.index_db())
+            .unwrap()
+            .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        format!("index:{id}")
+    }
+
+    /// The text from `# Profile`, or `# Memory` when the profile is left out, to `# Handoff`
+    fn budgeted_part(text: &str) -> &str {
+        let start = text
+            .find("# Profile")
+            .or_else(|| text.find("# Memory"))
+            .unwrap_or_else(|| panic!("{text}"));
+        let end = text
+            .find("\n\n# Handoff")
+            .unwrap_or_else(|| panic!("{text}"));
+        &text[start..end]
+    }
+
+    #[test]
+    fn an_unset_budget_prints_the_context_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = budget_shop(dir.path(), None);
+        let text = context_text(&config, Some("shop"), None, None, &Access::all()).unwrap();
+        let lines: Vec<_> = (1..=6)
+            .map(|day| format!("- [Memory {day}](m{day}.md): fact {day} holds while the proxy rolls back before the app, the cache warms, the queue drains, the workers restart one at a time and the health check turns green again"))
+            .collect();
+        let want = format!(
+            "# Always\n## Global rule\nNever hard-wrap markdown.\n\n\
+             # Profile\n## Profile\nAlice writes Rust and deploys on Fridays.\n\n\
+             # Memory\n## Memory\nShop memory, one line per note.\n\n{}\n\n\
+             # Handoff\n## Handoff\nLeave the server running.\n\n",
+            lines.join("\n")
+        );
+        assert!(text.starts_with(&want), "{text}");
+        assert!(recent(&text).contains("ask s1"), "{text}");
+
+        // A budget that holds everything prints the same text
+        let roomy_dir = tempfile::tempdir().unwrap();
+        let roomy = budget_shop(roomy_dir.path(), Some(100_000));
+        let mut roomy_text =
+            context_text(&roomy, Some("shop"), None, None, &Access::all()).unwrap();
+        let mut text = text;
+        for text in [&mut text, &mut roomy_text] {
+            let at = text.find("# Recent sessions").unwrap();
+            text.truncate(at);
+        }
+        assert_eq!(roomy_text, text);
+    }
+
+    #[test]
+    fn a_small_budget_prints_the_newest_whole_and_the_older_short_with_their_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = 170;
+        let config = budget_shop(dir.path(), Some(budget));
+        let text = context_text(&config, Some("shop"), None, None, &Access::all()).unwrap();
+        let part = budgeted_part(&text);
+        assert!(
+            count_tokens(part) <= budget,
+            "{}: {part}",
+            count_tokens(part)
+        );
+
+        let id = |day: u32| doc_id(&config, &format!("vault/projects/shop/memory/m{day}.md"));
+        let index = doc_id(&config, "vault/projects/shop/memory/MEMORY.md");
+        let full = |day: u32| format!("- [Memory {day}](m{day}.md): fact {day} holds");
+        let short = |day: u32| format!("- Memory {day} (2026-11-0{day}, `get {}`)", id(day));
+        assert!(part.contains("Shop memory, one line per note."), "{part}");
+        assert!(part.contains(&full(6)), "{part}");
+        assert!(part.contains(&full(5)), "{part}");
+        assert!(part.contains(&short(4)), "{part}");
+        assert!(!part.contains(&full(4)), "{part}");
+        assert!(!part.contains("Memory 1"), "{part}");
+        assert!(!part.contains("Alice writes Rust"), "{part}");
+        let left = part.lines().last().unwrap();
+        let count = left
+            .split_once(' ')
+            .and_then(|(count, _)| count.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("{left}"));
+        assert!(count >= 2, "{part}");
+        assert!(left.contains(&format!("`get {index}`")), "{left}");
+        let profile = doc_id(&config, "vault/global/profile.md");
+        assert!(left.contains(&format!("`get {profile}`")), "{left}");
+        // The entries keep the index's order
+        assert!(part.find(&short(4)) < part.find(&full(5)), "{part}");
+
+        // A use makes an old note new again
+        let writer = Writer::open(&config).unwrap();
+        writer
+            .log_use("vault/projects/shop/memory/m1.md", "get")
+            .unwrap();
+        drop(writer);
+        let text = context_text(&config, Some("shop"), None, None, &Access::all()).unwrap();
+        let part = budgeted_part(&text);
+        assert!(part.contains(&full(1)), "{part}");
+        assert!(!part.contains(&full(5)), "{part}");
+    }
+
+    #[test]
+    fn a_budget_that_holds_every_short_line_keeps_every_entry_and_the_newest_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = 220;
+        let config = budget_shop(dir.path(), Some(budget));
+        let text = context_text(&config, Some("shop"), None, None, &Access::all()).unwrap();
+        let part = budgeted_part(&text);
+        assert!(
+            count_tokens(part) <= budget,
+            "{}: {part}",
+            count_tokens(part)
+        );
+        let profile = doc_id(&config, "vault/global/profile.md");
+        assert!(
+            part.starts_with(&format!(
+                "# Profile\n- Profile (2026-01-01, `get {profile}`)\n\n# Memory\n"
+            )),
+            "{part}"
+        );
+        for day in 1..=4 {
+            let id = doc_id(&config, &format!("vault/projects/shop/memory/m{day}.md"));
+            let short = format!("- Memory {day} (2026-11-0{day}, `get {id}`)");
+            assert!(part.contains(&short), "{part}");
+        }
+        for day in 5..=6 {
+            assert!(
+                part.contains(&format!("- [Memory {day}](m{day}.md)")),
+                "{part}"
+            );
+        }
+        assert!(!part.contains("left out"), "{part}");
+    }
+
+    #[test]
+    fn the_budget_leaves_always_rules_the_handoff_and_recent_sessions_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let unset = budget_shop(dir.path(), None);
+        let mut tight = unset.clone();
+        tight.context.budget_tokens = Some(10);
+        let whole = context_text(&unset, Some("shop"), None, None, &Access::all()).unwrap();
+        let cut = context_text(&tight, Some("shop"), None, None, &Access::all()).unwrap();
+        let always = |text: &str| {
+            let part = budgeted_part(text);
+            text[..text.find(part).unwrap()].to_string()
+        };
+        let tail = |text: &str| text[text.find("# Handoff").unwrap()..].to_string();
+        assert_eq!(always(&cut), always(&whole));
+        assert_eq!(tail(&cut), tail(&whole));
+        assert!(tail(&cut).contains("Leave the server running."), "{cut}");
+        assert!(recent(&cut).contains("ask s1"), "{cut}");
+        assert!(
+            budgeted_part(&cut).contains("7 older entries are left out."),
+            "{cut}"
         );
     }
 

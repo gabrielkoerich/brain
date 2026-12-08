@@ -26,7 +26,7 @@ One table per source. The example has the vault as a source and two more read-on
 |---|---|---|
 | `name` | required | A unique name, used in search filters and note ids |
 | `path` | required | The folder to index |
-| `glob` | required | The files to index, such as `**/*.md` |
+| `glob` | required | The files to index: `**/*.md` for every note, `*.md` for the top folder only, `<folder>/**` for every file in one folder, not only `.md`, or the path of one file |
 | `scope` | required | `global`, `project`, `personal` or `finance` |
 | `read_only` | required | `true` for a source brain must never write. Set `false` for the vault |
 | `ui_writable` | `false` | The owner may edit, create, rename and delete its notes from the web UI and with the owner token |
@@ -143,6 +143,14 @@ Which optional tool groups the MCP server lists. The core tools are always on. S
 | `code` | `code_map`, `code_where`, `code_refs`, `code_related`, which the bridge answers |
 
 A tool of a group that is off is not listed, and a call to it answers `tool not found`.
+
+### `[context]`
+
+What a session gets at its start. See [MCP](@/docs/mcp.md#the-start-context).
+
+| Key | Default | What it does |
+|---|---|---|
+| `budget_tokens` | unset | The tokens the profile notes and the entries of the memory index share. The newest entries print whole until the budget is spent, each older one prints as one short line, and one last line counts what does not fit. Always-rules, the handoff and recent sessions keep their own caps outside it. Unset prints the profile and the index whole. Commented out in the example |
 
 ### `[extract]`
 

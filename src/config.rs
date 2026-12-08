@@ -175,9 +175,21 @@ pub struct Config {
     pub server: Server,
     #[serde(default)]
     pub mcp: Mcp,
+    #[serde(default)]
+    pub context: SessionStart,
     /// Property types that win over the ones inferred from the notes
     #[serde(default)]
     pub properties: BTreeMap<String, PropType>,
+}
+
+/// The context a session starts with
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SessionStart {
+    /// The tokens the profile and the memory index share, newest whole and older as one line each.
+    /// Unset prints both as before
+    #[serde(default)]
+    pub budget_tokens: Option<usize>,
 }
 
 /// Which optional MCP tool groups the server lists, see `mcp::GROUPS`. The core tools are always on
