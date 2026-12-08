@@ -20,7 +20,7 @@ brain finds `brain.toml` from `--config`, then `BRAIN_CONFIG`, then `brain.toml`
 
 ### `[[sources]]`
 
-One table per source. The example has the vault as a source and two more read-only sources, commented out.
+One table per source. The example has the vault as a source and two more read-only sources, commented out. `brain source add <folder>` writes a table for you and `brain source remove <name>` takes one out, see [CLI](@/docs/cli.md#run-the-server). Both leave every other line and comment of the file as it is. Set `url_template` and `scope_rules` by hand.
 
 | Key | Default | What it does |
 |---|---|---|

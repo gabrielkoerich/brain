@@ -179,6 +179,28 @@ pub fn uninstall(home: &Path, activate: Activate) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+/// Starts the installed service again, so it reads `config`. False when no service runs that config
+pub fn restart(home: &Path, config: &Path, activate: Activate) -> Result<bool> {
+    let path = file(home);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let config = config.to_string_lossy();
+    if !text.contains(&xml(&config)) && !text.contains(config.as_ref()) {
+        return Ok(false);
+    }
+
+    if activate == Activate::Now {
+        if cfg!(target_os = "macos") {
+            load_agent(&path)?;
+        } else {
+            systemctl(&["restart", UNIT])?;
+        }
+    }
+
+    Ok(true)
+}
+
 fn systemctl(args: &[&str]) -> Result<()> {
     let status = Command::new("systemctl")
         .arg("--user")
@@ -218,6 +240,24 @@ mod tests {
         assert_eq!(config.sources.len(), 1);
         assert_eq!(config.sources[0].name, "vault");
         assert_eq!(config.sources[0].path, config.vault);
+    }
+
+    #[test]
+    fn restart_takes_only_the_service_that_runs_the_config() {
+        let home = tempfile::tempdir().unwrap();
+        let config = Path::new("/h/.config/brain/brain.toml");
+        assert!(!restart(home.path(), config, Activate::Skip).unwrap());
+
+        install(home.path(), &service(), Activate::Skip).unwrap();
+        assert!(restart(home.path(), config, Activate::Skip).unwrap());
+        assert!(
+            !restart(
+                home.path(),
+                Path::new("/elsewhere/brain.toml"),
+                Activate::Skip
+            )
+            .unwrap()
+        );
     }
 
     #[test]

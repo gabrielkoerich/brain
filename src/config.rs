@@ -1,3 +1,5 @@
+pub mod edit;
+
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 use std::fs;

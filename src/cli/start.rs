@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use brain::config;
-use brain::serve::http;
+use brain::config::{self, Config};
+use brain::serve::http::{self, LocalServer};
 use brain::serve::service::{self, Activate, Service};
 
 const READY_WAIT: Duration = Duration::from_secs(30);
@@ -55,19 +55,25 @@ pub(crate) fn start(config_path: &Path, listen: String) -> anyhow::Result<()> {
     let file = service::install(&home, &service, Activate::Now)?;
     println!("installed {}", file.display());
 
+    let local = wait_ready(&config, &home)?;
+    println!(
+        "brain runs at {}. Run `brain setup` to connect your agents",
+        local.url
+    );
+    Ok(())
+}
+
+/// Waits for the server of this config to answer, and names its log when it does not
+pub(crate) fn wait_ready(config: &Config, home: &Path) -> anyhow::Result<LocalServer> {
     let deadline = Instant::now() + READY_WAIT;
     while Instant::now() < deadline {
-        if let Some(local) = http::live_local_server(&config) {
-            println!(
-                "brain runs at {}. Run `brain setup` to connect your agents",
-                local.url
-            );
-            return Ok(());
+        if let Some(local) = http::live_local_server(config) {
+            return Ok(local);
         }
 
         thread::sleep(Duration::from_millis(500));
     }
-    let log = service::log(&home).map_or_else(
+    let log = service::log(home).map_or_else(
         || "journalctl --user -u brain".to_string(),
         |log| log.display().to_string(),
     );
@@ -83,7 +89,7 @@ pub(crate) fn stop() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn home() -> anyhow::Result<PathBuf> {
+pub(crate) fn home() -> anyhow::Result<PathBuf> {
     env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
