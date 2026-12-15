@@ -69,6 +69,10 @@ pub struct Filters {
     /// How many of the first hits show the turns around their best turn, see `detailed`
     #[serde(skip, default = "default_detailed")]
     pub detailed: usize,
+    /// Session agents whose docs are left out. The server fills it from `[[session_agents]]`, and a
+    /// request cannot set it
+    #[serde(skip)]
+    pub hide_agents: Vec<String>,
 }
 
 fn default_vector_wait() -> Duration {
@@ -111,8 +115,21 @@ impl Default for Filters {
             vector_wait: QUERY_VECTOR_WAIT,
             detailed: DETAILED_HITS,
             debug: Ask::default(),
+            hide_agents: Vec::new(),
         }
     }
+}
+
+/// `AND` the doc is of none of these agents. Empty for an empty list, so a config with no hidden agent adds no SQL
+pub(crate) fn hide_sql(agents: &[String]) -> (String, Vec<String>) {
+    if agents.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let marks = vec!["?"; agents.len()].join(", ");
+    (
+        format!(" AND ifnull(d.agent, '') NOT IN ({marks})"),
+        agents.to_vec(),
+    )
 }
 
 /// How long a search waits for its query vector once full-text is done, under the 150 ms budget of that stage
@@ -158,6 +175,10 @@ pub(crate) fn filter_sql(filters: &Filters, access: &Access) -> (String, Vec<Str
 
     clauses.push_str(&filters.ops.clauses);
     args.extend(filters.ops.args.iter().cloned());
+
+    let (hide, hidden) = hide_sql(&filters.hide_agents);
+    clauses.push_str(&hide);
+    args.extend(hidden);
 
     let (grant_sql, grant_args) = access.sql();
     clauses.push_str(&grant_sql);

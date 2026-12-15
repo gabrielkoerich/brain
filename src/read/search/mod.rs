@@ -291,6 +291,16 @@ pub fn search(config: &Config, query: &str, filters: &Filters) -> Result<SearchR
     search_with(config, &writer, query, filters, &Access::all())
 }
 
+/// The configured session agents this query leaves out: each one with `search` off that the
+/// query's operators do not name, see `Parsed::names_agent`
+pub(crate) fn hidden_agents(config: &Config, ops: &operators::Parsed) -> Vec<String> {
+    config
+        .hidden_agents()
+        .into_iter()
+        .filter(|name| !ops.names_agent(name))
+        .collect()
+}
+
 pub fn search_with(
     config: &Config,
     writer: &Writer,
@@ -318,6 +328,7 @@ pub fn search_with(
     };
     let filters = Filters {
         ops: ops.doc_filter(),
+        hide_agents: hidden_agents(config, &ops),
         ..filters.clone()
     };
     let loose = if ops.is_plain() {

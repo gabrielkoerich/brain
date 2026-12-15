@@ -615,6 +615,8 @@ fn similar_of(pool: &Pool<'_>, source: &Connection) -> Result<Vec<Similar>> {
             .prefix
             .map(|prefix| prefix.trim_end_matches('/').to_string()),
         limit: pool.limit,
+        // A note's similar list is a search nobody typed, so it names no agent
+        hide_agents: pool.config.hidden_agents(),
         ..Filters::default()
     };
     let chunks = chunk_rows(source, pool.doc_id)?;

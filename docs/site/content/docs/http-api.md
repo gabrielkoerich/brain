@@ -181,7 +181,7 @@ The CLI and the hooks call these under `/api`, and each is served under `/api/v1
 
 | Route | Called by |
 |---|---|
-| `GET` and `POST /api/sessions` | `brain collect` and `brain save`, to list and push sessions. Needs an `admin` grant |
+| `GET` and `POST /api/sessions` | `brain collect` and `brain save`, to list and push sessions, and a program listed under [`[[session_agents]]`](@/docs/configuration.md#session-agents). Needs an `admin` grant |
 | `POST /api/distill` | `brain save --session`, to ask for a distill. Needs an `admin` grant |
 | `POST /api/memory` | `brain save`, to land a Claude Code memory file |
 | `GET /api/session-activity` | The session hooks |

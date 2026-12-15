@@ -113,6 +113,7 @@ pub struct Outcome {
 impl Case {
     fn filters(&self) -> Filters {
         Filters {
+            hide_agents: Vec::new(),
             scope: self.scope.clone(),
             project: self.project.clone(),
             source: self.source.clone(),
