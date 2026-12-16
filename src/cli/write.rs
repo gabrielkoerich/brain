@@ -413,12 +413,13 @@ fn launchd() -> Launchd {
 
 pub(crate) fn print_collect(stats: Stats) {
     eprintln!(
-        "{} collect: {} sessions, {} written, {} skipped, {} ignored, {} spooled",
+        "{} collect: {} sessions, {} written, {} skipped, {} ignored, {} archived, {} spooled",
         clock::now_utc(),
         stats.sessions,
         stats.written,
         stats.skipped,
         stats.ignored,
+        stats.archived,
         stats.spooled
     );
     eprintln!(
