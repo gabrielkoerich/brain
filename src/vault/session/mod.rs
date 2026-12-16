@@ -129,6 +129,8 @@ pub struct Stats {
     pub written: usize,
     pub skipped: usize,
     pub ignored: usize,
+    /// opencode sessions archived on purpose, left out until they are unarchived
+    pub archived: usize,
     pub unknown: usize,
     pub dropped: usize,
     pub truncated: usize,

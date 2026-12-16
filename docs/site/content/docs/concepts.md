@@ -59,6 +59,8 @@ Nightly upkeep runs two jobs. Decay scores notes and moves them through `stale` 
 
 `brain collect` reads the session files of Claude Code, Codex, opencode and grok. It removes secrets and writes each session as one markdown file under `raw/` in the data folder, which brain indexes as the `sessions` source in the `project` scope. Sessions are read-only.
 
+Collect skips an archived opencode session and counts it as `archived` in its report. A script that runs `opencode run --archived` for a one-off job, such as a review of a meeting transcript, does that to keep the session out of opencode's lists, and its content can be private. Once the session is unarchived, the next collect stores it. An archive written before the session was archived stays in `raw/`.
+
 A session and a note answer different questions. A note says what holds now. A session says what happened, in order, and holds the detail nobody wrote down. Search returns both, and for a session hit it shows the turn that matched and the turns around it.
 
 With `brain setup claude`, Claude Code saves its session when it stops or compacts. The server then distills the session into learnings and the project's handoff, with the model `[distill]` names.
