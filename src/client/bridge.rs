@@ -400,10 +400,8 @@ impl Bridge {
                     self.code_served = served;
                 }
                 if method == "initialize" {
-                    self.protocol = replies
-                        .iter()
-                        .find_map(|reply| reply["result"]["protocolVersion"].as_str())
-                        .map(str::to_string);
+                    self.protocol = chosen_protocol(&replies);
+                    self.save_protocol();
                 }
                 if method == "tools/list"
                     && let Some(spool) = &self.spool
@@ -462,7 +460,9 @@ impl Bridge {
                     .as_str()
                     .unwrap_or(PROTOCOL)
                     .to_string();
-                self.protocol = Some(version.clone());
+                // The client's version can be newer than the server knows, and the server answers
+                // 400 to a header it does not know. With no header it assumes a version it knows
+                self.protocol = self.spool.as_ref().and_then(Spool::protocol);
                 vec![json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -568,6 +568,15 @@ impl Bridge {
                 return Vec::new();
             }
         };
+        if method == "initialize" {
+            if let Some(version) = chosen_protocol(&replies) {
+                self.protocol = Some(version);
+                self.save_protocol();
+            }
+
+            return Vec::new();
+        }
+
         if method != "tools/list" {
             return Vec::new();
         }
@@ -587,6 +596,12 @@ impl Bridge {
         }
 
         vec![json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })]
+    }
+
+    fn save_protocol(&self) {
+        if let (Some(spool), Some(version)) = (&self.spool, &self.protocol) {
+            spool.save_protocol(version);
+        }
     }
 
     fn job(&self, message: &Value, agent: &ureq::Agent) -> Post {
@@ -712,6 +727,14 @@ fn answers(replies: Vec<Value>, id: &Value) -> Result<Vec<Value>> {
     }
 
     Ok(replies)
+}
+
+/// The protocol version the server chose in its `initialize` result
+fn chosen_protocol(replies: &[Value]) -> Option<String> {
+    replies
+        .iter()
+        .find_map(|reply| reply["result"]["protocolVersion"].as_str())
+        .map(str::to_string)
 }
 
 /// Told to a client that has no session start hook, with its map

@@ -816,6 +816,11 @@ fn an_agent_that_starts_while_brain_is_down_still_gets_its_tools() {
     first.initialize();
     let listed = first.list(2);
     drop(first);
+    // The version the server chose, which a later session sends before the server answers
+    assert_eq!(
+        Spool::new(state.clone()).protocol().as_deref(),
+        Some("2025-06-18")
+    );
 
     proxy.set(DOWN);
     let mut agent = Agent::start_with(&proxy.base, &tree.token, &cwd, &state);
@@ -1473,7 +1478,7 @@ struct Stub {
 }
 
 impl Stub {
-    fn start(answer: fn(&str) -> Reply) -> Self {
+    fn start(answer: fn(&str, Option<&str>) -> Reply) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1505,13 +1510,14 @@ impl Drop for Stub {
 
 fn stub_answer(
     stream: TcpStream,
-    answer: fn(&str) -> Reply,
+    answer: fn(&str, Option<&str>) -> Reply,
     stopped: &AtomicBool,
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut length = 0;
+    let mut protocol = None;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
@@ -1525,12 +1531,19 @@ fn stub_answer(
         {
             length = value.trim().parse().unwrap_or(0);
         }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("mcp-protocol-version")
+        {
+            protocol = Some(value.trim().to_string());
+        }
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
     let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let (delay, status, text, brain) = match answer(message["method"].as_str().unwrap_or_default())
-    {
+    let (delay, status, text, brain) = match answer(
+        message["method"].as_str().unwrap_or_default(),
+        protocol.as_deref(),
+    ) {
         Reply::Never => (BLOCKED, 0, String::new(), false),
         Reply::After {
             delay,
@@ -1547,7 +1560,9 @@ fn stub_answer(
         return Ok(());
     }
 
-    let text = text.replace("ID", &message["id"].to_string());
+    let text = text
+        .replace("ID", &message["id"].to_string())
+        .replace("HEADER", protocol.as_deref().unwrap_or("none"));
     let kind = if text.starts_with('<') {
         "text/html"
     } else {
@@ -1683,14 +1698,14 @@ fn ends_with_notifications_only(mut agent: Agent) {
 
 #[test]
 fn a_server_that_accepts_and_never_answers_gets_a_local_initialize_in_time() {
-    let stub = Stub::start(|_| Reply::Never);
+    let stub = Stub::start(|_, _| Reply::Never);
     let (_dir, agent) = json_rpc_session(&stub.base);
     ends_with_notifications_only(agent);
 }
 
 #[test]
 fn a_proxy_that_answers_an_html_502_never_reaches_stdout() {
-    let stub = Stub::start(|_| Reply::After {
+    let stub = Stub::start(|_, _| Reply::After {
         delay: Duration::ZERO,
         status: 502,
         body: "<html><body>502 Bad Gateway</body></html>".into(),
@@ -1703,7 +1718,7 @@ fn a_proxy_that_answers_an_html_502_never_reaches_stdout() {
 
 #[test]
 fn a_2xx_body_that_is_not_json_rpc_never_reaches_stdout() {
-    let stub = Stub::start(|_| Reply::After {
+    let stub = Stub::start(|_, _| Reply::After {
         delay: Duration::ZERO,
         status: 200,
         body: "{\"status\":\"ok\"}".into(),
@@ -1716,7 +1731,7 @@ fn a_2xx_body_that_is_not_json_rpc_never_reaches_stdout() {
 
 #[test]
 fn a_late_tool_list_is_saved_and_the_client_hears_it_changed() {
-    let stub = Stub::start(|method| {
+    let stub = Stub::start(|method, _| {
         match method {
         "initialize" => Reply::After {
             delay: Duration::ZERO,
@@ -1774,7 +1789,7 @@ fn a_late_tool_list_is_saved_and_the_client_hears_it_changed() {
 
 #[test]
 fn a_bridge_on_a_stalled_server_exits_at_eof_and_hands_its_spool_to_brain_save() {
-    let stub = Stub::start(|_| Reply::Never);
+    let stub = Stub::start(|_, _| Reply::Never);
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     Spool::new(state.clone()).save_tools(&saved_list(&["search", "remember"]));
@@ -1801,4 +1816,92 @@ fn a_bridge_on_a_stalled_server_exits_at_eof_and_hands_its_spool_to_brain_save()
     eventually("the bridge never started brain save", || {
         fs::read_to_string(&started).is_ok_and(|text| text.lines().any(|line| line == "save"))
     });
+}
+
+/// As rmcp: no header means a version it knows, and a header it does not know is a 400
+fn known_versions_only(method: &str, protocol: Option<&str>) -> Reply {
+    if protocol
+        .is_some_and(|version| !["2025-03-26", "2025-06-18", "2025-11-25"].contains(&version))
+    {
+        return Reply::After {
+            delay: Duration::ZERO,
+            status: 400,
+            body: "Bad Request: Unsupported MCP-Protocol-Version".into(),
+            brain: true,
+        };
+    }
+
+    match method {
+        // Past the bridge's deadline, so the client gets the local answer first
+        "initialize" => Reply::After {
+            delay: NO_WAIT,
+            status: 200,
+            body: r#"{"jsonrpc":"2.0","id":ID,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"brain","version":"0"}}}"#.into(),
+            brain: true,
+        },
+        "tools/call" => Reply::After {
+            delay: Duration::ZERO,
+            status: 200,
+            body: r#"{"jsonrpc":"2.0","id":ID,"result":{"content":[{"type":"text","text":"header HEADER"}],"isError":false}}"#.into(),
+            brain: true,
+        },
+        _ => Reply::Never,
+    }
+}
+
+/// Starts a session as a client that asks for a protocol version newer than the server knows
+fn initialize_as_a_newer_client(agent: &mut Agent) {
+    agent.send(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2099-01-01",
+            "capabilities": {},
+            "clientInfo": { "name": "claude-code", "version": "9.0" }
+        }
+    }));
+    let reply = assert_answers(&agent.line(), 1);
+    assert_eq!(
+        reply["result"]["protocolVersion"],
+        json!("2099-01-01"),
+        "{reply}"
+    );
+    agent.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+}
+
+/// The `mcp-protocol-version` header the stub saw on a search, `none` when there was none
+fn header_of_a_search(agent: &mut Agent, id: i64) -> String {
+    agent.send(&json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": "search", "arguments": { "query": "deploy" } }
+    }));
+    let reply = assert_answers(&agent.line(), id);
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the search failed: {reply}"))
+        .to_string()
+}
+
+#[test]
+fn a_client_newer_than_the_server_keeps_its_tools_after_a_stalled_initialize() {
+    let stub = Stub::start(known_versions_only);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let spool = Spool::new(state.clone());
+    spool.save_tools(&saved_list(&["search"]));
+    let mut agent = Agent::start_with(&stub.base, "no-token", dir.path(), &state);
+
+    // Before the server answers, the bridge names no version it does not know to be the server's
+    initialize_as_a_newer_client(&mut agent);
+    assert_eq!(header_of_a_search(&mut agent, 2), "header none");
+    eventually(
+        "the late initialize never saved the server's version",
+        || spool.protocol().as_deref() == Some("2025-06-18"),
+    );
+    assert_eq!(header_of_a_search(&mut agent, 3), "header 2025-06-18");
+    drop(agent);
+
+    // The next session sends the saved version before the server answers
+    let mut agent = Agent::start_with(&stub.base, "no-token", dir.path(), &state);
+    initialize_as_a_newer_client(&mut agent);
+    assert_eq!(header_of_a_search(&mut agent, 2), "header 2025-06-18");
 }

@@ -946,6 +946,25 @@ impl Spool {
         serde_json::from_slice(&fs::read(self.root.join("tools.json")).ok()?).ok()
     }
 
+    /// The protocol version the server last chose in `initialize`, which it accepts in the header
+    pub fn save_protocol(&self, version: &str) {
+        let saved = DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.root)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| write_private(&self.root.join("protocol"), version.as_bytes()));
+        if let Err(err) = saved {
+            eprintln!("brain: cannot save the protocol version: {err:#}");
+        }
+    }
+
+    pub fn protocol(&self) -> Option<String> {
+        let version = fs::read_to_string(self.root.join("protocol")).ok()?;
+        let version = version.trim();
+        (!version.is_empty()).then(|| version.to_string())
+    }
+
     pub fn status(&self) -> Status {
         let entries = self.entries();
         let rejected = fs::read_dir(self.dir().join("rejected")).map_or(0, |agents| {
