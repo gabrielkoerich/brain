@@ -373,7 +373,14 @@ impl Bridge {
                 let late = anyhow::anyhow!(
                     "brain server did not answer {method} in {DEADLINE:?}, answered locally"
                 );
-                return self.offline(&message, &id, &late);
+                let mut replies = self.offline(&message, &id, &late);
+                // The server may only be slow, so the session must not start told brain is unreachable
+                for reply in &mut replies {
+                    if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut) {
+                        result.remove("instructions");
+                    }
+                }
+                return replies;
             };
             posted
         } else {
@@ -975,9 +982,12 @@ fn short(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use super::*;
     use crate::read::code;
     use crate::read::code::Mode;
+    use crate::testing::NO_WAIT;
 
     fn with_project(message: Value) -> Value {
         let mut message = message;
@@ -1200,6 +1210,25 @@ mod tests {
         spool.save_tools(&new);
         assert_eq!(bridge.late("tools/list", reply(&new)), changed);
         assert_eq!(spool.tools(), Some(new));
+    }
+
+    #[test]
+    fn a_stalled_server_gets_a_local_initialize_that_never_calls_it_unreachable() {
+        // Bound and never accepted, so the connection opens and the request never gets an answer
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut bridge = Bridge::new(&base, "t", None);
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL, "clientInfo": { "name": "claude-code" } }
+        });
+        let start = Instant::now();
+        let replies = bridge.handle(&initialize.to_string());
+        assert!(start.elapsed() < NO_WAIT, "took {:?}", start.elapsed());
+        assert_eq!(replies.len(), 1);
+        let result = &replies[0]["result"];
+        assert_eq!(result["capabilities"]["tools"]["listChanged"], json!(true));
+        assert!(result.get("instructions").is_none(), "{result}");
     }
 
     #[test]
