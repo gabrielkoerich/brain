@@ -1,10 +1,11 @@
 //! Training data for a fine-tune: agent sessions and notes as chat JSONL, without personal or finance rows
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, mem};
 
 use anyhow::{Context as _, Result};
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::config::{Config, SESSIONS, Scope, Source};
 use crate::store::index::row_scope;
@@ -48,6 +49,22 @@ pub struct Report {
 struct Message {
     role: &'static str,
     content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<ToolCall>,
+}
+
+/// A call in the chat format's `tool_calls`, which Qwen's template renders as the model's own tool call
+#[derive(Serialize, Clone)]
+struct ToolCall {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: Call,
+}
+
+#[derive(Serialize, Clone)]
+struct Call {
+    name: String,
+    arguments: Value,
 }
 
 #[derive(Serialize)]
@@ -174,6 +191,9 @@ fn read_doc(
                 let clean = redact(&message.content);
                 report.redacted += clean.rules.len();
                 message.content = clean.text;
+                for call in &mut message.tool_calls {
+                    redact_value(&mut call.function.arguments, &mut report.redacted);
+                }
             }
             example
         })
@@ -211,15 +231,32 @@ fn is_daily(config: &Config, source: &Source, rel: &str) -> bool {
         .is_some_and(|name| !name.contains('/'))
 }
 
+impl Message {
+    fn new(role: &'static str, content: String) -> Self {
+        Self {
+            role,
+            content,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// The bytes the message adds to a window, its tool call arguments included
+    fn size(&self) -> usize {
+        self.content.len()
+            + self
+                .tool_calls
+                .iter()
+                .map(|call| call.function.name.len() + call.function.arguments.to_string().len())
+                .sum::<usize>()
+    }
+}
+
 fn system(project: Option<&str>) -> Message {
     let content = match project {
         Some(project) => format!("You are a coding agent working in the {project} project."),
         None => "You are a coding agent.".to_string(),
     };
-    Message {
-        role: "system",
-        content,
-    }
+    Message::new("system", content)
 }
 
 fn note_examples(parsed: &ParsedDoc, max_bytes: usize) -> Vec<Example> {
@@ -235,47 +272,63 @@ fn note_examples(parsed: &ParsedDoc, max_bytes: usize) -> Vec<Example> {
     vec![Example {
         messages: vec![
             system(parsed.project.as_deref()),
-            Message {
-                role: "user",
-                content: question,
-            },
-            Message {
-                role: "assistant",
-                content: clip(&body, max_bytes).to_string(),
-            },
+            Message::new("user", question),
+            Message::new("assistant", clip(&body, max_bytes).to_string()),
         ],
     }]
 }
 
-/// The session's turns, cut into windows that each open on a user turn and close on an assistant one
+/**
+ * The session's messages, cut into windows that each open on a user turn and close on an assistant
+ * message. A task whose tool calls outrun one window goes on in the next, which opens on the same
+ * user turn so every example starts from the request
+ **/
 fn session_examples(parsed: &ParsedDoc, max_bytes: usize) -> Vec<Example> {
     let body = without_summaries(&parsed.body);
     let body = strip_marks(&body).text.into_owned();
-    let turns = turns(&body, max_bytes);
+    let project = parsed.project.as_deref();
     let mut examples = Vec::new();
     let mut window: Vec<Message> = Vec::new();
+    let mut request: Option<Message> = None;
     let mut size = 0;
-    for mut turn in turns {
-        if turn.role == "user" && size + turn.content.len() > max_bytes {
-            push_window(&mut examples, &mut window, parsed.project.as_deref());
-            size = 0;
-        }
+    for mut message in messages(&body) {
+        if message.role == "user" {
+            message
+                .content
+                .truncate(clip(&message.content, max_bytes / 2).len());
+            if size + message.size() > max_bytes {
+                push_window(&mut examples, &mut window, project);
+                size = 0;
+            }
 
-        if window.is_empty() && turn.role != "user" {
+            request = Some(Message::new("user", message.content.clone()));
+            size += message.size();
+            window.push(message);
             continue;
         }
 
-        if turn.role == "assistant" {
-            // A reply fits what is left of the window, so an example stays near max_bytes
-            let budget = max_bytes.saturating_sub(size).max(MIN_REPLY_BYTES);
-            turn.content.truncate(clip(&turn.content, budget).len());
+        let Some(asked) = &request else {
+            continue;
+        };
+
+        // A tool output stays with its call, so a window only splits before an assistant message
+        if message.role == "assistant" && size + message.size() > max_bytes && window.len() > 1 {
+            push_window(&mut examples, &mut window, project);
+            let asked = Message::new("user", asked.content.clone());
+            size = asked.size();
+            window.push(asked);
         }
 
-        size += turn.content.len();
-        window.push(turn);
+        // A reply fits what is left of the window, so an example stays near max_bytes
+        let budget = max_bytes.saturating_sub(size).max(MIN_REPLY_BYTES);
+        message
+            .content
+            .truncate(clip(&message.content, budget).len());
+        size += message.size();
+        window.push(message);
     }
 
-    push_window(&mut examples, &mut window, parsed.project.as_deref());
+    push_window(&mut examples, &mut window, project);
     examples
 }
 
@@ -293,49 +346,75 @@ fn push_window(examples: &mut Vec<Example>, window: &mut Vec<Message>, project: 
     examples.push(Example { messages });
 }
 
-/// The `## user` and `## assistant` turns, with a speaker's consecutive turns joined into one
-fn turns(body: &str, max_bytes: usize) -> Vec<Message> {
+/**
+ * The `## user` and `## assistant` turns as chat messages. Thinking is dropped. Each tool call
+ * becomes an assistant message with `tool_calls`, carrying the prose before it, and a `tool` message
+ * with its output. A speaker's consecutive text is joined into one message
+ **/
+fn messages(body: &str) -> Vec<Message> {
     let marks: Vec<Heading> = headings(body)
         .into_iter()
         .filter(|h| h.level == 2 && (h.text == "user" || h.text == "assistant"))
         .collect();
     let mut out: Vec<Message> = Vec::new();
+    let mut prose = String::new();
     for (at, heading) in marks.iter().enumerate() {
         let start = body[heading.offset..]
             .find('\n')
             .map_or(body.len(), |nl| heading.offset + nl + 1);
         let end = marks.get(at + 1).map_or(body.len(), |next| next.offset);
-        let role = if heading.text == "user" {
-            "user"
-        } else {
-            "assistant"
-        };
-        let text = turn_text(&body[start..end]);
-        if text.is_empty() {
+        let (text, calls) = split_turn(&body[start..end]);
+        if heading.text == "user" {
+            flush_prose(&mut out, &mut prose);
+            if text.is_empty() {
+                continue;
+            }
+
+            match out.last_mut() {
+                Some(last) if last.role == "user" => {
+                    last.content.push_str("\n\n");
+                    last.content.push_str(&text);
+                }
+                _ => out.push(Message::new("user", text)),
+            }
             continue;
         }
 
-        match out.last_mut() {
-            Some(last) if last.role == role => {
-                last.content.push_str("\n\n");
-                last.content.push_str(&text);
-            }
-            _ => out.push(Message {
-                role,
-                content: text,
-            }),
+        join(&mut prose, &text);
+        for (call, output) in calls {
+            out.push(Message {
+                role: "assistant",
+                content: mem::take(&mut prose),
+                tool_calls: vec![call],
+            });
+            out.push(Message::new("tool", output));
         }
     }
-    for message in &mut out {
-        message
-            .content
-            .truncate(clip(&message.content, max_bytes).len());
-    }
+
+    flush_prose(&mut out, &mut prose);
     out
 }
 
-/// A turn without its thinking, and with each tool call clipped. Some agents put thinking in a user turn
-fn turn_text(turn: &str) -> String {
+fn join(prose: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+
+    if !prose.is_empty() {
+        prose.push_str("\n\n");
+    }
+
+    prose.push_str(text);
+}
+
+fn flush_prose(out: &mut Vec<Message>, prose: &mut String) {
+    if !prose.is_empty() {
+        out.push(Message::new("assistant", mem::take(prose)));
+    }
+}
+
+/// A turn's own text before its first nested section, and its tool calls with their clipped output
+fn split_turn(turn: &str) -> (String, Vec<(ToolCall, String)>) {
     let nested: Vec<Heading> = headings(turn)
         .into_iter()
         .filter(|h| {
@@ -345,26 +424,103 @@ fn turn_text(turn: &str) -> String {
                     || h.text.starts_with("tool error:"))
         })
         .collect();
-    let mut out = turn[..nested.first().map_or(turn.len(), |h| h.offset)]
+    let text = turn[..nested.first().map_or(turn.len(), |h| h.offset)]
         .trim()
         .to_string();
+    let mut calls = Vec::new();
     for (at, heading) in nested.iter().enumerate() {
-        if heading.text == "thinking" {
+        let (name, error) = if let Some(name) = heading.text.strip_prefix("tool:") {
+            (name, false)
+        } else if let Some(name) = heading.text.strip_prefix("tool error:") {
+            (name, true)
+        } else {
             continue;
-        }
-
+        };
         let end = nested.get(at + 1).map_or(turn.len(), |next| next.offset);
-        let section = turn[heading.offset..end].trim();
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
+        let blocks = fenced_blocks(&turn[heading.offset..end]);
+        let input = blocks.first().copied().unwrap_or_default();
+        let output = clip(blocks.get(1).copied().unwrap_or_default(), TOOL_BYTES);
+        let output = if error {
+            format!("Error: {output}")
+        } else {
+            output.to_string()
+        };
+        let call = ToolCall {
+            kind: "function",
+            function: Call {
+                name: name.trim().to_string(),
+                arguments: arguments(input),
+            },
+        };
+        calls.push((call, output));
+    }
+    (text, calls)
+}
 
-        out.push_str(clip(section, TOOL_BYTES * 2));
-        if section.len() > TOOL_BYTES * 2 {
-            out.push_str("\n[clipped]");
+/// The text inside each fenced block of `section`. A fence closes on a line of the same backticks
+fn fenced_blocks(section: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(&str, usize)> = None;
+    let mut at = 0;
+    for line in section.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let bare = line.trim_end();
+        match open {
+            Some((fence, from)) if bare == fence => {
+                blocks.push(section[from..start].trim_end_matches('\n'));
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                let ticks = bare.len() - bare.trim_start_matches('`').len();
+                if ticks >= 3 {
+                    open = Some((&bare[..ticks], at));
+                }
+            }
         }
     }
-    out
+    blocks
+}
+
+/// A JSON object input keeps its keys with each string clipped. Any other input is `{"input": text}`
+fn arguments(input: &str) -> Value {
+    if let Ok(mut value @ Value::Object(_)) = serde_json::from_str::<Value>(input) {
+        clip_strings(&mut value);
+        return value;
+    }
+
+    let mut map = Map::new();
+    map.insert(
+        "input".to_string(),
+        Value::String(clip(input, TOOL_BYTES).to_string()),
+    );
+    Value::Object(map)
+}
+
+fn clip_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            let keep = clip(text, TOOL_BYTES).len();
+            text.truncate(keep);
+        }
+        Value::Array(items) => items.iter_mut().for_each(clip_strings),
+        Value::Object(map) => map.values_mut().for_each(clip_strings),
+        _ => {}
+    }
+}
+
+fn redact_value(value: &mut Value, count: &mut usize) {
+    match value {
+        Value::String(text) => {
+            let clean = redact(text);
+            *count += clean.rules.len();
+            *text = clean.text;
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| redact_value(item, count)),
+        Value::Object(map) => map.values_mut().for_each(|item| redact_value(item, count)),
+        _ => {}
+    }
 }
 
 /// The longest prefix of `text` within `max` bytes that ends on a char boundary

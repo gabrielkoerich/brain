@@ -171,22 +171,27 @@ fn export_keeps_agent_work_and_leaves_private_rows_out() {
         .find(|example| example["messages"][1]["content"] == "Fix the cart total")
         .expect("session a is in train");
     let messages = session["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        messages.len(),
-        3,
-        "system, user and one joined assistant turn"
+        roles,
+        ["system", "user", "assistant", "tool", "assistant"],
+        "a tool call is its own assistant message, followed by its output"
     );
     assert_eq!(
         messages[0]["content"],
         "You are a coding agent working in the shop project."
     );
-    let answer = messages[2]["content"].as_str().unwrap();
-    assert!(
-        answer.starts_with("Looking at it.")
-            && answer.contains("### tool: Bash")
-            && answer.ends_with("Fixed it."),
-        "the assistant turns join with the tool call kept: {answer}"
+    assert_eq!(messages[2]["content"], "Looking at it.");
+    assert_eq!(
+        messages[2]["tool_calls"][0]["function"],
+        serde_json::json!({"name": "Bash", "arguments": {"input": "cargo test"}}),
+        "an input that is not a JSON object goes under input"
     );
+    assert_eq!(messages[3]["content"], "ok");
+    assert_eq!(messages[4]["content"], "Fixed it.");
 }
 
 #[test]
@@ -237,7 +242,7 @@ fn an_example_stays_near_max_bytes_and_keeps_no_thinking() {
     let dir = tempfile::tempdir().unwrap();
     let config = tree(dir.path());
     let tool = format!(
-        "### tool: Bash\n\n```\nls\n```\n\n```\n{}\n```\n",
+        "### tool: Bash\n\n```\n{{\"command\":\"ls\"}}\n```\n\n```\n{}\n```\n",
         "y".repeat(2000)
     );
     let mut turns = String::from("\n## user\n\nDo it\n\n### thinking\n\nUSER-THOUGHT\n");
@@ -258,19 +263,29 @@ fn an_example_stays_near_max_bytes_and_keeps_no_thinking() {
     };
     export(&config, &opts).unwrap();
     let examples = read_jsonl(&out.join("valid.jsonl"));
-    let messages = examples[0]["messages"].as_array().unwrap();
-    assert_eq!(
-        messages[1]["content"], "Do it",
-        "thinking in a user turn is dropped"
-    );
-    let size: usize = messages[1..]
-        .iter()
-        .map(|m| m["content"].as_str().unwrap().len())
-        .sum();
-    assert!(
-        size <= 4000,
-        "twenty joined replies are clipped to the budget, not {size} bytes"
-    );
+    assert!(examples.len() > 1, "twenty tool calls outrun one window");
+    for example in &examples {
+        let messages = example["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[1]["content"], "Do it",
+            "every window opens on the request, without its thinking"
+        );
+        let size: usize = messages[1..].iter().map(|m| m.to_string().len()).sum();
+        assert!(
+            size <= 5000,
+            "a window stays near max_bytes, not {size} bytes"
+        );
+        assert_eq!(
+            messages[2]["tool_calls"][0]["function"]["arguments"],
+            serde_json::json!({"command": "ls"}),
+            "a JSON object input keeps its keys"
+        );
+        let tool = messages.iter().find(|m| m["role"] == "tool").unwrap();
+        assert!(
+            tool["content"].as_str().unwrap().len() <= 1500,
+            "a tool output is clipped"
+        );
+    }
 }
 
 #[test]
