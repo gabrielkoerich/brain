@@ -73,6 +73,9 @@ pub struct Bridge {
     list_changed: bool,
     /// The client sent `notifications/initialized`, so it takes notifications
     initialized: bool,
+    /// The tool list this client last got, before the code tools. The spool is shared by every
+    /// session of the machine, so it cannot tell what this client holds
+    listed: Option<Value>,
 }
 
 /// What the `run` loop acts on, in the order it comes
@@ -107,6 +110,7 @@ impl Bridge {
             events: None,
             list_changed: false,
             initialized: false,
+            listed: None,
         }
     }
 
@@ -400,6 +404,12 @@ impl Bridge {
                 {
                     spool.save_tools(list);
                 }
+                if method == "tools/list" {
+                    self.listed = replies
+                        .iter()
+                        .find_map(|reply| reply.get("result"))
+                        .cloned();
+                }
                 let mut replies = replies;
                 if method == "tools/list" && self.code_mode.tools() && self.code_served {
                     add_code_tools_to_replies(&mut replies);
@@ -460,6 +470,7 @@ impl Bridge {
             // With no saved list the client gets the outage, not a list of the code tools alone
             Some("tools/list") => match self.spool.as_ref().and_then(Spool::tools) {
                 Some(mut list) => {
+                    self.listed = Some(list.clone());
                     if let Some(served) = serves_code(&list) {
                         self.code_served = served;
                     }
@@ -560,12 +571,11 @@ impl Bridge {
         let Some(list) = replies.iter().find_map(|reply| reply.get("result")) else {
             return Vec::new();
         };
-        let served = spool.tools();
         spool.save_tools(list);
         if let Some(served) = serves_code(list) {
             self.code_served = served;
         }
-        if !self.list_changed || !self.initialized || served.as_ref() == Some(list) {
+        if !self.list_changed || !self.initialized || self.listed.as_ref() == Some(list) {
             return Vec::new();
         }
 
@@ -1152,6 +1162,44 @@ mod tests {
         assert!(replies[0].get("result").is_none(), "{}", replies[0]);
         assert!(replies[1].get("result").is_none(), "{}", replies[1]);
         assert_eq!(replies[2]["result"]["tools"], json!(code::tool_list()));
+    }
+
+    #[test]
+    fn a_late_tool_list_is_told_once_promised_and_only_when_it_differs_from_the_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path().to_path_buf());
+        let old = json!({ "tools": [{ "name": "search" }] });
+        let new = json!({ "tools": [{ "name": "search" }, { "name": "fresh" }] });
+        spool.save_tools(&old);
+        let mut bridge = Bridge::new("http://127.0.0.1:1", "t", None);
+        bridge.spool = Some(spool.clone());
+        let reply = |list: &Value| Ok(vec![json!({ "jsonrpc": "2.0", "id": 2, "result": list })]);
+        let changed =
+            vec![json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })];
+
+        // The server refuses, so the client gets the saved list
+        bridge.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string());
+        bridge.initialized = true;
+        assert!(
+            bridge.late("tools/list", reply(&new)).is_empty(),
+            "never promised"
+        );
+        bridge.list_changed = true;
+        bridge.initialized = false;
+        assert!(
+            bridge.late("tools/list", reply(&new)).is_empty(),
+            "not initialized"
+        );
+        bridge.initialized = true;
+        assert!(
+            bridge.late("tools/list", reply(&old)).is_empty(),
+            "the list it got"
+        );
+
+        // Another session saved the new list first, and this client still holds the old one
+        spool.save_tools(&new);
+        assert_eq!(bridge.late("tools/list", reply(&new)), changed);
+        assert_eq!(spool.tools(), Some(new));
     }
 
     #[test]
