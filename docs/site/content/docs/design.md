@@ -25,6 +25,7 @@ Each row is one decision, the alternative it replaced and what it costs. Every c
 | Clients save writes to a local spool and send them in the background | Sending first and spooling on failure, which made every write as slow as the server | A read can miss a write still in the spool |
 | Upkeep archives, it never deletes | Deleting stale notes, which loses a fact that is rarely read but still true | The vault only grows |
 | Secrets are redacted before anything is stored, split into passages or embedded | Redacting at read time, which leaves the secret in the files, the index and the vectors | A false positive hides text that was not a secret |
+| `brain export` reads the files and works out each file's scope the way the index does, and leaves personal and finance out by default | Exporting through the HTTP API, which serves a session 60 turns at a time and has no bulk read | It runs on the host that holds the data, with `docker exec` on a container deploy |
 
 ## Search
 

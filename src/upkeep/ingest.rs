@@ -739,7 +739,7 @@ fn unchanged(
         .any(|row| row.hash == hash && row.db == db_for(scope) && row.scope == scope.as_str())
 }
 
-fn walk_files(source: &Source, vault: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn walk_files(source: &Source, vault: &Path) -> Result<Vec<PathBuf>> {
     let root = source.path.as_path();
     let mut out = Vec::new();
     if root.is_file() {
