@@ -2010,3 +2010,15 @@ fn a_rolled_back_server_takes_a_write_spooled_with_a_version_it_no_longer_knows(
         .unwrap_or_else(|err| panic!("the write was refused for its header: {err:#}"));
     assert!(body.contains("header none"), "{body}");
 }
+
+#[test]
+fn a_discover_sent_as_a_notification_gets_no_reply() {
+    let stub = Stub::start(|_, _| Reply::Never);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    Spool::new(state.clone()).save_tools(&saved_list(&["search"]));
+    let mut agent = Agent::start_with(&stub.base, "no-token", dir.path(), &state);
+    agent.send(&json!({ "jsonrpc": "2.0", "method": "server/discover", "params": {} }));
+    initialize_as_claude(&mut agent);
+    assert_answers(&agent.line(), 1);
+}

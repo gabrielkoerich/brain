@@ -285,6 +285,10 @@ impl Bridge {
         // `initialize` lifecycle, and a stalled server would hold the `initialize` queued behind it
         if message.get("method").and_then(Value::as_str) == Some("server/discover") {
             let id = message.get("id").cloned().unwrap_or(Value::Null);
+            if id.is_null() {
+                return Vec::new();
+            }
+
             return vec![fault(
                 &id,
                 METHOD_NOT_FOUND,
