@@ -22,7 +22,7 @@ use brain::{
     clock, config,
     read::hook,
     serve::{http, token},
-    upkeep::{consolidate, decay, distill, ingest, lint},
+    upkeep::{consolidate, decay, distill, export, ingest, lint},
     vault::{import, purge, reduce, session, write},
 };
 use clap::Subcommand;
@@ -631,6 +631,21 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
         | Command::Source { .. }
         | Command::Models { .. }
         | Command::Code { .. } => unreachable!(),
+        Command::Export {
+            out,
+            valid_percent,
+            max_bytes,
+            skip_projects,
+        } => {
+            let opts = export::Options {
+                out,
+                valid_percent: usize::from(valid_percent),
+                max_bytes,
+                skip_projects,
+            };
+            let report = export::export(&config, &opts)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Command::Distill {
             file,
             limit,

@@ -418,6 +418,20 @@ enum Command {
         #[arg(long)]
         reduce: bool,
     },
+    /// Write agent sessions and notes as chat JSONL for a fine-tune, leaving personal and finance out
+    Export {
+        /// The folder train.jsonl and valid.jsonl go to
+        out: PathBuf,
+        /// The newest docs held out in valid.jsonl, in percent
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(0..=50))]
+        valid_percent: u8,
+        /// The most bytes of text in one example. A longer session is split into windows
+        #[arg(long, default_value_t = 24_000)]
+        max_bytes: usize,
+        /// Leave this project out, such as one whose sessions read personal notes. Repeat for more
+        #[arg(long = "skip-project", value_name = "PROJECT")]
+        skip_projects: Vec<String>,
+    },
     /// The local code index of the repos agents work in, kept in code.db in the state folder
     Code {
         #[command(subcommand)]
@@ -960,6 +974,7 @@ mod tests {
                 "models",
                 "save",
                 "distill",
+                "export",
                 "code"
             ]
         );
