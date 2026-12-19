@@ -1933,3 +1933,40 @@ fn a_discover_probe_never_holds_the_initialize_behind_it_on_a_stalled_server() {
     let took = start.elapsed();
     assert!(took < NO_WAIT, "initialize took {took:?}");
 }
+
+#[test]
+fn a_second_initialize_names_no_protocol_version_its_body_could_contradict() {
+    let stub = Stub::start(|method, _| {
+        match method {
+        "initialize" => Reply::After {
+            delay: Duration::ZERO,
+            status: 200,
+            body: r#"{"jsonrpc":"2.0","id":ID,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"header HEADER","version":"0"}}}"#.into(),
+            brain: true,
+        },
+        _ => Reply::Never,
+    }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut agent = Agent::start_with(&stub.base, "no-token", dir.path(), &state);
+    initialize_as_claude(&mut agent);
+    let reply = assert_answers(&agent.line(), 1);
+    assert_eq!(reply["result"]["serverInfo"]["name"], json!("header none"));
+
+    // rmcp refuses an `initialize` whose header and body name different versions
+    agent.send(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "claude-code", "version": "1.0" }
+        }
+    }));
+    let reply = assert_answers(&agent.line(), 2);
+    assert_eq!(
+        reply["result"]["serverInfo"]["name"],
+        json!("header none"),
+        "{reply}"
+    );
+}

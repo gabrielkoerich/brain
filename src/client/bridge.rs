@@ -617,10 +617,12 @@ impl Bridge {
     }
 
     fn job(&self, message: &Value, agent: &ureq::Agent) -> Post {
+        // The server refuses an `initialize` whose header names another version than its body
+        let initialize = message.get("method").and_then(Value::as_str) == Some("initialize");
         Post {
             base: self.base.clone(),
             token: self.token.clone(),
-            protocol: self.protocol.clone(),
+            protocol: self.protocol.clone().filter(|_| !initialize),
             agent: agent.clone(),
             message: message.clone(),
         }
