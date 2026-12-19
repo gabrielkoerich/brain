@@ -1905,3 +1905,31 @@ fn a_client_newer_than_the_server_keeps_its_tools_after_a_stalled_initialize() {
     initialize_as_a_newer_client(&mut agent);
     assert_eq!(header_of_a_search(&mut agent, 2), "header 2025-06-18");
 }
+
+#[test]
+fn a_discover_probe_never_holds_the_initialize_behind_it_on_a_stalled_server() {
+    let stub = Stub::start(|_, _| Reply::Never);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    Spool::new(state.clone()).save_tools(&saved_list(&["search"]));
+    let mut agent = Agent::start_with(&stub.base, "no-token", dir.path(), &state);
+
+    // Claude Code and Codex probe `server/discover` first, and send `initialize` once it fails
+    let start = Instant::now();
+    agent.send(&json!({
+        "jsonrpc": "2.0", "id": "server-discover-probe-1", "method": "server/discover",
+        "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } }
+    }));
+    let line = agent.line();
+    let took = start.elapsed();
+    assert!(took < NO_WAIT, "discover took {took:?}");
+    let reply: Value = serde_json::from_str(&line).unwrap_or_else(|err| panic!("{err}: {line}"));
+    assert_eq!(reply["id"], json!("server-discover-probe-1"), "{line}");
+    assert_eq!(reply["error"]["code"], json!(-32601), "{line}");
+
+    let start = Instant::now();
+    initialize_as_claude(&mut agent);
+    assert_answers(&agent.line(), 1);
+    let took = start.elapsed();
+    assert!(took < NO_WAIT, "initialize took {took:?}");
+}

@@ -29,6 +29,7 @@ const PROBE_CONNECT: Duration = Duration::from_millis(300);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 const PARSE_ERROR: i64 = -32700;
+const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
 const BLANK_HANDOFF: &str =
     "handoff body is empty, nothing was saved. Leave body out to read the handoff";
@@ -280,6 +281,17 @@ impl Bridge {
                 )];
             }
         };
+        // Clients probe this before `initialize` and wait 3 s for it. The bridge speaks only the
+        // `initialize` lifecycle, and a stalled server would hold the `initialize` queued behind it
+        if message.get("method").and_then(Value::as_str) == Some("server/discover") {
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            return vec![fault(
+                &id,
+                METHOD_NOT_FOUND,
+                "server/discover is not supported",
+            )];
+        }
+
         if self.code_mode.tools()
             && self.code_served
             && let Some(name) = code_tool(&message)
