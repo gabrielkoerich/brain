@@ -1970,3 +1970,21 @@ fn a_second_initialize_names_no_protocol_version_its_body_could_contradict() {
         "{reply}"
     );
 }
+
+#[test]
+fn a_client_older_than_the_saved_version_keeps_its_own_after_a_stalled_initialize() {
+    let stub = Stub::start(|method, protocol| match method {
+        "tools/call" => known_versions_only(method, protocol),
+        _ => Reply::Never,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let spool = Spool::new(state.clone());
+    spool.save_tools(&saved_list(&["search"]));
+    // Saved by a session of a newer client, which the server answered with a newer version
+    spool.save_protocol("2025-11-25");
+    let mut agent = Agent::start_with(&stub.base, "no-token", dir.path(), &state);
+    initialize_as_claude(&mut agent);
+    assert_answers(&agent.line(), 1);
+    assert_eq!(header_of_a_search(&mut agent, 2), "header 2025-06-18");
+}

@@ -474,7 +474,13 @@ impl Bridge {
                     .to_string();
                 // The client's version can be newer than the server knows, and the server answers
                 // 400 to a header it does not know. With no header it assumes a version it knows
-                self.protocol = self.spool.as_ref().and_then(Spool::protocol);
+                self.protocol = self.spool.as_ref().and_then(Spool::protocol).map(|saved| {
+                    if valid_protocol(&version) && version < saved {
+                        version.clone()
+                    } else {
+                        saved
+                    }
+                });
                 vec![json!({
                     "jsonrpc": "2.0",
                     "id": id,
