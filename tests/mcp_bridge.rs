@@ -16,7 +16,7 @@ use brain::read::code::TOOLS;
 use brain::serve::http::Server;
 use brain::store::db::Writer;
 use brain::testing::{BLOCKED, NO_WAIT};
-use brain::vault::session::{BRAIN_HEADER, Spool, SpooledWrite, Unreachable};
+use brain::vault::session::{BRAIN_HEADER, Spool, SpooledWrite, Unreachable, send};
 use brain::{
     config,
     serve::{http, token},
@@ -1987,4 +1987,26 @@ fn a_client_older_than_the_saved_version_keeps_its_own_after_a_stalled_initializ
     initialize_as_claude(&mut agent);
     assert_answers(&agent.line(), 1);
     assert_eq!(header_of_a_search(&mut agent, 2), "header 2025-06-18");
+}
+
+#[test]
+fn a_rolled_back_server_takes_a_write_spooled_with_a_version_it_no_longer_knows() {
+    let stub = Stub::start(known_versions_only);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(REPLY_TIMEOUT))
+        .build()
+        .into();
+    // Spooled under a newer release, which chose a version the release now serving never knew
+    let write = SpooledWrite {
+        path: "mcp".into(),
+        protocol: Some("2099-01-01".into()),
+        body: json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "remember", "arguments": { "name": "n", "body": "b\n" } }
+        }),
+    };
+    let body = send(&agent, &stub.base, "no-token", &write)
+        .unwrap_or_else(|err| panic!("the write was refused for its header: {err:#}"));
+    assert!(body.contains("header none"), "{body}");
 }

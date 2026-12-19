@@ -251,6 +251,16 @@ fn post(
         return Err(Unreachable(format!("{url} returned {status}")).into());
     }
 
+    // A server rolled back to an older release refuses a protocol version it does not know with a
+    // 400, and with no header it assumes one it knows, so the write is not rejected for the header
+    if status == 400 && write.protocol.is_some() {
+        let plain = SpooledWrite {
+            protocol: None,
+            ..write.clone()
+        };
+        return post(agent, base, token, &plain, check);
+    }
+
     if !(200..300).contains(&status) {
         return Err(ServerStatus { code: status, body }.into());
     }
