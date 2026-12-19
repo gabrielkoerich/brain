@@ -34,7 +34,7 @@ pub(crate) use self::spool::messages;
 pub use self::spool::{
     BRAIN_HEADER, Fate, NoConnection, Parked, Rejected, Spool, SpooledWrite, Status as SpoolStatus,
     Through, UNREACHABLE, Unreachable, WriteStats, no_connection, queued_line, saved_line, send,
-    send_read, unreachable,
+    send_read, unreachable, valid_protocol,
 };
 pub use self::tail::TailJob;
 use crate::config::Config;

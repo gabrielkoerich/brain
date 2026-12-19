@@ -258,6 +258,16 @@ fn post(
     Ok(body)
 }
 
+/// An MCP protocol version is a date, `2025-06-18`, so nothing else from a reply or a file reaches
+/// the `mcp-protocol-version` header
+pub fn valid_protocol(version: &str) -> bool {
+    version.len() == 10
+        && version.bytes().enumerate().all(|(at, byte)| match at {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
 fn fails_file(path: &Path) -> PathBuf {
     path.with_extension("fails")
 }
@@ -962,7 +972,7 @@ impl Spool {
     pub fn protocol(&self) -> Option<String> {
         let version = fs::read_to_string(self.root.join("protocol")).ok()?;
         let version = version.trim();
-        (!version.is_empty()).then(|| version.to_string())
+        valid_protocol(version).then(|| version.to_string())
     }
 
     pub fn status(&self) -> Status {
@@ -1156,6 +1166,19 @@ mod tests {
     use super::*;
     use crate::clock;
     use crate::testing::{BLOCKED, NO_WAIT};
+
+    #[test]
+    fn a_saved_protocol_that_is_not_a_version_never_reaches_a_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path().to_path_buf());
+        assert_eq!(spool.protocol(), None);
+        spool.save_protocol("2025-06-18");
+        assert_eq!(spool.protocol().as_deref(), Some("2025-06-18"));
+        for bad in ["", " \n", "2025-06-18\r\nx-evil: 1", "{\"tools\":[]}"] {
+            fs::write(dir.path().join("protocol"), bad).unwrap();
+            assert_eq!(spool.protocol(), None, "{bad:?}");
+        }
+    }
 
     fn spool_with_write(dir: &Path) -> Spool {
         let spool = Spool::new(dir.to_path_buf());

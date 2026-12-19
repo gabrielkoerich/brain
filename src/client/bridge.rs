@@ -14,7 +14,7 @@ use crate::read::{code, hook};
 use crate::serve::mcp::{GROUPS_META, WRITE_TOOLS};
 use crate::vault::session::{
     self, CONNECT_TIMEOUT, Fate, Parked, Rejected, ServerStatus, Spool, SpooledWrite, UNREACHABLE,
-    Unreachable, messages, no_connection, queued_line, saved_line, unreachable,
+    Unreachable, messages, no_connection, queued_line, saved_line, unreachable, valid_protocol,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -746,6 +746,7 @@ fn chosen_protocol(replies: &[Value]) -> Option<String> {
     replies
         .iter()
         .find_map(|reply| reply["result"]["protocolVersion"].as_str())
+        .filter(|version| valid_protocol(version))
         .map(str::to_string)
 }
 
@@ -1295,6 +1296,20 @@ mod tests {
         }
         assert!(answers(Vec::new(), &id).is_err());
         assert!(answers(Vec::new(), &Value::Null).is_ok());
+    }
+
+    #[test]
+    fn a_protocol_version_that_is_not_a_date_is_never_chosen() {
+        let reply = |version: &str| {
+            vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": version } })]
+        };
+        assert_eq!(
+            chosen_protocol(&reply("2025-06-18")).as_deref(),
+            Some("2025-06-18")
+        );
+        for bad in ["2025-06-18\r\nx-evil: 1", "", "latest", "2025-6-18"] {
+            assert_eq!(chosen_protocol(&reply(bad)), None, "{bad:?}");
+        }
     }
 
     #[test]
