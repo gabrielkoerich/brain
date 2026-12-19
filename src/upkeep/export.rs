@@ -192,7 +192,7 @@ fn read_doc(
                 report.redacted += clean.rules.len();
                 message.content = clean.text;
                 for call in &mut message.tool_calls {
-                    redact_value(&mut call.function.arguments, &mut report.redacted);
+                    redact_arguments(&mut call.function.arguments, &mut report.redacted);
                 }
             }
             example
@@ -508,6 +508,26 @@ fn clip_strings(value: &mut Value) {
         Value::Object(map) => map.values_mut().for_each(clip_strings),
         _ => {}
     }
+}
+
+/**
+ * Each string is redacted alone first, unescaped, so a token or a key block with real newlines
+ * matches. Then the whole object is redacted as JSON text, so a rule that needs the key, such as
+ * `"password": "..."`, sees it. Text that no longer parses after that goes under `input`
+ **/
+fn redact_arguments(arguments: &mut Value, count: &mut usize) {
+    redact_value(arguments, count);
+    let clean = redact(&arguments.to_string());
+    if clean.rules.is_empty() {
+        return;
+    }
+
+    *count += clean.rules.len();
+    *arguments = serde_json::from_str(&clean.text).unwrap_or_else(|_| {
+        let mut map = Map::new();
+        map.insert("input".to_string(), Value::String(clean.text));
+        Value::Object(map)
+    });
 }
 
 fn redact_value(value: &mut Value, count: &mut usize) {

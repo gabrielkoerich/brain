@@ -308,3 +308,28 @@ fn a_skipped_project_leaves_its_sessions_and_notes_out() {
     let all = fs::read_to_string(out.join("train.jsonl")).unwrap();
     assert!(!all.contains("shop"), "no shop text is exported");
 }
+
+#[test]
+fn a_secret_named_by_its_key_in_tool_arguments_is_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tree(dir.path());
+    let call = "\n## user\n\nSet it\n\n## assistant\n\n### tool: Write\n\n```\n{\"path\":\"cfg.toml\",\"password\":\"Zq8vLm2Rt5Wx9Kp3Hd7N\"}\n```\n\n```\ndone\n```\n\n## assistant\n\nSet.\n";
+    write(
+        &config.raw_dir().join("claude/2026-12/secret.md"),
+        &session("secret", "shop", "2026-12-01T00:00:00Z", call),
+    );
+    let out = dir.path().join("out");
+    let opts = Options {
+        out: out.clone(),
+        valid_percent: 10,
+        max_bytes: 4000,
+        skip_projects: Vec::new(),
+    };
+    export(&config, &opts).unwrap();
+    let valid = fs::read_to_string(out.join("valid.jsonl")).unwrap();
+    assert!(
+        !valid.contains("Zq8vLm2Rt5Wx9Kp3Hd7N"),
+        "a password value in tool arguments is redacted: {valid}"
+    );
+    assert!(valid.contains("cfg.toml"), "the rest of the arguments stay");
+}
