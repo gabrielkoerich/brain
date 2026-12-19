@@ -1771,3 +1771,34 @@ fn a_late_tool_list_is_saved_and_the_client_hears_it_changed() {
     let reply = assert_answers(&agent.line(), 3);
     assert!(listed(&reply).contains(&"fresh".to_string()), "{reply}");
 }
+
+#[test]
+fn a_bridge_on_a_stalled_server_exits_at_eof_and_hands_its_spool_to_brain_save() {
+    let stub = Stub::start(|_| Reply::Never);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    Spool::new(state.clone()).save_tools(&saved_list(&["search", "remember"]));
+    let started = dir.path().join("started");
+    let fake = dir.path().join("fake-brain");
+    write(
+        &fake,
+        &format!("#!/bin/sh\necho \"$@\" >> '{}'\n", started.display()),
+    );
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut agent = Agent::start_exe(&stub.base, "no-token", dir.path(), &state, &fake);
+
+    initialize_as_claude(&mut agent);
+    assert_answers(&agent.line(), 1);
+    agent.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    agent.send(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "remember", "arguments": { "name": "stall", "body": "stallword\n" } }
+    }));
+    assert_answers(&agent.line(), 2);
+
+    // The posts to the stalled server are still open, and the exit must not wait on them
+    ends_with_notifications_only(agent);
+    eventually("the bridge never started brain save", || {
+        fs::read_to_string(&started).is_ok_and(|text| text.lines().any(|line| line == "save"))
+    });
+}
