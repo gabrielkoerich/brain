@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
@@ -251,11 +251,14 @@ impl Agent {
     }
 
     fn reply(&mut self) -> Value {
-        let line = self
-            .lines
-            .recv_timeout(REPLY_TIMEOUT)
-            .expect("the bridge sent no reply");
+        let line = self.line();
         serde_json::from_str(&line).unwrap_or_else(|err| panic!("{err}: {line}"))
+    }
+
+    fn line(&mut self) -> String {
+        self.lines
+            .recv_timeout(REPLY_TIMEOUT)
+            .expect("the bridge sent no reply")
     }
 
     fn initialize(&mut self) {
@@ -1450,4 +1453,321 @@ fn a_client_with_no_start_hook_gets_the_map_in_its_instructions() {
         let text = instructions_for(client).unwrap_or_default();
         assert!(!text.contains("code_map"), "{client}: {text}");
     }
+}
+
+/// What the stub answers to one MCP method
+enum Reply {
+    Never,
+    After {
+        delay: Duration,
+        status: u16,
+        body: String,
+        brain: bool,
+    },
+}
+
+/// An HTTP server in brain's place that answers each post by its JSON-RPC method
+struct Stub {
+    base: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl Stub {
+    fn start(answer: fn(&str) -> Reply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let stopped = Arc::clone(&stopped);
+                        thread::spawn(move || {
+                            let _ = stub_answer(stream, answer, &stopped);
+                        });
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Self { base, stop }
+    }
+}
+
+/// The flag stops the accept loop and every held connection, also when a test panics
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn stub_answer(
+    stream: TcpStream,
+    answer: fn(&str) -> Reply,
+    stopped: &AtomicBool,
+) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let (delay, status, text, brain) = match answer(message["method"].as_str().unwrap_or_default())
+    {
+        Reply::Never => (BLOCKED, 0, String::new(), false),
+        Reply::After {
+            delay,
+            status,
+            body,
+            brain,
+        } => (delay, status, body, brain),
+    };
+    let until = Instant::now() + delay;
+    while !stopped.load(Ordering::SeqCst) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if status == 0 || stopped.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    let text = text.replace("ID", &message["id"].to_string());
+    let kind = if text.starts_with('<') {
+        "text/html"
+    } else {
+        "application/json"
+    };
+    let marker = if brain {
+        format!("{BRAIN_HEADER}: 1\r\n")
+    } else {
+        String::new()
+    };
+    let mut out = stream;
+    write!(
+        out,
+        "HTTP/1.1 {status} X\r\n{marker}content-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+        text.len()
+    )?;
+    out.flush()
+}
+
+/// A JSON-RPC reply to `id`, with exactly one of a result and an error
+fn assert_answers(line: &str, id: i64) -> Value {
+    let reply: Value =
+        serde_json::from_str(line).unwrap_or_else(|err| panic!("not JSON, {err}: {line}"));
+    assert_eq!(reply["jsonrpc"], json!("2.0"), "{line}");
+    assert_eq!(reply["id"], json!(id), "{line}");
+    assert!(
+        reply.get("result").is_some() != reply.get("error").is_some(),
+        "{line}"
+    );
+    reply
+}
+
+fn saved_list(tools: &[&str]) -> Value {
+    let tools: Vec<Value> = tools
+        .iter()
+        .map(|name| json!({ "name": name, "inputSchema": { "type": "object" } }))
+        .collect();
+    json!({ "tools": tools })
+}
+
+fn listed(reply: &Value) -> Vec<String> {
+    reply["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tools in {reply}"))
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+fn initialize_as_claude(agent: &mut Agent) {
+    agent.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "claude-code", "version": "1.0" }
+        }
+    }));
+}
+
+/**
+ * Starts a session through the bridge against `base` and checks that each reply is JSON-RPC with
+ * the id it answers. `initialize` and `tools/list` must answer within `NO_WAIT` from the saved list
+ **/
+fn json_rpc_session(base: &str) -> (tempfile::TempDir, Agent) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    Spool::new(state.clone()).save_tools(&saved_list(&["search", "remember"]));
+    let mut agent = Agent::start_with(base, "no-token", dir.path(), &state);
+
+    let start = Instant::now();
+    initialize_as_claude(&mut agent);
+    let reply = assert_answers(&agent.line(), 1);
+    let took = start.elapsed();
+    assert!(took < NO_WAIT, "initialize took {took:?}");
+    assert_eq!(
+        reply["result"]["capabilities"]["tools"]["listChanged"],
+        json!(true),
+        "{reply}"
+    );
+    agent.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let start = Instant::now();
+    agent.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    let reply = assert_answers(&agent.line(), 2);
+    let took = start.elapsed();
+    assert!(took < NO_WAIT, "tools/list took {took:?}");
+    assert!(listed(&reply).contains(&"search".to_string()), "{reply}");
+
+    agent.send(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "remember", "arguments": { "name": "stall", "body": "stallword\n" } }
+    }));
+    let reply = assert_answers(&agent.line(), 3);
+    assert_queued(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default(),
+    );
+    (dir, agent)
+}
+
+/// A read, which a server that never answers holds for the bridge's whole timeout
+fn search_answers(agent: &mut Agent) {
+    agent.send(&json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": { "name": "search", "arguments": { "query": "stallword" } }
+    }));
+    assert_answers(&agent.line(), 4);
+}
+
+/// Closes the input, and every line the bridge writes before it exits is a notification
+fn ends_with_notifications_only(mut agent: Agent) {
+    drop(agent.child.stdin.take());
+    loop {
+        match agent.lines.recv_timeout(REPLY_TIMEOUT) {
+            Ok(line) => {
+                let message: Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|err| panic!("not JSON, {err}: {line}"));
+                assert_eq!(message["jsonrpc"], json!("2.0"), "{line}");
+                assert!(
+                    message["method"].is_string() && message.get("id").is_none(),
+                    "{line}"
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the bridge did not exit"),
+        }
+    }
+}
+
+#[test]
+fn a_server_that_accepts_and_never_answers_gets_a_local_initialize_in_time() {
+    let stub = Stub::start(|_| Reply::Never);
+    let (_dir, agent) = json_rpc_session(&stub.base);
+    ends_with_notifications_only(agent);
+}
+
+#[test]
+fn a_proxy_that_answers_an_html_502_never_reaches_stdout() {
+    let stub = Stub::start(|_| Reply::After {
+        delay: Duration::ZERO,
+        status: 502,
+        body: "<html><body>502 Bad Gateway</body></html>".into(),
+        brain: false,
+    });
+    let (_dir, mut agent) = json_rpc_session(&stub.base);
+    search_answers(&mut agent);
+    ends_with_notifications_only(agent);
+}
+
+#[test]
+fn a_2xx_body_that_is_not_json_rpc_never_reaches_stdout() {
+    let stub = Stub::start(|_| Reply::After {
+        delay: Duration::ZERO,
+        status: 200,
+        body: "{\"status\":\"ok\"}".into(),
+        brain: false,
+    });
+    let (_dir, mut agent) = json_rpc_session(&stub.base);
+    search_answers(&mut agent);
+    ends_with_notifications_only(agent);
+}
+
+#[test]
+fn a_late_tool_list_is_saved_and_the_client_hears_it_changed() {
+    let stub = Stub::start(|method| {
+        match method {
+        "initialize" => Reply::After {
+            delay: Duration::ZERO,
+            status: 200,
+            body: r#"{"jsonrpc":"2.0","id":ID,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"brain","version":"0"}}}"#.into(),
+            brain: true,
+        },
+        // Past the bridge's deadline, so the client gets the saved list first
+        "tools/list" => Reply::After {
+            delay: NO_WAIT,
+            status: 200,
+            body: r#"{"jsonrpc":"2.0","id":ID,"result":{"tools":[{"name":"search","inputSchema":{"type":"object"}},{"name":"fresh","inputSchema":{"type":"object"}}]}}"#.into(),
+            brain: true,
+        },
+        _ => Reply::Never,
+    }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let spool = Spool::new(state.clone());
+    spool.save_tools(&saved_list(&["search"]));
+    let mut agent = Agent::start_with(&stub.base, "no-token", dir.path(), &state);
+
+    initialize_as_claude(&mut agent);
+    let reply = assert_answers(&agent.line(), 1);
+    assert_eq!(
+        reply["result"]["serverInfo"]["version"],
+        json!("0"),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["result"]["capabilities"]["tools"]["listChanged"],
+        json!(true),
+        "{reply}"
+    );
+    agent.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    agent.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    let reply = assert_answers(&agent.line(), 2);
+    assert!(!listed(&reply).contains(&"fresh".to_string()), "{reply}");
+
+    let line = agent.line();
+    let notice: Value = serde_json::from_str(&line).unwrap_or_else(|err| panic!("{err}: {line}"));
+    assert_eq!(
+        notice,
+        json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })
+    );
+    let saved = spool.tools().unwrap_or_default();
+    assert_eq!(saved["tools"][1]["name"], json!("fresh"), "{saved}");
+
+    // The server still answers late, and the saved list the client gets now has the fresh tool
+    agent.send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
+    let reply = assert_answers(&agent.line(), 3);
+    assert!(listed(&reply).contains(&"fresh".to_string()), "{reply}");
 }
