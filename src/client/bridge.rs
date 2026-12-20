@@ -1,7 +1,7 @@
-use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, process, thread};
 
@@ -14,10 +14,13 @@ use crate::read::{code, hook};
 use crate::serve::mcp::{GROUPS_META, WRITE_TOOLS};
 use crate::vault::session::{
     self, CONNECT_TIMEOUT, Fate, Parked, Rejected, ServerStatus, Spool, SpooledWrite, UNREACHABLE,
-    messages, no_connection, queued_line, saved_line, unreachable,
+    Unreachable, messages, no_connection, queued_line, saved_line, unreachable, valid_protocol,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// `initialize`, and `tools/list` with a saved list, wait this long before the local answer. A
+/// healthy server answers in under a second, and the client's 30 s startup limit stays far off
+const DEADLINE: Duration = Duration::from_secs(2);
 /// While the server refuses connections, one read in this interval goes through as a probe
 const PROBE: Duration = Duration::from_secs(5);
 /// A probe of a down server connects for this long at most
@@ -26,6 +29,7 @@ const PROBE_CONNECT: Duration = Duration::from_millis(300);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 const PARSE_ERROR: i64 = -32700;
+const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
 const BLANK_HANDOFF: &str =
     "handoff body is empty, nothing was saved. Leave body out to read the handoff";
@@ -64,6 +68,27 @@ pub struct Bridge {
     code_served: bool,
     /// File stems of the writes this session spooled, until each is seen sent or told as refused
     sent: Vec<String>,
+    /// Takes a server answer that came after `DEADLINE`, while `run` reads
+    events: Option<mpsc::Sender<Event>>,
+    /// The client got an `initialize` result that promised `notifications/tools/list_changed`
+    list_changed: bool,
+    /// The client sent `notifications/initialized`, so it takes notifications
+    initialized: bool,
+    /// The tool list this client last got, before the code tools. The spool is shared by every
+    /// session of the machine, so it cannot tell what this client holds
+    listed: Option<Value>,
+}
+
+/// What the `run` loop acts on, in the order it comes
+enum Event {
+    Line(String),
+    /// The input ended, or failed to read
+    End(Option<io::Error>),
+    /// The server answer to a call the client already got a local answer to
+    Late {
+        method: String,
+        posted: Result<Vec<Value>>,
+    },
 }
 
 impl Bridge {
@@ -83,6 +108,10 @@ impl Bridge {
             code_mode: Mode::from_env(),
             code_served: true,
             sent: Vec::new(),
+            events: None,
+            list_changed: false,
+            initialized: false,
+            listed: None,
         }
     }
 
@@ -106,31 +135,59 @@ impl Bridge {
 
     /**
      * One JSON-RPC message per line in, one per line out. EOF on the input ends the run, and a
-     * detached `brain save` sends what the spool still holds, so the agent never waits on it
+     * detached `brain save` sends what the spool still holds, so the agent never waits on it.
+     * A thread reads the input, so a late server answer can reach the client while it is idle, and
+     * this loop alone writes the output, so a notification never splits a reply
      **/
-    pub fn run(&mut self, input: impl BufRead, mut output: impl Write) -> Result<()> {
-        self.wake();
-        let mut first = true;
-        for line in input.lines() {
-            let line = line.context("read stdin")?;
-            // The first call starts the code index of the agent's repo, detached, so no call waits on it
-            if first && self.code_mode.tools() {
-                code::index_cwd_later();
+    pub fn run(&mut self, input: impl BufRead + Send + 'static, output: impl Write) -> Result<()> {
+        let (events, inbox) = mpsc::channel();
+        self.events = Some(events.clone());
+        thread::spawn(move || {
+            for line in input.lines() {
+                let event = match line {
+                    Ok(line) => Event::Line(line),
+                    Err(err) => Event::End(Some(err)),
+                };
+                let end = matches!(event, Event::End(_));
+                if events.send(event).is_err() || end {
+                    return;
+                }
             }
+            let _ = events.send(Event::End(None));
+        });
+        self.wake();
+        let served = self.serve(&inbox, output);
+        self.events = None;
+        if self.spool.as_ref().is_some_and(Spool::has_writes) {
+            hook::send_later();
+        }
 
-            first = false;
+        served
+    }
 
-            for reply in self.handle(&line) {
+    fn serve(&mut self, inbox: &mpsc::Receiver<Event>, mut output: impl Write) -> Result<()> {
+        let mut first = true;
+        loop {
+            let replies = match inbox.recv() {
+                Ok(Event::Line(line)) => {
+                    // The first call starts the code index of the agent's repo, detached, so no call waits on it
+                    if first && self.code_mode.tools() {
+                        code::index_cwd_later();
+                    }
+
+                    first = false;
+                    self.handle(&line)
+                }
+                Ok(Event::Late { method, posted }) => self.late(&method, posted),
+                Ok(Event::End(None)) | Err(_) => return Ok(()),
+                Ok(Event::End(Some(err))) => return Err(err).context("read stdin"),
+            };
+            for reply in replies {
                 let text = serde_json::to_string(&reply)?;
                 writeln!(output, "{text}").context("write stdout")?;
             }
             output.flush().context("flush stdout")?;
         }
-        if self.spool.as_ref().is_some_and(Spool::has_writes) {
-            hook::send_later();
-        }
-
-        Ok(())
     }
 
     fn wake(&self) {
@@ -145,6 +202,18 @@ impl Bridge {
             return Vec::new();
         }
 
+        let method = serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|message| {
+                message
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        if method.as_deref() == Some("notifications/initialized") {
+            self.initialized = true;
+        }
+
         // The map computes beside the server call, and the reply gets it within the hook's limit
         let instruct = self.code_mode.tools() && unwired_initialize(line);
         let map = (instruct && self.code_mode.map())
@@ -153,6 +222,9 @@ impl Bridge {
             .map(code::start_map);
         let mut replies = self.route(line);
         self.report_rejected(&mut replies);
+        if method.as_deref() == Some("initialize") {
+            self.promise_list_changed(&mut replies);
+        }
         if instruct && self.code_served {
             let text = map.and_then(StartMap::finish).map_or_else(
                 || CODE_INSTRUCTIONS.to_string(),
@@ -175,9 +247,11 @@ impl Bridge {
         let Some(spool) = &self.spool else {
             return;
         };
+        // `get_mut`, since indexing a `Value` mutably inserts the key, and an error reply that gains
+        // a `result` is no longer JSON-RPC
         let Some(content) = replies
             .iter_mut()
-            .find_map(|reply| reply["result"]["content"].as_array_mut())
+            .find_map(|reply| reply.get_mut("result")?.get_mut("content")?.as_array_mut())
         else {
             return;
         };
@@ -207,6 +281,21 @@ impl Bridge {
                 )];
             }
         };
+        // Clients probe this before `initialize` and wait 3 s for it. The bridge speaks only the
+        // `initialize` lifecycle, and a stalled server would hold the `initialize` queued behind it
+        if message.get("method").and_then(Value::as_str) == Some("server/discover") {
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            if id.is_null() {
+                return Vec::new();
+            }
+
+            return vec![fault(
+                &id,
+                METHOD_NOT_FOUND,
+                "server/discover is not supported",
+            )];
+        }
+
         if self.code_mode.tools()
             && self.code_served
             && let Some(name) = code_tool(&message)
@@ -275,7 +364,44 @@ impl Bridge {
         } else {
             &self.agent
         };
-        let posted = self.post(&message, agent);
+        // A notification gets no answer, so a stalled server must not hold the next call behind it
+        if id.is_null() && !write {
+            let job = self.job(&message, agent);
+            let down = Arc::clone(&self.down);
+            thread::spawn(move || match job.send() {
+                Ok(_) => down.store(false, Ordering::SeqCst),
+                Err(err) => {
+                    if no_connection(&err) {
+                        down.store(true, Ordering::SeqCst);
+                    }
+
+                    eprintln!("brain mcp: {err:#}");
+                }
+            });
+            return Vec::new();
+        }
+
+        // A stalled server must not hold the client's startup, and these two have a local answer
+        let local = method == "initialize"
+            || (method == "tools/list" && self.spool.as_ref().and_then(Spool::tools).is_some());
+        let posted = if local && !id.is_null() {
+            let Some(posted) = self.post_by(&message, agent, DEADLINE) else {
+                let late = anyhow::anyhow!(
+                    "brain server did not answer {method} in {DEADLINE:?}, answered locally"
+                );
+                let mut replies = self.offline(&message, &id, &late);
+                // The server may only be slow, so the session must not start told brain is unreachable
+                for reply in &mut replies {
+                    if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut) {
+                        result.remove("instructions");
+                    }
+                }
+                return replies;
+            };
+            posted
+        } else {
+            self.post(&message, agent)
+        };
         match &posted {
             Ok(_) => self.down.store(false, Ordering::SeqCst),
             Err(err) if no_connection(err) => self.down.store(true, Ordering::SeqCst),
@@ -290,16 +416,20 @@ impl Bridge {
                     self.code_served = served;
                 }
                 if method == "initialize" {
-                    self.protocol = replies
-                        .iter()
-                        .find_map(|reply| reply["result"]["protocolVersion"].as_str())
-                        .map(str::to_string);
+                    self.protocol = chosen_protocol(&replies);
+                    self.save_protocol();
                 }
                 if method == "tools/list"
                     && let Some(spool) = &self.spool
                     && let Some(list) = replies.iter().find_map(|reply| reply.get("result"))
                 {
                     spool.save_tools(list);
+                }
+                if method == "tools/list" {
+                    self.listed = replies
+                        .iter()
+                        .find_map(|reply| reply.get("result"))
+                        .cloned();
                 }
                 let mut replies = replies;
                 if method == "tools/list" && self.code_mode.tools() && self.code_served {
@@ -346,7 +476,15 @@ impl Bridge {
                     .as_str()
                     .unwrap_or(PROTOCOL)
                     .to_string();
-                self.protocol = Some(version.clone());
+                // The client's version can be newer than the server knows, and the server answers
+                // 400 to a header it does not know. With no header it assumes a version it knows
+                self.protocol = self.spool.as_ref().and_then(Spool::protocol).map(|saved| {
+                    if valid_protocol(&version) && version < saved {
+                        version.clone()
+                    } else {
+                        saved
+                    }
+                });
                 vec![json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -361,6 +499,7 @@ impl Bridge {
             // With no saved list the client gets the outage, not a list of the code tools alone
             Some("tools/list") => match self.spool.as_ref().and_then(Spool::tools) {
                 Some(mut list) => {
+                    self.listed = Some(list.clone());
                     if let Some(served) = serves_code(&list) {
                         self.code_served = served;
                     }
@@ -411,30 +550,216 @@ impl Bridge {
         Ok(key)
     }
 
+    /**
+     * Adds `listChanged` to an `initialize` result, since the bridge sends that notification
+     * itself when a late `tools/list` answer differs from the list it served
+     **/
+    fn promise_list_changed(&mut self, replies: &mut [Value]) {
+        for reply in replies {
+            let Some(capabilities) = reply
+                .get_mut("result")
+                .and_then(|result| result.get_mut("capabilities"))
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            let tools = capabilities
+                .entry("tools")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(tools) = tools.as_object_mut() {
+                tools.insert("listChanged".into(), Value::Bool(true));
+                self.list_changed = true;
+            }
+        }
+    }
+
+    /**
+     * A server answer that came after the client got the local one. A `tools/list` answer replaces
+     * the saved list, and when it differs the client hears `notifications/tools/list_changed`
+     **/
+    fn late(&mut self, method: &str, posted: Result<Vec<Value>>) -> Vec<Value> {
+        match &posted {
+            Ok(_) => self.down.store(false, Ordering::SeqCst),
+            Err(err) if no_connection(err) => self.down.store(true, Ordering::SeqCst),
+            Err(_) => {}
+        }
+        let replies = match posted {
+            Ok(replies) => replies,
+            Err(err) => {
+                eprintln!("brain mcp: late {method}: {err:#}");
+                return Vec::new();
+            }
+        };
+        if method == "initialize" {
+            if let Some(version) = chosen_protocol(&replies) {
+                self.protocol = Some(version);
+                self.save_protocol();
+            }
+
+            return Vec::new();
+        }
+
+        if method != "tools/list" {
+            return Vec::new();
+        }
+
+        let Some(spool) = &self.spool else {
+            return Vec::new();
+        };
+        let Some(list) = replies.iter().find_map(|reply| reply.get("result")) else {
+            return Vec::new();
+        };
+        spool.save_tools(list);
+        if let Some(served) = serves_code(list) {
+            self.code_served = served;
+        }
+        if !self.list_changed || !self.initialized || self.listed.as_ref() == Some(list) {
+            return Vec::new();
+        }
+
+        vec![json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })]
+    }
+
+    fn save_protocol(&self) {
+        if let (Some(spool), Some(version)) = (&self.spool, &self.protocol) {
+            spool.save_protocol(version);
+        }
+    }
+
+    fn job(&self, message: &Value, agent: &ureq::Agent) -> Post {
+        // The server refuses an `initialize` whose header names another version than its body
+        let initialize = message.get("method").and_then(Value::as_str) == Some("initialize");
+        Post {
+            base: self.base.clone(),
+            token: self.token.clone(),
+            protocol: self.protocol.clone().filter(|_| !initialize),
+            agent: agent.clone(),
+            message: message.clone(),
+        }
+    }
+
     fn post(&self, message: &Value, agent: &ureq::Agent) -> Result<Vec<Value>> {
+        self.job(message, agent).send()
+    }
+
+    /**
+     * Posts on its own thread and waits until `deadline`. None means the deadline passed, and the
+     * answer goes to the `run` loop as `Event::Late` when it comes. The thread sends on `direct`
+     * under its lock, so once this side takes the sender the answer can only go the late way
+     **/
+    fn post_by(
+        &self,
+        message: &Value,
+        agent: &ureq::Agent,
+        deadline: Duration,
+    ) -> Option<Result<Vec<Value>>> {
+        let (answer, answered) = mpsc::channel();
+        let direct = Arc::new(Mutex::new(Some(answer)));
+        let job = self.job(message, agent);
+        let method = message["method"].as_str().unwrap_or_default().to_string();
+        let events = self.events.clone();
+        let shared = Arc::clone(&direct);
+        thread::spawn(move || {
+            let posted = job.send();
+            let waiting = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let posted = match waiting.as_ref() {
+                Some(answer) => match answer.send(posted) {
+                    Ok(()) => return,
+                    Err(mpsc::SendError(posted)) => posted,
+                },
+                None => posted,
+            };
+            drop(waiting);
+            if let Some(events) = events {
+                let _ = events.send(Event::Late { method, posted });
+            }
+        });
+        if let Ok(posted) = answered.recv_timeout(deadline) {
+            return Some(posted);
+        }
+
+        direct.lock().unwrap_or_else(PoisonError::into_inner).take();
+        answered.try_recv().ok()
+    }
+}
+
+/// One post to the server's `/mcp`, owned, so it can run on a thread of its own
+struct Post {
+    base: String,
+    token: String,
+    protocol: Option<String>,
+    agent: ureq::Agent,
+    message: Value,
+}
+
+impl Post {
+    /**
+     * The replies, each a JSON-RPC message. A body that is not, as from a proxy that answers 2xx in
+     * brain's place, is `Unreachable`, so the client never reads it and the local answer applies
+     **/
+    fn send(self) -> Result<Vec<Value>> {
+        let message = self.message;
         let write = SpooledWrite {
             path: "mcp".into(),
-            protocol: self.protocol.clone(),
-            body: message.clone(),
+            protocol: self.protocol,
+            body: message,
         };
         // 202 answers a notification with an empty body, and the server has nothing to say back
-        let send = if is_write(message) {
+        let send = if is_write(&write.body) {
             session::send
         } else {
             session::send_read
         };
-        let body = send(agent, &self.base, &self.token, &write).map_err(|err| match err
-            .downcast::<ServerStatus>()
-        {
-            Ok(status) => anyhow::anyhow!(
-                "brain server returned {}: {}",
-                status.code,
-                short(&status.body)
-            ),
-            Err(err) => err,
-        })?;
+        let body =
+            send(&self.agent, &self.base, &self.token, &write).map_err(|err| match err
+                .downcast::<ServerStatus>()
+            {
+                Ok(status) => anyhow::anyhow!(
+                    "brain server returned {}: {}",
+                    status.code,
+                    short(&status.body)
+                ),
+                Err(err) => err,
+            })?;
+        let id = write.body.get("id").cloned().unwrap_or(Value::Null);
         messages(&body)
+            .and_then(|replies| answers(replies, &id))
+            .map_err(|err| Unreachable(format!("{err:#}: {}", short(&body))).into())
     }
+}
+
+/**
+ * Keeps `replies` when each is JSON-RPC 2.0, a notification or a reply to `id`, and a call with an
+ * id gets a reply to it
+ **/
+fn answers(replies: Vec<Value>, id: &Value) -> Result<Vec<Value>> {
+    let valid = |reply: &Value| {
+        reply["jsonrpc"] == json!("2.0")
+            && (reply["method"].is_string()
+                || (&reply["id"] == id
+                    && (reply.get("result").is_some() ^ reply.get("error").is_some())))
+    };
+    if let Some(bad) = replies.iter().find(|reply| !valid(reply)) {
+        anyhow::bail!(
+            "brain server sent a message that is not a JSON-RPC answer to {id}: {}",
+            short(&bad.to_string())
+        );
+    }
+
+    if !id.is_null() && !replies.iter().any(|reply| &reply["id"] == id) {
+        anyhow::bail!("brain server sent no answer to {id}");
+    }
+
+    Ok(replies)
+}
+
+/// The protocol version the server chose in its `initialize` result
+fn chosen_protocol(replies: &[Value]) -> Option<String> {
+    replies
+        .iter()
+        .find_map(|reply| reply["result"]["protocolVersion"].as_str())
+        .filter(|version| valid_protocol(version))
+        .map(str::to_string)
 }
 
 /// Told to a client that has no session start hook, with its map
@@ -705,9 +1030,12 @@ fn short(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use super::*;
     use crate::read::code;
     use crate::read::code::Mode;
+    use crate::testing::NO_WAIT;
 
     fn with_project(message: Value) -> Value {
         let mut message = message;
@@ -892,6 +1220,108 @@ mod tests {
         assert!(replies[0].get("result").is_none(), "{}", replies[0]);
         assert!(replies[1].get("result").is_none(), "{}", replies[1]);
         assert_eq!(replies[2]["result"]["tools"], json!(code::tool_list()));
+    }
+
+    #[test]
+    fn a_late_tool_list_is_told_once_promised_and_only_when_it_differs_from_the_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path().to_path_buf());
+        let old = json!({ "tools": [{ "name": "search" }] });
+        let new = json!({ "tools": [{ "name": "search" }, { "name": "fresh" }] });
+        spool.save_tools(&old);
+        let mut bridge = Bridge::new("http://127.0.0.1:1", "t", None);
+        bridge.spool = Some(spool.clone());
+        let reply = |list: &Value| Ok(vec![json!({ "jsonrpc": "2.0", "id": 2, "result": list })]);
+        let changed =
+            vec![json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })];
+
+        // The server refuses, so the client gets the saved list
+        bridge.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string());
+        bridge.initialized = true;
+        assert!(
+            bridge.late("tools/list", reply(&new)).is_empty(),
+            "never promised"
+        );
+        bridge.list_changed = true;
+        bridge.initialized = false;
+        assert!(
+            bridge.late("tools/list", reply(&new)).is_empty(),
+            "not initialized"
+        );
+        bridge.initialized = true;
+        assert!(
+            bridge.late("tools/list", reply(&old)).is_empty(),
+            "the list it got"
+        );
+
+        // Another session saved the new list first, and this client still holds the old one
+        spool.save_tools(&new);
+        assert_eq!(bridge.late("tools/list", reply(&new)), changed);
+        assert_eq!(spool.tools(), Some(new));
+    }
+
+    #[test]
+    fn a_stalled_server_gets_a_local_initialize_that_never_calls_it_unreachable() {
+        // Bound and never accepted, so the connection opens and the request never gets an answer
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut bridge = Bridge::new(&base, "t", None);
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL, "clientInfo": { "name": "claude-code" } }
+        });
+        let start = Instant::now();
+        let replies = bridge.handle(&initialize.to_string());
+        assert!(start.elapsed() < NO_WAIT, "took {:?}", start.elapsed());
+        assert_eq!(replies.len(), 1);
+        let result = &replies[0]["result"];
+        assert_eq!(result["capabilities"]["tools"]["listChanged"], json!(true));
+        assert!(result.get("instructions").is_none(), "{result}");
+    }
+
+    #[test]
+    fn an_error_reply_never_gains_a_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bridge = Bridge::new("http://127.0.0.1:1", "t", None);
+        bridge.spool = Some(Spool::new(dir.path().to_path_buf()));
+        let replies = bridge.handle(&call("search", &json!({ "query": "deploy" })).to_string());
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["error"]["message"], json!(UNREACHABLE));
+        assert!(replies[0].get("result").is_none(), "{}", replies[0]);
+    }
+
+    #[test]
+    fn answers_keep_json_rpc_and_refuse_the_rest() {
+        let id = json!(3);
+        let reply = json!({ "jsonrpc": "2.0", "id": 3, "result": {} });
+        let progress = json!({ "jsonrpc": "2.0", "method": "notifications/progress" });
+        let kept = answers(vec![progress.clone(), reply.clone()], &id).unwrap();
+        assert_eq!(kept, vec![progress, reply]);
+
+        for bad in [
+            json!({ "status": "ok" }),
+            json!({ "jsonrpc": "2.0", "id": 4, "result": {} }),
+            json!({ "jsonrpc": "2.0", "id": 3, "result": {}, "error": {} }),
+            json!({ "jsonrpc": "2.0", "id": 3 }),
+        ] {
+            assert!(answers(vec![bad.clone()], &id).is_err(), "{bad}");
+        }
+        assert!(answers(Vec::new(), &id).is_err());
+        assert!(answers(Vec::new(), &Value::Null).is_ok());
+    }
+
+    #[test]
+    fn a_protocol_version_that_is_not_a_date_is_never_chosen() {
+        let reply = |version: &str| {
+            vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": version } })]
+        };
+        assert_eq!(
+            chosen_protocol(&reply("2025-06-18")).as_deref(),
+            Some("2025-06-18")
+        );
+        for bad in ["2025-06-18\r\nx-evil: 1", "", "latest", "2025-6-18"] {
+            assert_eq!(chosen_protocol(&reply(bad)), None, "{bad:?}");
+        }
     }
 
     #[test]
