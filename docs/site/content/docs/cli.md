@@ -59,6 +59,7 @@ Writes are queued locally and sent in the background, so they never wait for the
 | `collect` | Parse Claude Code, Codex, opencode and grok sessions and write redacted archives to `raw/`. `--install` runs it on a timer with launchd, on macOS | `brain collect --agent claude --limit 20` |
 | `save` | Send the spooled writes and sessions. With `--session`, push that session too and ask the server to distill it. `--hook` runs it as a Claude Code hook | `brain save` |
 | `distill` | Turn collected sessions into learnings. `--reduce` deduplicates them and appends them to the learnings topics | `brain distill --limit 10` |
+| `export` | Write agent sessions and notes as chat JSONL (`train.jsonl`, `valid.jsonl`) for a LoRA fine-tune. It reads the files, so it runs beside a server. Personal and finance rows, `session_agents` streams, daily notes and superseded or archived notes stay out, thinking is dropped, each tool call becomes an assistant message with `tool_calls` followed by a `tool` message with its clipped output, and every message is redacted again. The newest docs, 5% by default, go to `valid.jsonl` | `brain export ./training --max-bytes 16000` |
 | `import claude-memory` | Copy Claude Code memory files into the vault | `brain import claude-memory` |
 
 ## The code index
