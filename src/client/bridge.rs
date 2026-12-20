@@ -404,7 +404,13 @@ impl Bridge {
         };
         match &posted {
             Ok(_) => self.down.store(false, Ordering::SeqCst),
-            Err(err) if no_connection(err) => self.down.store(true, Ordering::SeqCst),
+            Err(err) if no_connection(err) => {
+                self.down.store(true, Ordering::SeqCst);
+                // The read just checked the server, so the next one waits `PROBE` like after a probe
+                if !write {
+                    self.probed = Some(Instant::now());
+                }
+            }
             Err(_) => {}
         }
         match posted {
@@ -1277,6 +1283,22 @@ mod tests {
         let result = &replies[0]["result"];
         assert_eq!(result["capabilities"]["tools"]["listChanged"], json!(true));
         assert!(result.get("instructions").is_none(), "{result}");
+    }
+
+    #[test]
+    fn a_read_refused_while_brain_seemed_up_starts_the_probe_interval() {
+        let mut bridge = Bridge::new("http://127.0.0.1:1", "t", None);
+        let read = call("search", &json!({ "query": "deploy" })).to_string();
+        let replies = bridge.handle(&read);
+        assert_eq!(replies[0]["error"]["message"], json!(UNREACHABLE));
+
+        // Bound and never accepted, so a request that goes out never gets an answer
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        bridge.base = format!("http://{}", listener.local_addr().unwrap());
+        let start = Instant::now();
+        let replies = bridge.handle(&read);
+        assert!(start.elapsed() < NO_WAIT, "took {:?}", start.elapsed());
+        assert_eq!(replies[0]["error"]["message"], json!(UNREACHABLE));
     }
 
     #[test]
