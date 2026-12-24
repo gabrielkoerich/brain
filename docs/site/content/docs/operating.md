@@ -66,7 +66,7 @@ Restoring a vault and sources without `index.db` loses the tokens, so every clie
 1. Copy `index.db` and `personal.db` aside.
 2. Replace the binary or rebuild the image, then restart brain.
 
-A new release can carry a database migration, which runs when brain opens the index. Migrations only go forward. An older binary refuses an index that a newer one migrated, with `index schema N is newer than this binary`. To roll back, stop brain, put the copies from step 1 back and start the older binary.
+A new release can carry a database migration, which runs when brain opens the index. Migrations only go forward. An older binary refuses an index that a newer one migrated, with `index schema N is newer than this binary`. To roll back, stop brain, put the copies from step 1 back and start the older binary. An older binary also refuses to start with a `brain.toml` key it does not know, such as `extra_folders`, so take out the keys you added for the newer release first.
 
 The search models record their name and dimension with each vector. When a release changes the model, brain ignores the old vectors and embeds again in the background, and search uses keywords for the passages that wait.
 
