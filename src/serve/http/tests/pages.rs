@@ -1079,6 +1079,9 @@ fn the_search_box_completes_titles_and_a_note_shows_who_links_to_it() {
     let (status, body) = request(&base, None, "/ui/assets/app.js");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("/ui/api/complete"), "{body}");
+    // A folder opens in place only at the width where the stylesheet makes the left column a drawer
+    let phone = "(max-width: 719px)";
+    assert!(body.contains(&format!("matchMedia(\"{phone}\")")), "{body}");
     // The client gunzips the module, so the body is wasm only when the server sent the encoding
     let mut wasm = http_agent()
         .get(format!("{base}/ui/assets/calc.wasm"))
@@ -1090,6 +1093,7 @@ fn the_search_box_completes_titles_and_a_note_shows_who_links_to_it() {
 
     // The stylesheet names each font by hash, and the server serves exactly those names
     let (_, css) = request(&base, None, "/ui/assets/app.css");
+    assert!(css.contains(&format!("@media {phone} {{")), "{css}");
     for (name, _) in ui::fonts() {
         assert!(css.contains(&format!("/ui/assets/fonts/{name}")), "{css}");
         let mut font = http_agent()
