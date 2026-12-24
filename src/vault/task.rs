@@ -1436,8 +1436,10 @@ mod tests {
             let writer = Writer::spawn_configured(&config, None, None, None).unwrap();
             ingest::ingest(&config, &writer).unwrap();
             if !lands_on_replay {
-                // A later task changes the file, and the replay still finds its own line
+                // A later task and the owner change the file, and the replay still finds its own line
                 add_keyed(&config, &writer, "blogger", (BLOG, "later"), "k-2").unwrap();
+                let text = fs::read_to_string(&file).unwrap();
+                write(&file, &text.replace("# blog todo", "# Blog tasks"));
             }
             expire_claims(&config);
             let answer = add_keyed(&config, &writer, "blogger", task, "k-1").unwrap();
@@ -1702,5 +1704,27 @@ mod tests {
             report.moves.iter().all(|next| next.path != BLOG),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn a_task_whose_commit_failed_frees_its_key_and_lands_on_retry() {
+        let tree = Tree::new();
+        let index = Connection::open(tree.config.index_db()).unwrap();
+        for (client, path, event) in [
+            ("blogger", BLOG, "INSERT"),
+            ("agent", "vault/projects/shop/todo.md", "UPDATE"),
+        ] {
+            let try_add = || add_keyed(&tree.config, &tree.writer, client, (path, "draft"), "k-1");
+            index
+                .execute_batch(&format!(
+                    "CREATE TRIGGER stop BEFORE {event} ON docs BEGIN SELECT RAISE(ABORT, 'stop'); END"
+                ))
+                .unwrap();
+            try_add().unwrap_err();
+            index.execute_batch("DROP TRIGGER stop").unwrap();
+            try_add().unwrap();
+            let text = tree.file(path.split_once('/').unwrap().1);
+            assert_eq!(text.matches("- [ ] draft\n").count(), 1, "{text}");
+        }
     }
 }
