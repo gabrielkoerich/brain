@@ -556,6 +556,10 @@ fn create_todo(
     }
 
     check_slug(project, "project")?;
+    if redact::redact(project).text != project {
+        return Err(BadQuery("project is invalid".into()).into());
+    }
+
     let file = real_file(vault, path)?;
     if file.try_exists()? {
         // Its frontmatter may name another scope, so it waits for the watcher to index it
@@ -1643,5 +1647,25 @@ mod tests {
         assert!(blogger.is_empty(), "{blogger:?}");
         let stats = ingest::ingest(&config, &writer).unwrap();
         assert_eq!((stats.upserted, stats.deleted), (0, 0), "{stats:?}");
+    }
+
+    #[test]
+    fn a_secret_as_the_project_name_is_refused_and_never_stored() {
+        let tree = Tree::new();
+        let path = format!("vault/projects/{}/todo.md", redact::github_token());
+        let err = add(
+            &tree.config,
+            &tree.writer,
+            &access("owner"),
+            &path,
+            "draft",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.downcast_ref::<BadQuery>().is_some(), "{err:#}");
+        assert!(!err.to_string().contains("ghp_"), "{err:#}");
+        let rel = path.split_once('/').unwrap().1;
+        assert!(!tree.config.vault.join(rel).exists());
     }
 }
