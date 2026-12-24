@@ -165,6 +165,8 @@ With `[context] budget_tokens` set, the profile notes and the entries of the mem
 | `task_add` | Append a `- [ ]` task to a vault note, or to today's daily note for the owner | `target` (required, a note path or `daily`), `text` (required, one line), `due` (such as `2026-11-05`) |
 | `task_done` | Mark a task done | `path`, `line` and `hash` from `tasks`, all required. A changed line fails with a conflict |
 
+`task_add` creates `vault/projects/<project>/todo.md` when it is missing, where `vault` is the name of the vault source. The new note has the scope `project`, and the token needs a write grant for that project. Any other missing note is refused with `not found`, so a typo does not create a note, and the refusal names the todo path to use. A token without the grant gets `forbidden` for a project's todo whether the note exists or not.
+
 ### Group `query`
 
 | Tool | What it does | Arguments |

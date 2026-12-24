@@ -471,3 +471,54 @@ fn a_group_turned_off_is_not_listed_and_its_tools_are_unknown() {
     );
     assert!(!failed, "{text}");
 }
+
+#[test]
+fn task_add_creates_only_a_project_todo_and_only_under_a_grant() {
+    let tree = Tree::new();
+    let agent = token::add(&tree.config, "agent").unwrap();
+    let writer = Writer::open(&tree.config).unwrap();
+    let server = spawn(
+        tree.config.clone(),
+        writer,
+        &tree.acl,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let base = server.base();
+    let add = |target: &str| {
+        call(
+            &base,
+            &agent,
+            "task_add",
+            &serde_json::json!({ "target": target, "text": "firstword" }),
+        )
+    };
+
+    let (failed, text) = add("vault/projects/shop/todo.md");
+    assert!(!failed, "{text}");
+    for (tool, args) in [
+        ("tasks", serde_json::json!({ "project": "shop" })),
+        ("search", serde_json::json!({ "query": "firstword" })),
+        (
+            "since",
+            serde_json::json!({ "since": "2000-01-01T00:00:00Z", "project": "shop" }),
+        ),
+    ] {
+        let (failed, text) = call(&base, &agent, tool, &args);
+        assert!(!failed, "{tool}: {text}");
+        assert!(
+            text.contains("vault/projects/shop/todo.md"),
+            "{tool}: {text}"
+        );
+    }
+
+    let (failed, text) = add("vault/projects/shop/tood.md");
+    assert!(failed, "{text}");
+    assert_eq!(
+        text,
+        "not found: no doc vault/projects/shop/tood.md, a missing note is created only at vault/projects/shop/todo.md"
+    );
+    let (failed, text) = add("vault/projects/no-grant/todo.md");
+    assert!(failed, "{text}");
+    assert_eq!(text, "forbidden: outside this token's grants");
+}

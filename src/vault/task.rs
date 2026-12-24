@@ -1,19 +1,20 @@
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 use std::{error, fs};
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
-use crate::store::errors::{BadQuery, DocMissing};
+use crate::store::errors::{BadQuery, DocMissing, check_slug};
 use crate::store::sqlite::{Db, open_reader};
 use crate::store::tasks::{self, Tasks, checkbox, hash_of, line_hash, valid_date};
-use crate::vault::write::{self, Claimed, Key, Planned, Replayed, WriteDeny};
+use crate::vault::write::{self, Claimed, Key, NewRow, NoteText, Planned, Replayed, WriteDeny};
 use crate::{
     clock,
     text::redact,
@@ -250,7 +251,7 @@ fn set(
         .and_then(|line| line.checked_sub(1))
         .ok_or_else(|| BadQuery("line numbers start at 1".into()))?;
     let hash = hash.to_string();
-    let content = change_file(config, writer, access, path, key, move |content| {
+    let content = change_file(config, writer, access, (path, None), key, move |content| {
         let mut lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
         let raw = lines.get(index).ok_or(TaskStale)?;
         let body = raw.trim_end_matches(['\n', '\r']);
@@ -288,7 +289,8 @@ fn with_mark(line: &str, at: usize, mark: &str) -> String {
     out
 }
 
-/// Appends `- [ ] text` to a note, or to today's daily note when `target` is `daily`
+/// Appends `- [ ] text` to a note, or to today's daily note when `target` is `daily`. A project's
+/// missing `todo.md` is created with the task, any other missing note is refused
 pub fn add(
     config: &Config,
     writer: &Writer,
@@ -317,16 +319,47 @@ pub fn add(
         Some(due) => format!("- [ ] {text} due:{due}\n"),
         None => format!("- [ ] {text}\n"),
     };
-    let content = change_file(config, writer, access, &path, key, move |content| {
+    let todo = todo_project(config, &path);
+    let content = change_file(config, writer, access, (&path, todo), key, move |content| {
         let mut out = content.to_string();
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         out.push_str(&item);
         Ok(Some(out))
-    })?;
+    })
+    .map_err(|err| name_todo(config, &path, err))?;
     let last = content.split_inclusive('\n').count().saturating_sub(1);
     changed_at(&path, &content, last)
+}
+
+/// The project of a `<vault>/projects/<project>/todo.md` path, not checked to be a valid name
+fn todo_project<'a>(config: &Config, path: &'a str) -> Option<&'a str> {
+    let vault = write::vault_source(config).ok()?;
+    let project = path
+        .strip_prefix(vault.name.as_str())?
+        .strip_prefix("/projects/")?
+        .strip_suffix("/todo.md")?;
+    (!project.contains('/')).then_some(project)
+}
+
+/// Adds the todo path to use to the refusal of a missing note. It comes from the path the caller
+/// sent, so it says nothing about what exists
+fn name_todo(config: &Config, path: &str, err: anyhow::Error) -> anyhow::Error {
+    let (Some(DocMissing(_)), Ok(vault)) = (err.downcast_ref(), write::vault_source(config)) else {
+        return err;
+    };
+    let project = path
+        .split_once("/projects/")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(project, _)| project)
+        .filter(|project| check_slug(project, "project").is_ok())
+        .unwrap_or("<project>");
+    DocMissing(format!(
+        "{path}, a missing note is created only at {}/projects/{project}/todo.md",
+        vault.name
+    ))
+    .into()
 }
 
 fn changed_at(path: &str, content: &str, index: usize) -> Result<Changed> {
@@ -354,7 +387,7 @@ fn change_file(
     config: &Config,
     writer: &Writer,
     access: &Access,
-    path: &str,
+    (path, todo): (&str, Option<&str>),
     key: Option<&Key>,
     change: impl FnOnce(&str) -> Result<Option<String>> + Send + 'static,
 ) -> Result<String> {
@@ -365,6 +398,7 @@ fn change_file(
     let (tx, rx) = mpsc::channel();
     writer.apply(Box::new(VaultJob {
         path: path.to_string(),
+        todo: todo.map(str::to_string),
         access: access.clone(),
         key: key.cloned(),
         work: Mutex::new(Some((Box::new(change), tx))),
@@ -374,6 +408,8 @@ fn change_file(
 
 struct VaultJob {
     path: String,
+    /// The project whose todo this path is, when a missing note may be created
+    todo: Option<String>,
     access: Access,
     key: Option<Key>,
     work: Mutex<Option<(Change, mpsc::Sender<String>)>>,
@@ -388,7 +424,8 @@ impl Apply for VaultJob {
         let Some((change, reply)) = work else {
             return failed(anyhow::anyhow!("task job ran twice"));
         };
-        match vault_change(cx, &self.path, &self.access, self.key.as_ref(), change) {
+        let target = (self.path.as_str(), self.todo.as_deref());
+        match vault_change(cx, target, &self.access, self.key.as_ref(), change) {
             Ok((written, content, embeds)) => {
                 let _ = reply.send(content);
                 ApplyOut {
@@ -414,7 +451,7 @@ type VaultOut = (Written, String, Vec<(Db, i64)>);
 
 fn vault_change(
     cx: &ApplyCx<'_>,
-    path: &str,
+    (path, todo): (&str, Option<&str>),
     access: &Access,
     key: Option<&Key>,
     change: Change,
@@ -444,12 +481,14 @@ fn vault_change(
             )
             .optional()?;
         if let Some(row) = row {
-            found = Some((db, conn, row));
+            found = Some((db, row));
             break;
         }
     }
-    let (db, conn, (id, rev, scope, project, always)) =
-        found.ok_or_else(|| DocMissing(path.to_string()))?;
+    let Some((db, (id, rev, scope, project, always))) = found else {
+        let project = todo.ok_or_else(|| DocMissing(path.to_string()))?;
+        return create_todo(cx, path, project, access, key, change);
+    };
     if !access.allows_write(&scope, project.as_deref()) {
         return Err(AclDeny.into());
     }
@@ -461,6 +500,10 @@ fn vault_change(
     let file = write::file_of(config, path)?;
     let old = match fs::read_to_string(&file) {
         Ok(text) => text,
+        // A plain error, which a client's spool retries once the watcher has dropped the row
+        Err(err) if err.kind() == ErrorKind::NotFound && todo.is_some() => {
+            bail!("{path} was removed and is still in the index, try again");
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Err(DocMissing(path.to_string()).into());
         }
@@ -479,9 +522,107 @@ fn vault_change(
         return Ok((written(rev), old, Vec::new()));
     };
 
-    let other = match db {
-        Db::Index => cx.personal,
-        Db::Personal => cx.index,
+    land(cx, db, file, &old, &new, key, |tx, hash| {
+        tx.execute(
+            "UPDATE docs SET hash = ?1, rev = ?2 WHERE id = ?3",
+            params![hash, rev + 1, id],
+        )?;
+        Ok(id)
+    })?;
+    Ok((written(rev + 1), new, vec![(db, id)]))
+}
+
+/// Creates a project's todo note with the first task. The grant is checked first, so a token
+/// without it gets the answer an existing note gives it
+fn create_todo(
+    cx: &ApplyCx<'_>,
+    path: &str,
+    project: &str,
+    access: &Access,
+    key: Option<&Key>,
+    change: Change,
+) -> Result<VaultOut> {
+    if !access.allows_write("project", Some(project)) {
+        return Err(AclDeny.into());
+    }
+
+    check_slug(project, "project")?;
+    let file = write::file_of(cx.config.context("writer has no vault")?, path)?;
+    if file.try_exists()? {
+        // Its frontmatter may name another scope, so it waits for the watcher to index it
+        bail!("{path} is on disk and not in the index yet, try again");
+    }
+
+    let title = format!("{project} todo");
+    // No dates, since a task write does not move `updated` and decay would archive a list in use
+    let mut head = write::render_note(&NoteText {
+        name: "todo",
+        title: &title,
+        doc_type: "doc",
+        scope: "project",
+        project: Some(project),
+        status: "active",
+        always: false,
+        supersedes: &[],
+        source: None,
+        agent: None,
+        created: None,
+        updated: None,
+        body: &format!("# {title}"),
+    });
+    head.push('\n');
+    let new = change(&head)?.context("a new todo needs a task")?;
+    let mut written = Written {
+        id: String::new(),
+        path: path.to_string(),
+        rev: 1,
+        status: "active".into(),
+        scope: "project".into(),
+        project: Some(project.to_string()),
+        superseded: Vec::new(),
+    };
+    // The claim starts from the head, so a replay after a crash looks for the task line alone
+    let id = land(cx, Db::Index, file, &head, &new, key, |tx, hash| {
+        let id = write::insert_doc(
+            tx,
+            &NewRow {
+                path,
+                hash,
+                rev: 1,
+                title: &title,
+                doc_type: "doc",
+                scope: "project",
+                project: Some(project),
+                status: "active",
+                created: None,
+                updated: None,
+                agent: None,
+                source: None,
+                name: Some("todo"),
+                always: false,
+            },
+        )?;
+        written.id = write::doc_id(Db::Index, id);
+        write::log_event(tx, "task_add", &serde_json::to_string(&written)?)?;
+        Ok(id)
+    })?;
+    Ok((written, new, vec![(Db::Index, id)]))
+}
+
+/// Writes `new` to the file and commits its row, which `row` stores under the hash it gets, with
+/// the text, links and tasks the row holds
+fn land(
+    cx: &ApplyCx<'_>,
+    db: Db,
+    file: PathBuf,
+    old: &str,
+    new: &str,
+    key: Option<&Key>,
+    row: impl FnOnce(&Transaction<'_>, &str) -> Result<i64>,
+) -> Result<i64> {
+    let (conn, other) = match db {
+        Db::Index => (cx.index, cx.personal),
+        Db::Personal => (cx.personal, cx.index),
     };
     // The claim commits before the file changes, so a replay after a crash never writes twice
     if let Some(key) = key {
@@ -489,44 +630,41 @@ fn vault_change(
         key.claim(cx.index, &claimed)?;
     }
 
-    let commit = || -> Result<()> {
+    let commit = || -> Result<i64> {
         let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "UPDATE docs SET hash = ?1, rev = ?2 WHERE id = ?3",
-            params![write::sha256_hex(new.as_bytes()), rev + 1, id],
-        )?;
-        let redacted = redact::redact(&new).text;
+        let id = row(&tx, &write::sha256_hex(new.as_bytes()))?;
+        let redacted = redact::redact(new).text;
         write::replace_body(&tx, other, db, id, redacted.as_bytes())?;
         // The redacted text can have fewer lines, and a toggle needs the line numbers of the file
         let tags = crate::parse("note.md", &redacted).tags;
-        tasks::store(&tx, id, &Tasks::scan(&new, &tags))?;
+        tasks::store(&tx, id, &Tasks::scan(new, &tags))?;
         write::commit_files(
             tx,
             None,
             &[Planned {
                 path: file,
-                bytes: Some(new.clone().into_bytes()),
+                bytes: Some(new.as_bytes().to_vec()),
             }],
-        )
+        )?;
+        Ok(id)
     };
-    if let Err(err) = commit() {
+    commit().inspect_err(|_| {
         if let Some(key) = key {
             key.release(cx.index);
         }
-        return Err(err);
-    }
-
-    Ok((written(rev + 1), new, vec![(db, id)]))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::result;
+    use std::{result, thread};
+
+    use rusqlite::types::Value;
 
     use super::*;
     use crate::vault::write::{CRASH_AFTER_RENAME, CRASH_BEFORE_RENAME, LOST};
-    use crate::{config, store::acl, upkeep::ingest, vault::write};
+    use crate::{config, read::since, store::acl, upkeep::ingest, vault::write};
 
     struct Tree {
         config: Config,
@@ -539,6 +677,12 @@ mod tests {
         grants = [
           { scope = "global", perm = "read" },
           { scope = "project", project = "shop", perm = "write" },
+        ]
+
+        [client.blogger]
+        grants = [
+          { scope = "project", project = "blog", perm = "write" },
+          { scope = "project", project = "123", perm = "write" },
         ]
 
         [client.owner]
@@ -1100,5 +1244,302 @@ mod tests {
         let text = fs::read_to_string(&file).unwrap();
         assert_eq!(text.matches("fix the sink").count(), 1, "{text}");
         assert!(!claims(&config)[0].contains("fix the sink"));
+    }
+
+    const BLOG: &str = "vault/projects/blog/todo.md";
+
+    /// One keyed `task_add` as the MCP tool runs it
+    fn add_keyed(
+        config: &Config,
+        writer: &Writer,
+        client: &str,
+        (path, text): (&str, &str),
+        key: &str,
+    ) -> Result<String> {
+        write::once(config, writer, client, Some(key), "task_add", |key| {
+            let changed = add(config, writer, &access(client), path, text, None, key)?;
+            Ok(serde_json::to_string(&changed)?)
+        })
+    }
+
+    #[test]
+    fn a_first_task_creates_the_project_todo_and_the_next_one_lands_in_it() {
+        let tree = Tree::new();
+        let blogger = access("blogger");
+        for project in ["blog", "123"] {
+            let path = format!("vault/projects/{project}/todo.md");
+            for text in ["draft the post", "fix the feed"] {
+                add(
+                    &tree.config,
+                    &tree.writer,
+                    &blogger,
+                    &path,
+                    text,
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                tree.file(&format!("projects/{project}/todo.md")),
+                format!(
+                    "---\nname: todo\ntitle: \"{project} todo\"\ntype: doc\nscope: project\nproject: {project}\nstatus: active\n---\n\n# {project} todo\n\n- [ ] draft the post\n- [ ] fix the feed\n"
+                )
+            );
+        }
+
+        let filter = Filter {
+            project: Some("blog".into()),
+            ..Filter::default()
+        };
+        let items = list(&tree.config, &blogger, &filter).unwrap();
+        assert_eq!(texts(&items), vec!["draft the post", "fix the feed"]);
+        assert!(items.iter().all(|item| item.writable && item.path == BLOG));
+        let item = &items[1];
+        let closed = done(
+            &tree.config,
+            &tree.writer,
+            &blogger,
+            BLOG,
+            item.line,
+            &item.hash,
+            None,
+        )
+        .unwrap();
+        assert!(closed.done);
+        let since = since::since(
+            &tree.config,
+            "2000-01-01T00:00:00Z",
+            Some("blog"),
+            None,
+            10,
+            &blogger,
+        )
+        .unwrap();
+        assert_eq!(since.changes.len(), 1, "{:?}", since.changes);
+        assert_eq!(since.changes[0].path, BLOG);
+
+        // An index built from the files alone holds the same rows
+        let rows = |config: &Config| {
+            let index = rusqlite::Connection::open(config.index_db()).unwrap();
+            let mut stmt = index
+                .prepare(
+                    "SELECT path, hash, title, type, scope, project, status, name, always, created, updated
+                     FROM docs WHERE path LIKE '%/todo.md' ORDER BY path",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                (0..11)
+                    .map(|n| row.get::<_, Value>(n))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let mut rebuilt = tree.config.clone();
+        rebuilt.data_dir = tree.config.data_dir.join("rebuilt");
+        fs::create_dir_all(&rebuilt.data_dir).unwrap();
+        ingest::run(&rebuilt).unwrap();
+        assert_eq!(rows(&tree.config).len(), 3);
+        assert_eq!(rows(&tree.config), rows(&rebuilt));
+    }
+
+    #[test]
+    fn a_retried_first_task_is_added_once() {
+        let tree = Tree::new();
+        let first = add_keyed(
+            &tree.config,
+            &tree.writer,
+            "blogger",
+            (BLOG, "draft"),
+            "k-1",
+        )
+        .unwrap();
+        let again = add_keyed(
+            &tree.config,
+            &tree.writer,
+            "blogger",
+            (BLOG, "draft"),
+            "k-1",
+        )
+        .unwrap();
+        assert_eq!(first, again);
+        let text = tree.file("projects/blog/todo.md");
+        assert_eq!(text.matches("- [ ] draft\n").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_first_task_that_crashed_around_its_rename_lands_once_on_replay() {
+        for (point, lands_on_replay) in [(&CRASH_BEFORE_RENAME, true), (&CRASH_AFTER_RENAME, false)]
+        {
+            let tree = Tree::new();
+            let file = tree.config.vault.join("projects/blog/todo.md");
+            let task = (BLOG, "draft");
+            point.lock().unwrap().push(file.clone());
+            assert!(add_keyed(&tree.config, &tree.writer, "blogger", task, "k-1").is_err());
+            assert_eq!(file.exists(), !lands_on_replay);
+            let Tree {
+                config,
+                writer,
+                _dir,
+            } = tree;
+            drop(writer);
+
+            let writer = Writer::spawn_configured(&config, None, None, None).unwrap();
+            ingest::ingest(&config, &writer).unwrap();
+            if !lands_on_replay {
+                // A later task changes the file, and the replay still finds its own line
+                add_keyed(&config, &writer, "blogger", (BLOG, "later"), "k-2").unwrap();
+            }
+            expire_claims(&config);
+            let answer = add_keyed(&config, &writer, "blogger", task, "k-1").unwrap();
+            assert_eq!(answer != LOST, lands_on_replay, "{answer}");
+            let text = fs::read_to_string(&file).unwrap();
+            assert_eq!(text.matches("- [ ] draft\n").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn two_first_tasks_at_once_land_in_one_note() {
+        let tree = Tree::new();
+        thread::scope(|scope| {
+            for n in 0..8 {
+                let tree = &tree;
+                scope.spawn(move || {
+                    add_keyed(
+                        &tree.config,
+                        &tree.writer,
+                        "blogger",
+                        (BLOG, &format!("task {n}")),
+                        &format!("k-{n}"),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let text = tree.file("projects/blog/todo.md");
+        assert_eq!(text.matches("# blog todo\n").count(), 1, "{text}");
+        for n in 0..8 {
+            assert_eq!(text.matches(&format!("- [ ] task {n}\n")).count(), 1);
+        }
+        let filter = Filter {
+            path: Some(BLOG.into()),
+            ..Filter::default()
+        };
+        assert_eq!(
+            list(&tree.config, &Access::all(), &filter).unwrap().len(),
+            8
+        );
+    }
+
+    #[test]
+    fn a_token_without_the_grant_gets_one_answer_for_a_todo_that_is_there_and_one_that_is_not() {
+        let tree = Tree::new();
+        let before = tree.file("projects/shop/todo.md");
+        for path in [
+            "vault/projects/shop/todo.md",
+            "vault/projects/other/todo.md",
+            "vault/projects/an odd name/todo.md",
+        ] {
+            let err = add(
+                &tree.config,
+                &tree.writer,
+                &access("blogger"),
+                path,
+                "sneak in",
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.downcast_ref::<AclDeny>().is_some(), "{path}: {err:#}");
+        }
+        assert_eq!(tree.file("projects/shop/todo.md"), before);
+        assert!(!tree.config.vault.join("projects/other").exists());
+        assert!(!tree.config.vault.join("projects/an odd name").exists());
+    }
+
+    #[test]
+    fn any_other_missing_note_stays_refused_and_the_refusal_names_the_todo() {
+        let tree = Tree::new();
+        let owner = access("owner");
+        let refuse = |path: &str| {
+            let err = add(
+                &tree.config,
+                &tree.writer,
+                &owner,
+                path,
+                "a typo",
+                None,
+                None,
+            )
+            .unwrap_err();
+            let rel = path.split_once('/').unwrap().1;
+            assert!(!tree.config.vault.join(rel).exists(), "{path}");
+            err
+        };
+        for (path, todo) in [
+            ("vault/projects/blog/tood.md", "vault/projects/blog/todo.md"),
+            (
+                "vault/projects/blog/sub/todo.md",
+                "vault/projects/blog/todo.md",
+            ),
+            ("vault/todo.md", "vault/projects/<project>/todo.md"),
+        ] {
+            let err = refuse(path);
+            assert!(err.downcast_ref::<DocMissing>().is_some(), "{err:#}");
+            assert!(err.to_string().contains(todo), "{err:#}");
+        }
+        for path in [
+            "vault/projects/.hidden/todo.md",
+            "vault/projects/an odd name/todo.md",
+            "vault/projects/a:b/todo.md",
+        ] {
+            let err = refuse(path);
+            assert!(err.downcast_ref::<BadQuery>().is_some(), "{err:#}");
+        }
+        for path in ["vault/projects/../todo.md", "vault/projects//todo.md"] {
+            let err = refuse(path);
+            assert!(err.downcast_ref::<WriteDeny>().is_some(), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn a_todo_the_index_does_not_match_yet_is_never_overwritten() {
+        let tree = Tree::new();
+        let file = tree.config.vault.join("projects/blog/todo.md");
+        let by_hand = "---\nscope: personal\n---\n\n- [ ] by hand\n";
+        write(&file, by_hand);
+        let try_add = |path: &str| {
+            add(
+                &tree.config,
+                &tree.writer,
+                &access("owner"),
+                path,
+                "draft",
+                None,
+                None,
+            )
+        };
+        // Neither error is a refusal, so a client's spool keeps the write and sends it again
+        let err = try_add(BLOG).unwrap_err().to_string();
+        assert!(err.contains("not in the index yet"), "{err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), by_hand);
+
+        let shop = tree.config.vault.join("projects/shop/todo.md");
+        fs::remove_file(&shop).unwrap();
+        let err = try_add("vault/projects/shop/todo.md")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("still in the index"), "{err}");
+
+        ingest::ingest(&tree.config, &tree.writer).unwrap();
+        try_add(BLOG).unwrap();
+        try_add("vault/projects/shop/todo.md").unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            format!("{by_hand}- [ ] draft\n")
+        );
+        assert!(shop.exists());
     }
 }
