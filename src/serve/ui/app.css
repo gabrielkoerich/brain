@@ -351,6 +351,8 @@ input[type=search], input[type=text], input[type=password], textarea {
 }
 .side h2:first-child, .info h2:first-child { margin-top: 0; }
 .side h2 a { color: var(--muted); }
+.side .notes button { display: none; }
+.tree-page .side .tree { display: none; }
 .side ul, .info ul { list-style: none; margin: 0; padding: 0; }
 .side li > a, .side li > span { display: flex; align-items: center; min-height: 30px; padding: 0 var(--s2); border-radius: 6px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side li > a:hover { background: var(--surface); text-decoration: none; }
@@ -630,11 +632,20 @@ form.bar input { flex: 1 1 16rem; height: 36px; }
   }
   body.nav-open .side { transform: none; }
   .side li > a, .side li > span { min-height: 44px; }
+  .tree-page .side .tree { display: block; }
   .main { padding: var(--s4) var(--s4) var(--s6); }
   .info { padding: 0 var(--s4) var(--s6); }
   .timeline > li { grid-template-columns: minmax(0, 1fr); }
   .turn.user { max-width: 92%; }
   h1 { font-size: 1.5em; }
+}
+/* Without scripts the Notes heading stays a link to the tree page */
+@media (max-width: 719px) and (scripting: enabled) {
+  .side .notes a { display: none; }
+  .side .notes button { display: flex; align-items: center; gap: var(--s1); width: 100%; min-height: 44px; padding: 0; border: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; }
+  .side .notes button::before { content: "▾"; }
+  .side .notes button[aria-expanded="false"]::before { content: "▸"; }
+  .side .notes:has(button[aria-expanded="false"]) + .tree { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
