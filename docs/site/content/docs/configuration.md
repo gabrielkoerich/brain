@@ -67,7 +67,7 @@ Daily notes, which capture appends to and `/ui/tree/today` opens.
 
 ### `[nightly]`
 
-What `brain serve` runs once a day. Each job is `off`, `dry-run` or `apply`. A dry run writes its report and changes no note.
+What `brain serve` runs once a day. Each job is `off`, `dry-run` or `apply`. A dry run writes its report and changes no note. A run with nothing to report writes no file, see [upkeep](@/docs/cli.md#upkeep).
 
 | Key | Default | What it does |
 |---|---|---|

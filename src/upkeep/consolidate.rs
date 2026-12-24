@@ -18,6 +18,7 @@ use crate::store::jobs::Run;
 use crate::store::sqlite::Db;
 use crate::text::entries::{MERGE_SIMILARITY, parse_entries, similarity};
 use crate::text::frontmatter::{split_raw, upsert_fields};
+use crate::upkeep::report::{deserialize_path, mark_cleared, mode_line, serialize_path};
 use crate::vault::write::{
     NewRow, NoteText, Planned, body_of, doc_id, ensure_trailing_nl, ensure_writable, file_of,
     insert_doc, join_doc, log_event, log_ledger, render_note, replace_body, restore, sha256_hex,
@@ -51,7 +52,13 @@ pub struct Change {
 pub struct Report {
     pub date: String,
     pub dry_run: bool,
-    pub path: String,
+    /// `None` when the run had nothing to report, so it wrote no file
+    #[serde(
+        default,
+        serialize_with = "serialize_path",
+        deserialize_with = "deserialize_path"
+    )]
+    pub path: Option<String>,
     pub changes: Vec<Change>,
 }
 
@@ -190,7 +197,7 @@ fn run_batched(
     Ok(Report {
         date,
         dry_run: options.dry_run,
-        path: written.path,
+        path: (!changes.is_empty()).then_some(written.path),
         changes,
     })
 }
@@ -1287,19 +1294,18 @@ fn pick_tx<'a>(
     }
 }
 
+/// Returns the report's path, empty when there is nothing to report
 fn write_report(config: &Config, date: &str, run: Run, changes: &[Change]) -> Result<String> {
     let path = config
         .vault
         .join("inbox")
         .join(format!("consolidate-{date}.md"));
-    let mut body = format!("# Consolidate {date}\n\n");
-    body.push_str(match run {
-        Run::DryRun => "Dry run. No note was changed.\n\n",
-        Run::Apply => "Applied.\n\n",
-    });
     if changes.is_empty() {
-        body.push_str("No changes.\n");
+        mark_cleared(&path)?;
+        return Ok(String::new());
     }
+
+    let mut body = format!("# Consolidate {date}\n\n{}\n\n", mode_line(run));
     for change in changes {
         let _ = writeln!(
             body,
@@ -1744,5 +1750,52 @@ mod tests {
             "{:?}",
             again.changes
         );
+    }
+
+    #[test]
+    fn a_run_with_no_changes_writes_no_report_and_keeps_an_earlier_one() {
+        let tree = tree();
+        let report_file = tree.vault.join("inbox/consolidate-2026-10-29.md");
+
+        for run_as in [Run::DryRun, Run::Apply] {
+            let report = run(&tree.writer, &tree.config, options(run_as)).unwrap();
+            assert!(report.changes.is_empty(), "{report:?}");
+            assert_eq!(report.path, None);
+            assert!(!report_file.exists(), "{run_as:?} wrote an empty report");
+        }
+        let (jobs, _) = tree.writer.jobs().snapshot(0);
+        assert!(
+            jobs["consolidate"].last_ok.is_some(),
+            "the run left no record"
+        );
+        let events: i64 = sqlite::open_reader(&tree.config.index_db())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind = 'consolidate'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "an applied run logs its event");
+
+        let earlier = "# Consolidate 2026-10-29\n\nApplied.\n\n- merge `a`: into b\n";
+        put(&tree, "inbox/consolidate-2026-10-29.md", earlier);
+        run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
+        assert_eq!(read(&tree, "inbox/consolidate-2026-10-29.md"), earlier);
+    }
+
+    #[test]
+    fn a_run_with_no_changes_marks_the_dry_run_report_of_the_day() {
+        let tree = tree();
+        let dry_run =
+            "# Consolidate 2026-10-29\n\nDry run. No note was changed.\n\n- merge `a`: into b\n";
+        put(&tree, "inbox/consolidate-2026-10-29.md", dry_run);
+
+        let report = run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
+
+        assert_eq!(report.path, None);
+        let marked = read(&tree, "inbox/consolidate-2026-10-29.md");
+        assert!(marked.starts_with(dry_run), "{marked}");
+        assert!(marked.contains("A later run on this date"), "{marked}");
     }
 }

@@ -433,7 +433,7 @@ fn dry_run_lists_each_move_and_changes_nothing() {
 
     assert_eq!(snapshot(&tree.vault), before);
     assert_eq!(statuses(&tree.config), before_status);
-    let report_file = fs::read_to_string(&report.path).unwrap();
+    let report_file = fs::read_to_string(report.path.as_ref().unwrap()).unwrap();
     assert!(
         report_file.contains("Dry run. No note was changed."),
         "{report_file}"
@@ -999,4 +999,63 @@ fn statuses(config: &Config) -> Vec<(String, String)> {
     }
     out.sort();
     out
+}
+
+#[test]
+fn a_run_with_no_moves_writes_no_report_and_keeps_an_earlier_one() {
+    let tree = Tree::new();
+    let today = parse_day("2026-10-29").unwrap();
+    let report_file = tree.vault.join("inbox/decay-2026-10-29.md");
+    let expired = note(
+        "expired",
+        "doc",
+        "active",
+        "2026-10-28",
+        "expires: 2026-10-01\n",
+        "Old.",
+    );
+
+    for run_as in [Run::DryRun, Run::Apply] {
+        let report = run_decay(&tree, run_as, today);
+        assert!(report.moves.is_empty(), "{report:?}");
+        assert_eq!(report.path, None);
+        assert!(!report_file.exists(), "{run_as:?} wrote an empty report");
+    }
+    let (jobs, _) = tree.writer.jobs().snapshot(0);
+    assert!(jobs["decay"].last_ok.is_some(), "the run left no record");
+
+    write_note(&tree.vault, "global/expired.md", &expired);
+    ingest(&tree.config, &tree.writer).unwrap();
+    let report = run_decay(&tree, Run::Apply, today);
+    assert_eq!(report.moves.len(), 1, "{report:?}");
+    let written = fs::read_to_string(report.path.unwrap()).unwrap();
+
+    let report = run_decay(&tree, Run::Apply, today);
+    assert_eq!((report.moves.len(), report.path), (0, None));
+    assert_eq!(fs::read_to_string(&report_file).unwrap(), written);
+}
+
+#[test]
+fn a_run_with_no_moves_marks_the_dry_run_report_of_the_day() {
+    let tree = Tree::new();
+    let today = parse_day("2026-10-29").unwrap();
+    let open = |extra: &str| note("rule", "doc", "active", "2026-10-28", extra, "Old.");
+    write_note(
+        &tree.vault,
+        "global/rule.md",
+        &open("expires: 2026-10-01\n"),
+    );
+    ingest(&tree.config, &tree.writer).unwrap();
+    let report = run_decay(&tree, Run::DryRun, today);
+    let path = report.path.unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+
+    write_note(&tree.vault, "global/rule.md", &open(""));
+    ingest(&tree.config, &tree.writer).unwrap();
+    let report = run_decay(&tree, Run::Apply, today);
+
+    assert_eq!((report.moves.len(), report.path), (0, None));
+    let marked = fs::read_to_string(&path).unwrap();
+    assert!(marked.starts_with(&written), "{marked}");
+    assert!(marked.contains("A later run on this date"), "{marked}");
 }

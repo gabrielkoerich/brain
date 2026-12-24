@@ -25,6 +25,7 @@ use crate::parse;
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
 use crate::store::jobs::{Findings, Run};
 use crate::store::sqlite::Db;
+use crate::upkeep::report::{deserialize_path, serialize_path};
 
 const STALE_SCORE: f64 = 0.3;
 const STALE_DAYS: i64 = 90;
@@ -61,7 +62,13 @@ pub struct Move {
 pub struct Report {
     pub date: String,
     pub dry_run: bool,
-    pub path: String,
+    /// `None` when the run had nothing to report, so it wrote no file
+    #[serde(
+        default,
+        serialize_with = "serialize_path",
+        deserialize_with = "deserialize_path"
+    )]
+    pub path: Option<String>,
     pub moves: Vec<Move>,
     /// Repos whose references were left unjudged, as `project: cause`
     #[serde(default)]
@@ -181,7 +188,7 @@ fn run_job(writer: &Writer, config: &Config, options: &Options) -> Result<Report
     Ok(Report {
         date,
         dry_run: options.dry_run,
-        path: written.path,
+        path: (!moves.is_empty()).then_some(written.path),
         moves,
         unjudged,
     })
