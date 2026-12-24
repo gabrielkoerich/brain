@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 use std::{error, fs};
 
@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, Source};
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::errors::{BadQuery, DocMissing, check_slug};
@@ -547,7 +547,8 @@ fn create_todo(
     }
 
     check_slug(project, "project")?;
-    let file = write::file_of(cx.config.context("writer has no vault")?, path)?;
+    let vault = write::vault_source(cx.config.context("writer has no vault")?)?;
+    let file = real_file(vault, path)?;
     if file.try_exists()? {
         // Its frontmatter may name another scope, so it waits for the watcher to index it
         bail!("{path} is on disk and not in the index yet, try again");
@@ -609,6 +610,32 @@ fn create_todo(
     Ok((written, new, vec![(Db::Index, id)]))
 }
 
+fn rel_of(path: &str) -> &str {
+    path.split_once('/').map_or(path, |(_, rel)| rel)
+}
+
+/// The file of a new note. A path the disk holds under another name is refused, since the index
+/// names a note by its real path and would drop a row at this one
+fn real_file(vault: &Source, path: &str) -> Result<PathBuf> {
+    let rel = Path::new(rel_of(path));
+    let root = fs::canonicalize(&vault.path)
+        .with_context(|| format!("resolve {}", vault.path.display()))?;
+    let held = rel
+        .ancestors()
+        .map(|part| root.join(part))
+        .find(|part| fs::symlink_metadata(part).is_ok());
+    if let Some(held) = held.filter(|held| *held != root.join(""))
+        && fs::canonicalize(&held).ok().as_ref() != Some(&held)
+    {
+        return Err(BadQuery(format!(
+            "{path} is on disk under another name, by letter case or a symlink"
+        ))
+        .into());
+    }
+
+    Ok(vault.path.join(rel))
+}
+
 /// Writes `new` to the file and commits its row, which `row` stores under the hash it gets, with
 /// the text, links and tasks the row holds
 fn land(
@@ -657,7 +684,7 @@ fn land(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::os::unix::fs::symlink;
     use std::{result, thread};
 
     use rusqlite::types::Value;
@@ -1541,5 +1568,41 @@ mod tests {
             format!("{by_hand}- [ ] draft\n")
         );
         assert!(shop.exists());
+    }
+
+    #[test]
+    fn a_todo_path_the_disk_holds_under_another_name_is_refused() {
+        let tree = Tree::new();
+        let projects = tree.config.vault.join("projects");
+        let refuse = |path: &str| {
+            let err = add(
+                &tree.config,
+                &tree.writer,
+                &access("owner"),
+                path,
+                "draft",
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.downcast_ref::<BadQuery>().is_some(), "{path}: {err:#}");
+        };
+        fs::create_dir_all(projects.join("empty")).unwrap();
+        symlink(projects.join("empty"), projects.join("linked")).unwrap();
+        refuse("vault/projects/linked/todo.md");
+        assert!(!projects.join("empty/todo.md").exists());
+
+        fs::create_dir_all(projects.join("dangling")).unwrap();
+        let link = projects.join("dangling/todo.md");
+        symlink(projects.join("nowhere.md"), &link).unwrap();
+        refuse("vault/projects/dangling/todo.md");
+        assert!(link.is_symlink());
+
+        // Only a disk that ignores letter case holds these two under another name
+        if tree.config.vault.join("PROJECTS").exists() {
+            refuse("vault/projects/Shop/todo.md");
+            refuse("vault/projects/Empty/todo.md");
+            assert!(!projects.join("empty/todo.md").exists());
+        }
     }
 }
