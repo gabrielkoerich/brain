@@ -607,19 +607,22 @@ pub(crate) fn inbox(inbox: &Inbox, uploaded: &[String], side: &Side) -> Html<Str
     layout(&Page::new("Inbox", main), side)
 }
 
-/// `writable` names the sources the viewer may create notes in, and an open folder there links to a new note
-pub(crate) fn tree(roots: &[Node], writable: &[String], side: &Side) -> Html<String> {
-    let main = if roots.is_empty() {
+/// The same tree as the left column, which hides its copy here except in the phone's drawer
+pub(crate) fn tree(side: &Side) -> Html<String> {
+    let main = if side.tree.is_empty() {
         "<h1>Notes</h1><p class=\"empty\">No notes to show.</p>".to_string()
     } else {
         format!(
             "<h1>Notes</h1><ul class=\"tree\">{}</ul>",
-            tree_items(roots, writable, None)
+            tree_items(&side.tree, &side.writable, None)
         )
     };
-    layout(&Page::new("Notes", main), side)
+    let mut page = Page::new("Notes", main);
+    page.class = "tree-page";
+    layout(&page, side)
 }
 
+/// `writable` names the sources the viewer may create notes in, and an open folder there links to a new note
 pub(super) fn tree_items(nodes: &[Node], writable: &[String], current: Option<&str>) -> String {
     let mut out = String::new();
     for node in nodes {
@@ -654,8 +657,10 @@ pub(super) fn tree_items(nodes: &[Node], writable: &[String], current: Option<&s
         };
         let _ = write!(
             out,
-            "<li><a href=\"{}\">{} {}<span class=\"count\">{}</span></a>",
+            "<li><a href=\"{}\" data-dir=\"{}\" aria-expanded=\"{}\">{} {}<span class=\"count\">{}</span></a>",
             href,
+            esc(&node.path),
+            node.children.is_some(),
             mark,
             esc(&node.name),
             node.count

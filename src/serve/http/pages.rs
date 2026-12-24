@@ -420,11 +420,7 @@ pub(super) async fn ui_tree(
         if !access.has_read() {
             return Err(ApiError::forbidden());
         }
-        let roots = tree::build(&state.config, &access, &open).map_err(classify)?;
-        let mut side = ui_side(&state, &access, "")?;
-        // The page itself is the tree, so the left column keeps only its links
-        side.tree.clear();
-        Ok(ui::tree(&roots, &side.writable, &side))
+        Ok(ui::tree(&ui_side(&state, &access, &open)?))
     })
     .await
     .map_err(|err| {

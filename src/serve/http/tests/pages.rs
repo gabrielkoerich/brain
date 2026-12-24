@@ -643,7 +643,21 @@ fn the_ui_tree_lists_sources_by_grant_and_notes_show_their_folders() {
     assert!(!body.contains("open=notes"), "{body}");
     let (status, body) = request(&base, Some(&owner), "/ui/tree?open=notes/journal");
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("Hidden ledger"), "{body}");
+    // The page and the phone's drawer each hold the tree, open at the same folder
+    let (drawer, page) = body.split_once("</nav><main").unwrap();
+    for part in [drawer, page] {
+        assert!(part.contains("Hidden ledger"), "{body}");
+        assert!(
+            part.contains("data-dir=\"notes/journal\" aria-expanded=\"true\""),
+            "{body}"
+        );
+    }
+    assert!(
+        drawer.contains("<a href=\"/ui/tree\">Notes</a><button type=\"button\" aria-expanded=\"true\" aria-controls=\"side-tree\">Notes</button>"),
+        "{body}"
+    );
+    assert_eq!(body.matches("id=\"side-tree\"").count(), 1, "{body}");
+    assert!(body.contains("<body class=\"tree-page\">"), "{body}");
     assert!(body.contains("open=notes\""), "{body}");
     let (status, body) = request(&base, Some(&agent), "/ui/tree?open=notes/journal");
     assert_eq!(status, 200, "{body}");

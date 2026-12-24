@@ -96,6 +96,47 @@
     }
   });
 
+  const notes = document.querySelector(".side .notes button");
+  const tree = document.getElementById("side-tree");
+  if (notes && tree) {
+    notes.addEventListener("click", () => {
+      notes.setAttribute("aria-expanded", String(notes.getAttribute("aria-expanded") !== "true"));
+    });
+
+    // In the drawer a folder opens in place, from the left column of the page it links to
+    let latest = null;
+    tree.addEventListener("click", async (event) => {
+      const link = event.target.closest("a[data-dir]");
+      if (!link || !body.classList.contains("nav-open")) {
+        return;
+      }
+
+      event.preventDefault();
+      latest = link;
+      let fresh = null;
+      try {
+        const res = await fetch(link.href);
+        const page = new DOMParser().parseFromString(await res.text(), "text/html");
+        fresh = page.getElementById("side-tree");
+      } catch (err) {
+        fresh = null;
+      }
+      if (latest !== link) {
+        return;
+      }
+
+      if (!fresh) {
+        location.href = link.href;
+        return;
+      }
+
+      tree.replaceChildren(...fresh.childNodes);
+      const links = [...tree.querySelectorAll("a")];
+      links.find((item) => item.pathname === location.pathname && !item.dataset.dir)?.setAttribute("aria-current", "page");
+      links.find((item) => item.dataset.dir === link.dataset.dir)?.focus();
+    });
+  }
+
   const main = document.querySelector("main[data-doc]");
   if (main) {
     let recent = [];

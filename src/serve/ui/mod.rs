@@ -277,13 +277,17 @@ fn side_html(side: &Side) -> String {
 <li><a href=\"/ui/inbox\">Inbox</a></li>\
 <li><a href=\"/ui/tags\">Tags</a></li>\
 <li><a href=\"/ui/eval\">Eval</a></li>\
-<li><a href=\"/ui/status\">Status</a></li></ul>\
-<h2><a href=\"/ui/tree\">Notes</a></h2>",
+<li><a href=\"/ui/status\">Status</a></li></ul>",
     );
-    if !side.tree.is_empty() {
+    if side.tree.is_empty() {
+        out.push_str("<h2><a href=\"/ui/tree\">Notes</a></h2>");
+    } else {
+        // The stylesheet shows the button on a phone with scripts on, and the link everywhere else
         let _ = write!(
             out,
-            "<ul class=\"tree\">{}</ul>",
+            "<h2 class=\"notes\"><a href=\"/ui/tree\">Notes</a>\
+<button type=\"button\" aria-expanded=\"true\" aria-controls=\"side-tree\">Notes</button></h2>\
+<ul id=\"side-tree\" class=\"tree\">{}</ul>",
             tree_items(&side.tree, &side.writable, side.current.as_deref())
         );
     }
