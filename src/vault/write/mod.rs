@@ -22,7 +22,7 @@ pub(crate) use self::files::{CRASH_AFTER_RENAME, CRASH_BEFORE_RENAME};
 pub(crate) use self::files::{
     NewRow, NoteText, body_of, commit_files, doc_id, ensure_trailing_nl, ensure_writable, file_of,
     insert_doc, join_doc, log_event, log_ledger, parse_doc_id, render_note, replace_body, restore,
-    sha256_hex, vault_source, write_files, yaml_quote,
+    rewrite, sha256_hex, vault_source, write_files, yaml_quote,
 };
 use self::handoff::handoff_in;
 pub(crate) use self::handoff::{nothing_written, summary_handoff};

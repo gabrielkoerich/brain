@@ -567,8 +567,7 @@ fn create_todo(
     }
 
     let title = format!("{project} todo");
-    // No dates, since a task write does not move `updated` and decay would archive a list in use
-    let mut head = write::render_note(&NoteText {
+    let head = write::render_note(&NoteText {
         name: "todo",
         title: &title,
         doc_type: "doc",
@@ -583,6 +582,8 @@ fn create_todo(
         updated: None,
         body: &format!("# {title}"),
     });
+    // Pinned with no dates, since a task write is no use to decay, which would archive a list in use
+    let mut head = write::rewrite(&head, &[("pinned", "true".into())], None);
     head.push('\n');
     let new = change(&head)?.context("a new todo needs a task")?;
     let mut written = Written {
@@ -703,7 +704,14 @@ mod tests {
 
     use super::*;
     use crate::vault::write::{CRASH_AFTER_RENAME, CRASH_BEFORE_RENAME, LOST};
-    use crate::{config, config::ScopeRule, read::since, store::acl, upkeep::ingest, vault::write};
+    use crate::{
+        config,
+        config::ScopeRule,
+        read::since,
+        store::acl,
+        upkeep::{decay, ingest},
+        vault::write,
+    };
 
     struct Tree {
         config: Config,
@@ -1322,7 +1330,7 @@ mod tests {
             assert_eq!(
                 tree.file(&format!("projects/{project}/todo.md")),
                 format!(
-                    "---\nname: todo\ntitle: \"{project} todo\"\ntype: doc\nscope: project\nproject: {project}\nstatus: active\n---\n\n# {project} todo\n\n- [ ] draft the post\n- [ ] fix the feed\n"
+                    "---\nname: todo\ntitle: \"{project} todo\"\ntype: doc\nscope: project\nproject: {project}\nstatus: active\npinned: true\n---\n\n# {project} todo\n\n- [ ] draft the post\n- [ ] fix the feed\n"
                 )
             );
         }
@@ -1667,5 +1675,32 @@ mod tests {
         assert!(!err.to_string().contains("ghp_"), "{err:#}");
         let rel = path.split_once('/').unwrap().1;
         assert!(!tree.config.vault.join(rel).exists());
+    }
+
+    #[test]
+    fn decay_leaves_a_todo_in_use_alone_after_it_was_opened() {
+        let tree = Tree::new();
+        let owner = access("owner");
+        let try_add = |text: &str| {
+            add(&tree.config, &tree.writer, &owner, BLOG, text, None, None).unwrap();
+        };
+        try_add("draft");
+        tree.writer.log_use(BLOG, "get").unwrap();
+        try_add("a task from today");
+        let report = decay::run(
+            &tree.writer,
+            &tree.config,
+            &decay::Options {
+                dry_run: true,
+                today: clock::today() + 800,
+                repos: None,
+                scan: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            report.moves.iter().all(|next| next.path != BLOG),
+            "{report:?}"
+        );
     }
 }

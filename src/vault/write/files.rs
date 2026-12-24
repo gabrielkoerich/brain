@@ -596,7 +596,7 @@ pub(crate) fn join_doc(yaml: &str, body: &str) -> String {
 }
 
 fn key_line(key: &str, value: &str) -> String {
-    if key == "always" && (value == "true" || value == "false") {
+    if matches!(key, "always" | "pinned") && (value == "true" || value == "false") {
         return format!("{key}: {value}");
     }
     format!("{key}: {}", yaml_quote(value))
