@@ -82,6 +82,31 @@ pub(super) fn month_grid(month: &Month, date: &str) -> String {
     out
 }
 
+/// The notes of the open day, empty when the open note is the only one
+pub(super) fn day_notes(nav: &Nav, open: &str) -> String {
+    if nav.same_day.len() < 2 {
+        return String::new();
+    }
+
+    let mut out = format!("<div class=\"day-notes\"><h2>{}</h2><ul>", esc(&nav.date));
+    for day in &nav.same_day {
+        let here = if day.id == open {
+            " aria-current=\"page\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "<li><a href=\"/ui/docs/{}\"{here}>{}</a><span class=\"meta\">{}</span></li>",
+            esc(&day.id),
+            esc(&day.title),
+            esc(&day.path).replace('/', "/<wbr>")
+        );
+    }
+    out.push_str("</ul></div>");
+    out
+}
+
 /// Today has no journal note yet. The button creates it with a POST, a GET never writes
 pub(crate) fn today_missing(date: &str, side: &Side) -> Html<String> {
     layout(

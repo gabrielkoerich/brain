@@ -646,5 +646,9 @@ form.bar input { flex: 1 1 16rem; height: 36px; }
 .month td.has a { position: relative; display: block; font-weight: 600; }
 .month td.has a::after { content: ""; position: absolute; left: 50%; bottom: -2px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: currentColor; }
 .month [aria-current] { outline: 1px solid var(--border); border-radius: 4px; }
+.day-notes { margin: 0 0 var(--s5); }
+.day-notes a { display: block; padding: 2px 0; }
+.day-notes [aria-current] { font-weight: 600; }
+.day-notes .meta { display: block; }
 .capture textarea { width: 100%; min-height: 6em; font: inherit; }
 .capture input[type=text] { width: 100%; }

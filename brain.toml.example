@@ -14,6 +14,8 @@ max_bytes = 104857600
 # Daily notes: `notes/journal/2026-10-31-*.md`. A new one is `2026-10-31-daily.md` from the template
 [daily]
 folder = "notes/journal"
+# More folders the calendar shows. brain never writes a daily note there
+# extra_folders = ["vault/journal"]
 format = "YYYY-MM-DD-*.md"
 template = "notes/templates/daily.md"
 
