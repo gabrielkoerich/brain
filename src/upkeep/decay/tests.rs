@@ -1036,7 +1036,7 @@ fn a_run_with_no_moves_writes_no_report_and_keeps_an_earlier_one() {
 }
 
 #[test]
-fn a_run_with_no_moves_marks_the_dry_run_report_of_the_day() {
+fn a_run_with_no_moves_leaves_the_dry_run_report_of_the_day() {
     let tree = Tree::new();
     let today = parse_day("2026-10-29").unwrap();
     let open = |extra: &str| note("rule", "doc", "active", "2026-10-28", extra, "Old.");
@@ -1055,7 +1055,5 @@ fn a_run_with_no_moves_marks_the_dry_run_report_of_the_day() {
     let report = run_decay(&tree, Run::Apply, today);
 
     assert_eq!((report.moves.len(), report.path), (0, None));
-    let marked = fs::read_to_string(&path).unwrap();
-    assert!(marked.starts_with(&written), "{marked}");
-    assert!(marked.contains("A later run on this date"), "{marked}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), written);
 }

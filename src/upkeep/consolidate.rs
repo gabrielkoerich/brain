@@ -18,7 +18,7 @@ use crate::store::jobs::Run;
 use crate::store::sqlite::Db;
 use crate::text::entries::{MERGE_SIMILARITY, parse_entries, similarity};
 use crate::text::frontmatter::{split_raw, upsert_fields};
-use crate::upkeep::report::{deserialize_path, mark_cleared, mode_line, serialize_path};
+use crate::upkeep::report::{deserialize_path, mode_line, serialize_path};
 use crate::vault::write::{
     NewRow, NoteText, Planned, body_of, doc_id, ensure_trailing_nl, ensure_writable, file_of,
     insert_doc, join_doc, log_event, log_ledger, render_note, replace_body, restore, sha256_hex,
@@ -1301,7 +1301,6 @@ fn write_report(config: &Config, date: &str, run: Run, changes: &[Change]) -> Re
         .join("inbox")
         .join(format!("consolidate-{date}.md"));
     if changes.is_empty() {
-        mark_cleared(&path)?;
         return Ok(String::new());
     }
 
@@ -1785,7 +1784,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_no_changes_marks_the_dry_run_report_of_the_day() {
+    fn a_run_with_no_changes_leaves_the_dry_run_report_of_the_day() {
         let tree = tree();
         let dry_run =
             "# Consolidate 2026-10-29\n\nDry run. No note was changed.\n\n- merge `a`: into b\n";
@@ -1794,8 +1793,6 @@ mod tests {
         let report = run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
 
         assert_eq!(report.path, None);
-        let marked = read(&tree, "inbox/consolidate-2026-10-29.md");
-        assert!(marked.starts_with(dry_run), "{marked}");
-        assert!(marked.contains("A later run on this date"), "{marked}");
+        assert_eq!(read(&tree, "inbox/consolidate-2026-10-29.md"), dry_run);
     }
 }

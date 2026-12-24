@@ -18,7 +18,7 @@ use crate::store::jobs::Run;
 use crate::store::sqlite::Db;
 use crate::text::frontmatter::{split_raw, upsert_fields};
 use crate::text::props::Props;
-use crate::upkeep::report::{mark_cleared, mode_line};
+use crate::upkeep::report::mode_line;
 use crate::{LinkKind, parse, text::props, vault::purge};
 
 #[derive(Serialize, Deserialize)]
@@ -457,7 +457,6 @@ pub(super) fn write_report(
 ) -> Result<String> {
     let path = config.vault.join("inbox").join(format!("decay-{date}.md"));
     if moves.is_empty() {
-        mark_cleared(&path)?;
         return Ok(String::new());
     }
 

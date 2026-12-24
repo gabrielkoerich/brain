@@ -17,7 +17,7 @@ use crate::text::chunk::count_tokens;
 use crate::text::entries::similarity;
 use crate::text::props::Schema;
 use crate::text::{meta, props};
-use crate::upkeep::report::{deserialize_path, mark_cleared, serialize_path};
+use crate::upkeep::report::{deserialize_path, serialize_path};
 use crate::vault::write::{Planned, body_of, file_of, write_files};
 
 /// Global always-rules stay under this many tokens
@@ -440,7 +440,6 @@ fn conn_of<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a Connection {
 fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<String> {
     let path = config.vault.join("inbox").join(format!("lint-{date}.md"));
     if findings.is_empty() {
-        mark_cleared(&path)?;
         return Ok(String::new());
     }
 
@@ -613,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_no_findings_writes_no_report_and_marks_an_earlier_one() {
+    fn a_run_with_no_findings_writes_no_report_and_keeps_an_earlier_one() {
         let (writer, config, vault, _dir) = tree();
         let report_file = vault.join("inbox/lint-2026-10-29.md");
 
@@ -624,12 +623,12 @@ mod tests {
         let (jobs, _) = writer.jobs().snapshot(0);
         assert!(jobs["lint"].last_ok.is_some(), "the run left no record");
 
-        let earlier = "# Lint 2026-10-29\n\n## orphan (1)\n\n- `a.md`: no links\n";
-        put(&vault, "inbox/lint-2026-10-29.md", earlier);
+        // Not UTF-8, so a run that reads the old report fails
+        let earlier = b"# Lint 2026-10-29\n\n- `a.md`: caf\xe9\n";
+        fs::create_dir_all(vault.join("inbox")).unwrap();
+        fs::write(&report_file, earlier).unwrap();
         let report = run(&writer, &config, options()).unwrap();
         assert_eq!(report.path, None);
-        let marked = fs::read_to_string(&report_file).unwrap();
-        assert!(marked.starts_with(earlier), "{marked}");
-        assert!(marked.contains("A later run on this date"), "{marked}");
+        assert_eq!(fs::read(&report_file).unwrap(), earlier);
     }
 }
