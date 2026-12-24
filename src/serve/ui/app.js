@@ -107,6 +107,7 @@
 
     // In the drawer a folder opens in place, from the left column of the page it links to
     let latest = null;
+    const here = tree.querySelector("a[aria-current]")?.getAttribute("href");
     // A link picked during a folder's request wins, since leaving the page can fail that request
     document.getElementById("side").addEventListener("click", (event) => {
       if (event.target.closest("a")) {
@@ -142,10 +143,15 @@
         return;
       }
 
+      // The reader may be typing in the search box by now
+      const active = document.activeElement;
+      const follow = active === body || tree.contains(active);
       tree.replaceChildren(...fresh.childNodes);
       const links = [...tree.querySelectorAll("a")];
-      links.find((item) => item.pathname === location.pathname && !item.dataset.dir)?.setAttribute("aria-current", "page");
-      links.find((item) => item.dataset.dir === link.dataset.dir)?.focus();
+      links.find((item) => item.getAttribute("href") === here)?.setAttribute("aria-current", "page");
+      if (follow) {
+        links.find((item) => item.dataset.dir === link.dataset.dir)?.focus();
+      }
     });
   }
 
