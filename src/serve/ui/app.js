@@ -109,7 +109,7 @@
     let latest = null;
     const here = tree.querySelector("a[aria-current]")?.getAttribute("href");
     // A link picked during a folder's request wins, since leaving the page can fail that request
-    document.getElementById("side").addEventListener("click", (event) => {
+    document.addEventListener("click", (event) => {
       if (event.target.closest("a")) {
         latest = null;
       }
