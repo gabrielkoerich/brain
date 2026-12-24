@@ -95,11 +95,17 @@ pub(super) fn day_notes(nav: &Nav, open: &str) -> String {
         } else {
             ""
         };
+        // A blank link has nothing to click, so an untitled note shows its path
+        let title = if day.title.trim().is_empty() {
+            &day.path
+        } else {
+            &day.title
+        };
         let _ = write!(
             out,
             "<li><a href=\"/ui/docs/{}\"{here}>{}</a><span class=\"meta\">{}</span></li>",
             esc(&day.id),
-            esc(&day.title),
+            esc(title),
             esc(&day.path).replace('/', "/<wbr>")
         );
     }
@@ -120,4 +126,42 @@ pub(crate) fn today_missing(date: &str, side: &Side) -> Html<String> {
         ),
         side,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_with_a_blank_title_has_a_link_to_click_in_the_day_list() {
+        let day = |id: &str, path: &str, title: &str| Day {
+            date: "2026-10-07".into(),
+            id: id.into(),
+            path: path.into(),
+            title: title.into(),
+        };
+        let nav = Nav {
+            date: "2026-10-07".into(),
+            prev: None,
+            next: None,
+            same_day: vec![
+                day("index:1", "vault/journal/2026-10-07-daily.md", "Own <day>"),
+                day("index:2", "notes/journal/2026-10-07-a&b.md", " "),
+            ],
+            month: Month {
+                year: 2026,
+                month: 10,
+                lead: 3,
+                len: 31,
+                notes: Vec::new(),
+            },
+        };
+        let html = day_notes(&nav, "index:1");
+        for want in [
+            "<a href=\"/ui/docs/index:1\" aria-current=\"page\">Own &lt;day&gt;</a>",
+            "<a href=\"/ui/docs/index:2\">notes/journal/2026-10-07-a&amp;b.md</a>",
+        ] {
+            assert!(html.contains(want), "{want}: {html}");
+        }
+    }
 }
