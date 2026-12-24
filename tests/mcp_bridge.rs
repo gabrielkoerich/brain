@@ -743,6 +743,44 @@ fn a_write_the_server_applied_before_a_502_is_not_written_twice() {
 }
 
 #[test]
+fn a_spooled_first_task_creates_the_project_todo_and_lands_once() {
+    let (tree, proxy, state, cwd) = behind_proxy();
+    let mut agent = Agent::start_with(&proxy.base, &tree.token, &cwd, &state);
+    agent.initialize();
+    let todo = tree.root.join("vault/projects/project-b/todo.md");
+    let target = "vault/projects/project-b/todo.md";
+
+    // The server applies the write and the bridge never hears of it, so the spool sends it again
+    proxy.set(APPLY_THEN_502);
+    let text = agent.ok(
+        2,
+        "task_add",
+        &json!({ "target": target, "text": "firstword" }),
+    );
+    assert_queued(&text);
+    eventually("the server never got the task", || todo.exists());
+    proxy.set(DOWN);
+    let text = agent.ok(
+        3,
+        "task_add",
+        &json!({ "target": target, "text": "secondword" }),
+    );
+    assert_queued(&text);
+
+    proxy.set(PASS);
+    agent.list(4);
+    eventually("the spool kept the tasks", || spooled(&state).is_empty());
+    assert!(!state.join("spool/rejected/writes").exists());
+    let text = fs::read_to_string(&todo).unwrap();
+    for word in ["firstword", "secondword"] {
+        assert_eq!(text.matches(word).count(), 1, "{text}");
+    }
+    let tasks = texts(&agent.call(5, "tasks", &json!({ "project": "project-b" })));
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(tasks[0].contains("firstword") && tasks[0].contains("secondword"));
+}
+
+#[test]
 fn a_spooled_edit_with_a_stale_rev_ends_in_the_inbox() {
     let (tree, proxy, state, cwd) = behind_proxy();
     let mut agent = Agent::start_with(&proxy.base, &tree.token, &cwd, &state);

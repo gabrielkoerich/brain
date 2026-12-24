@@ -277,7 +277,7 @@ pub struct QueryArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct TaskAddArgs {
-    /// Note path such as vault/projects/shop/todo.md, or daily for today's daily note
+    /// Note path such as vault/projects/shop/todo.md, created when missing, or daily for today's daily note
     pub target: String,
     /// One line of text
     pub text: String,
@@ -630,7 +630,9 @@ impl Brain {
         .await
     }
 
-    #[tool(description = "Append a `- [ ]` task to a vault note, or to daily for the owner")]
+    #[tool(
+        description = "Append a `- [ ]` task to a vault note, or to daily for the owner. A project's vault/projects/<project>/todo.md is created when missing, any other missing note is refused"
+    )]
     async fn task_add(
         &self,
         Extension(parts): Extension<Parts>,

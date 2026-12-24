@@ -68,7 +68,7 @@ With the owner's token, `daily_append` adds lines to the owner's daily note and 
 
 ## Tasks
 
-Every `- [ ]` line in the notes is a task. `tasks` lists the open ones by due date, filtered by `project`, `tag` or `path`. `task_add` appends one to a vault note, with an optional `due` date. `task_done` closes one with the `path`, `line` and `hash` from `tasks`. A conflict means the line changed, so call `tasks` again before you retry.
+Every `- [ ]` line in the notes is a task. `tasks` lists the open ones by due date, filtered by `project`, `tag` or `path`. `task_add` appends one to a vault note, with an optional `due` date. For a project use `vault/projects/<project>/todo.md`, which it creates when missing. `task_done` closes one with the `path`, `line` and `hash` from `tasks`. A conflict means the line changed, so call `tasks` again before you retry.
 
 ## Query blocks
 
