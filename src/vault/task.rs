@@ -582,7 +582,7 @@ fn create_todo(
         updated: None,
         body: &format!("# {title}"),
     });
-    // Pinned with no dates, since a task write is no use to decay, which would archive a list in use
+    // Pinned, since decay does not count a task write as a use and would archive a list in use
     let mut head = write::rewrite(&head, &[("pinned", "true".into())], None);
     head.push('\n');
     let new = change(&head)?.context("a new todo needs a task")?;
@@ -637,7 +637,7 @@ fn real_file(vault: &Source, path: &str) -> Result<PathBuf> {
         .ancestors()
         .map(|part| root.join(part))
         .find(|part| fs::symlink_metadata(part).is_ok());
-    if let Some(held) = held.filter(|held| *held != root.join(""))
+    if let Some(held) = held
         && fs::canonicalize(&held).ok().as_ref() != Some(&held)
     {
         return Err(BadQuery(format!(
