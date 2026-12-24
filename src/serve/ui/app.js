@@ -107,6 +107,12 @@
 
     // In the drawer a folder opens in place, from the left column of the page it links to
     let latest = null;
+    // A link picked during a folder's request wins, since leaving the page can fail that request
+    document.getElementById("side").addEventListener("click", (event) => {
+      if (event.target.closest("a")) {
+        latest = null;
+      }
+    }, true);
     tree.addEventListener("click", async (event) => {
       const link = event.target.closest("a[data-dir]");
       if (!link || !phone.matches || !body.classList.contains("nav-open")) {
@@ -127,7 +133,7 @@
       } catch (err) {
         fresh = null;
       }
-      if (latest !== link) {
+      if (latest !== link || !body.classList.contains("nav-open")) {
         return;
       }
 
