@@ -14,6 +14,7 @@ use crate::text::marks::{strip_marks, without_summaries};
 use crate::text::redact::redact;
 use crate::text::scan::{Heading, headings};
 use crate::upkeep::ingest::walk_files;
+use crate::vault::daily;
 use crate::{ParsedDoc, parse, parse_session};
 
 /// A tool call's input or output past this many bytes is clipped, so one log does not fill a window
@@ -216,19 +217,11 @@ fn is_stream(config: &Config, rel: &str) -> bool {
         .is_some_and(|agent| config.session_agent(agent).is_some())
 }
 
-/// `[daily] folder` is `<source>/<folder>`, and the notes directly inside it are the daily notes
+/// The notes directly inside the daily folder and the extra folders are the daily notes
 fn is_daily(config: &Config, source: &Source, rel: &str) -> bool {
-    let Some(folder) = config
-        .daily
-        .folder
-        .strip_prefix(&source.name)
-        .and_then(|rest| rest.strip_prefix('/'))
-    else {
-        return false;
-    };
-    rel.strip_prefix(folder)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|name| !name.contains('/'))
+    let path = format!("{}/{rel}", source.name);
+    path.rsplit_once('/')
+        .is_some_and(|(dir, _)| daily::calendar_folders(config).contains(&dir))
 }
 
 impl Message {

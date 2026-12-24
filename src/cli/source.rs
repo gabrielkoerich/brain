@@ -206,6 +206,7 @@ fn daily(text: &mut String, new: &NewSource, notes: DailyNotes) -> Option<String
 
     let daily = Daily {
         folder: format!("{}/{folder}", new.name),
+        extra_folders: Vec::new(),
         format,
         template: template.map(|template| format!("{}/{template}", new.name)),
     };

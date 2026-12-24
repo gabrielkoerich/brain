@@ -546,6 +546,7 @@ mod tests {
     fn set_daily_adds_the_table_once_and_keeps_the_owners() {
         let daily = Daily {
             folder: "notes/Journal".into(),
+            extra_folders: Vec::new(),
             format: "YYYY-MM-DD.md".into(),
             template: Some("notes/Templates/Daily.md".into()),
         };

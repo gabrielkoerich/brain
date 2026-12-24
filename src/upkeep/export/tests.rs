@@ -43,6 +43,10 @@ fn tree(root: &Path) -> Config {
         &vault.join("journal/2026-10-03.md"),
         "---\nname: day\nscope: global\n---\n\nDAILY-NOTE\n",
     );
+    write(
+        &vault.join("log/2026-10-04.md"),
+        "---\nname: log\nscope: global\n---\n\nEXTRA-DAILY\n",
+    );
     write(&notes.join("plans/trip.md"), "# Trip\n\nPERSONAL-PLAN\n");
     write(
         &notes.join("investment/holdings.md"),
@@ -96,6 +100,7 @@ glob = "investment/**"
 scope = "finance"
 [daily]
 folder = "vault/journal"
+extra_folders = ["vault/log"]
 [[session_agents]]
 name = "screen"
 scope = "personal"
@@ -136,7 +141,7 @@ fn export_keeps_agent_work_and_leaves_private_rows_out() {
             notes: 2,
             skipped_private: 3,
             skipped_stream: 1,
-            skipped_daily: 1,
+            skipped_daily: 2,
             skipped_inactive: 1,
             skipped_project: 0,
             redacted: 1,
@@ -154,6 +159,7 @@ fn export_keeps_agent_work_and_leaves_private_rows_out() {
         "SCREEN-TEXT",
         "OLD-RULE",
         "DAILY-NOTE",
+        "EXTRA-DAILY",
         "SECRET-THOUGHT",
         "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     ] {

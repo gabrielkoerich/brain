@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::Duration;
 
-use super::{Tree, call, post, post_with, request, request_with, writable_tree, write};
+use super::{Tree, call, post, post_with, request, request_with, writable_tree, write, write_acl};
 use crate::config::Config;
 use crate::serve::http::remote::http_agent;
 use crate::serve::http::spawn;
@@ -1518,4 +1518,109 @@ fn an_agent_token_and_a_source_without_ui_writable_cannot_write_from_the_ui() {
     assert!(fs::read_to_string(&rule).unwrap().contains("vaultword"));
     let (status, body) = post_with(&base, "/ui/api/save", &with_owner, &save);
     assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn an_extra_daily_folder_shows_only_to_its_readers_and_is_never_written() {
+    let (dir, mut config, acl) = writable_tree();
+    let (vault, notes) = (dir.path().join("vault"), dir.path().join("notes"));
+    for source in &mut config.sources {
+        source.ui_writable = source.name == "vault";
+    }
+    config.daily.folder = "vault/journal".into();
+    config.daily.extra_folders = vec!["notes/journal".into()];
+    let date = daily::today();
+    let extra = notes.join(format!("journal/{date}-diary.md"));
+    write(&extra, "# Diary of today\n");
+    write(
+        &notes.join("journal/2026-10-05-secret.md"),
+        "# Hidden diary\n",
+    );
+    write(
+        &notes.join("journal/2026-10-07-secret.md"),
+        "# Hidden wednesday\n",
+    );
+    write(&vault.join("journal/2026-10-07-daily.md"), "# Open day\n");
+    ingest::run(&config).unwrap();
+    write_acl(
+        &acl,
+        r#"
+        [client.owner]
+        grants = [{ scope = "*", perm = "admin" }]
+        [client.guest]
+        grants = [{ scope = "global", perm = "read" }]
+        "#,
+    );
+    let owner_token = token::add(&config, "owner").unwrap();
+    let writer = Writer::open(&config).unwrap();
+    let server = spawn(config.clone(), writer, &acl, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let base = server.base();
+    let owner = [("remote-user", "owner")];
+
+    let day = daily::find(&config, &Access::all(), "2026-10-07")
+        .unwrap()
+        .unwrap();
+    let page = format!("/ui/docs/{}", day.id);
+    let (status, body) = request_with(&base, None, &page, &owner);
+    assert_eq!(status, 200, "{body}");
+    let nav = daily::nav(&config, &Access::all(), &day.path)
+        .unwrap()
+        .unwrap();
+    let hidden = &nav.same_day[1].id;
+    let monday = &nav.prev.unwrap().id;
+    for want in [
+        format!(
+            "<a href=\"/ui/docs/{}\" aria-current=\"page\">Open day</a>",
+            day.id
+        ),
+        format!("<a href=\"/ui/docs/{hidden}\">Hidden wednesday</a>"),
+        format!("<td class=\"has\"><a href=\"/ui/docs/{monday}\">5</a></td>"),
+        format!("<a rel=\"prev\" href=\"/ui/docs/{monday}\">"),
+    ] {
+        assert!(body.contains(&want), "{want}: {body}");
+    }
+    let (status, body) = request_with(&base, None, &format!("/ui/docs/{hidden}"), &owner);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<h2>October 2026</h2>"), "{body}");
+
+    let guest = [("remote-user", "guest")];
+    let (status, body) = request_with(&base, None, &page, &guest);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<h2>October 2026</h2>"), "{body}");
+    assert!(body.contains("<td><span>5</span></td>"), "{body}");
+    for leak in ["Hidden", "secret", "rel=\"prev\"", "day-notes", "personal:"] {
+        assert!(!body.contains(leak), "{leak}: {body}");
+    }
+    let (status, _) = request_with(&base, None, &format!("/ui/docs/{hidden}"), &guest);
+    assert_eq!(status, 403);
+
+    // Today has a note only in the extra folder, so every write makes one in the daily folder
+    let own = vault.join(format!("journal/{date}-daily.md"));
+    let (status, body) = request_with(&base, None, "/ui/tree/today", &owner);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&format!("No note for {date} yet")), "{body}");
+    let (status, body) = post_with(&base, "/ui/tree/today", &owner, &serde_json::json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&format!("/ui/edit/vault/journal/{date}-daily.md")),
+        "{body}"
+    );
+    let capture = serde_json::json!({ "text": "buy milk", "target": "daily" });
+    let (status, body) = post(&base, Some(&owner_token), "/api/capture", &capture);
+    assert_eq!(status, 200, "{body}");
+    for (tool, args) in [
+        ("daily_append", serde_json::json!({ "text": "- appended" })),
+        (
+            "task_add",
+            serde_json::json!({ "target": "daily", "text": "a task" }),
+        ),
+    ] {
+        let (failed, text) = call(&base, &owner_token, tool, &args);
+        assert!(!failed, "{text}");
+    }
+    let text = fs::read_to_string(&own).unwrap();
+    for want in ["buy milk", "- appended", "- [ ] a task"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert_eq!(fs::read_to_string(&extra).unwrap(), "# Diary of today\n");
 }

@@ -517,6 +517,9 @@ pub struct Daily {
     /// `<source>/<folder>`, the notes directly inside it are the daily notes
     #[serde(default = "default_daily_folder")]
     pub folder: String,
+    /// More `<source>/<folder>` entries the calendar shows, capture never writes to them
+    #[serde(default)]
+    pub extra_folders: Vec<String>,
     /// A file name with `YYYY`, `MM` and `DD`. `*` matches any text and is `daily` in a new note
     #[serde(default = "default_daily_format")]
     pub format: String,
@@ -529,6 +532,7 @@ impl Default for Daily {
     fn default() -> Self {
         Self {
             folder: default_daily_folder(),
+            extra_folders: Vec::new(),
             format: default_daily_format(),
             template: None,
         }
@@ -1013,6 +1017,17 @@ impl Config {
         let daily = &self.daily;
         if !daily.folder.trim_matches('/').contains('/') {
             bail!("daily folder must be <source>/<folder>");
+        }
+        let mut seen = vec![daily.folder.trim_matches('/')];
+        for folder in &daily.extra_folders {
+            let folder = folder.trim_matches('/');
+            if !folder.contains('/') {
+                bail!("daily extra_folders {folder:?} must be <source>/<folder>");
+            }
+            if seen.contains(&folder) {
+                bail!("daily extra_folders names {folder} twice, or it is the daily folder");
+            }
+            seen.push(folder);
         }
         let format = &daily.format;
         if ["YYYY", "MM", "DD"]

@@ -60,6 +60,7 @@ Daily notes, which capture appends to and `/ui/tree/today` opens.
 | Key | Default | What it does |
 |---|---|---|
 | `folder` | `notes/journal` | `<source>/<folder>`. The notes directly inside it are the daily notes |
+| `extra_folders` | `[]` | More `<source>/<folder>` entries whose dated notes the calendar also shows, such as `["notes/journal"]`. They use the same `format`. Capture, `daily_append`, `task_add` and `/ui/tree/today` use only `folder`. `brain export` leaves out the notes of both |
 | `format` | `YYYY-MM-DD-*.md` | The file name. It must hold `YYYY`, `MM` and `DD`, at most one `*`, no `/`, and end in `.md`. A new note fills `*` with `daily` |
 | `template` | unset | `<source>/<path>` of the note a new daily note starts from |
 

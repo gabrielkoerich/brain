@@ -6,7 +6,15 @@ weight = 7
 
 ## Daily notes
 
-`[daily]` in `brain.toml` names the folder of your daily notes, their file name format and a template, see [Configuration](@/docs/configuration.md#daily). `/ui/tree/today` opens today's note and creates it from the template when it is missing. A daily note page links the previous and next notes and shows the month with a dot on each day that has a note.
+`[daily]` in `brain.toml` names the folder of your daily notes, their file name format and a template, see [Configuration](@/docs/configuration.md#daily). `/ui/tree/today` opens today's note and creates it from the template when it is missing. A daily note page links the previous and next days that have notes and shows the month with a dot on each of those days. A day in the grid opens its first note, and that page lists every note of the day under the grid.
+
+To see a second journal in the same calendar, add its folder to `extra_folders`. Its source can be read-only, while the source of `folder` needs `ui_writable = true` for capture. Its pages show the calendar too. Captures and new daily notes still go to `folder`. A viewer sees only the notes their access allows.
+
+```toml
+[daily]
+folder = "vault/journal"
+extra_folders = ["notes/journal"]
+```
 
 {% raw %}Templates are notes in a `templates/` folder of a writable source. They fill `{{date}}`, `{{time}}`, `{{title}}` and `{{today}}`.{% endraw %}
 
