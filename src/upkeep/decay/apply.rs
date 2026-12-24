@@ -18,6 +18,7 @@ use crate::store::jobs::Run;
 use crate::store::sqlite::Db;
 use crate::text::frontmatter::{split_raw, upsert_fields};
 use crate::text::props::Props;
+use crate::upkeep::report::mode_line;
 use crate::{LinkKind, parse, text::props, vault::purge};
 
 #[derive(Serialize, Deserialize)]
@@ -447,6 +448,7 @@ fn lookup_name_conn(conn: &Connection, name: &str) -> Option<i64> {
     .flatten()
 }
 
+/// Returns the report's path, empty when there is nothing to report
 pub(super) fn write_report(
     config: &Config,
     date: &str,
@@ -454,28 +456,23 @@ pub(super) fn write_report(
     moves: &[Move],
 ) -> Result<String> {
     let path = config.vault.join("inbox").join(format!("decay-{date}.md"));
+    if moves.is_empty() {
+        return Ok(String::new());
+    }
+
     let bytes = report_markdown(date, run, moves).into_bytes();
     atomic_write(&path, &bytes)?;
     Ok(path.display().to_string())
 }
 
 fn report_markdown(date: &str, run: Run, moves: &[Move]) -> String {
-    let mut body = format!("# Decay {date}\n\n");
-    match run {
-        Run::DryRun => body.push_str("Dry run. No note was changed.\n"),
-        Run::Apply => body.push_str("Applied.\n"),
-    }
-    body.push('\n');
-    if moves.is_empty() {
-        body.push_str("No moves.\n");
-    } else {
-        for next in moves {
-            let _ = writeln!(
-                body,
-                "- `{}` `{}` {} -> {}: {}",
-                next.id, next.path, next.from, next.to, next.reason
-            );
-        }
+    let mut body = format!("# Decay {date}\n\n{}\n\n", mode_line(run));
+    for next in moves {
+        let _ = writeln!(
+            body,
+            "- `{}` `{}` {} -> {}: {}",
+            next.id, next.path, next.from, next.to, next.reason
+        );
     }
     format!(
         "---\nname: decay-{date}\ntitle: Decay {date}\ntype: doc\nscope: global\nstatus: active\n---\n\n{body}"

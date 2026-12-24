@@ -195,7 +195,7 @@ mod tests {
         fs::create_dir_all(vault.join("notes")).unwrap();
         fs::write(
             vault.join("notes/a.md"),
-            "---\ntitle: A\n---\n\nnightly note\n",
+            "---\ntitle: A\nexpires: 2024-01-01\n---\n\nnightly note\n",
         )
         .unwrap();
         let config_path = dir.path().join("brain.toml");
@@ -226,6 +226,16 @@ mod tests {
         )
         .unwrap();
         assert!(decay_report.exists());
+        // Consolidate found nothing, so only the job registry says it ran
+        assert!(
+            !vault
+                .join("inbox")
+                .join(format!("consolidate-{date}.md"))
+                .exists(),
+            "an empty report"
+        );
+        let (jobs, _) = writer.jobs().snapshot(0);
+        assert!(jobs["consolidate"].last_ok.is_some(), "no record");
         let last = load(&config);
         assert_eq!((last.decay, last.consolidate), (Some(day), Some(day)));
 

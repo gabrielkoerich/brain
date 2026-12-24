@@ -556,9 +556,9 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
             };
             let mode = if report.dry_run { "dry run" } else { "applied" };
             println!(
-                "consolidate {mode}: {} changes, report {}",
+                "consolidate {mode}: {} changes, {}",
                 report.changes.len(),
-                report.path
+                report_note(report.path.as_deref())
             );
             for change in &report.changes {
                 println!("{} {}: {}", change.kind, change.path, change.detail);
@@ -581,9 +581,9 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
                 }
             };
             println!(
-                "lint: {} findings, report {}",
+                "lint: {} findings, {}",
                 report.findings.len(),
-                report.path
+                report_note(report.path.as_deref())
             );
             for finding in &report.findings {
                 println!(
@@ -788,12 +788,16 @@ fn confirm_purge(terminal: Option<&mut impl io::BufRead>) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn report_note(path: Option<&str>) -> String {
+    path.map_or_else(|| "no report".into(), |path| format!("report {path}"))
+}
+
 fn print_decay(report: &Report) {
     let mode = if report.dry_run { "dry run" } else { "applied" };
     println!(
-        "decay {mode}: {} moves, report {}",
+        "decay {mode}: {} moves, {}",
         report.moves.len(),
-        report.path
+        report_note(report.path.as_deref())
     );
     for next in &report.moves {
         println!(
@@ -830,5 +834,14 @@ mod tests {
             "an empty answer does not purge"
         );
         confirm_purge(Some(&mut &b"yes\n"[..])).unwrap();
+    }
+
+    #[test]
+    fn a_run_with_no_report_names_no_path() {
+        assert_eq!(report_note(None), "no report");
+        assert_eq!(
+            report_note(Some("inbox/lint-2026-10-29.md")),
+            "report inbox/lint-2026-10-29.md"
+        );
     }
 }

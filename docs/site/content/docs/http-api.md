@@ -186,7 +186,7 @@ The CLI and the hooks call these under `/api`, and each is served under `/api/v1
 | `POST /api/memory` | `brain save`, to land a Claude Code memory file |
 | `GET /api/session-activity` | The session hooks |
 | `POST /api/rules/approve` | `brain rule approve` |
-| `POST /api/admin/decay`, `consolidate`, `lint`, `restore`, `forget-source`, `relink`, `eval` | The upkeep commands, beside a running server. Owner only |
+| `POST /api/admin/decay`, `consolidate`, `lint`, `restore`, `forget-source`, `relink`, `eval` | The upkeep commands, beside a running server. Owner only. `path` in the answer of `decay`, `consolidate` and `lint` is the report file, or `""` when the run had nothing to report and wrote none |
 | `POST /api/admin/purge` | `brain purge`. The body is `{"target": "index:12"}`, which answers what would go. Add `"confirm"` with the id or path that answer named, and `"rev"`, to purge. Owner only, any other token gets 403 |
 
 The web UI lives under `/ui`, and its own routes under `/ui/api` are for the UI's pages. They are not part of the API and have no `/api/v1` twin.

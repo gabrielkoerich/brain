@@ -9,4 +9,5 @@ pub mod learn;
 pub mod lint;
 pub mod nightly;
 pub mod probe;
+pub(crate) mod report;
 pub mod watch;

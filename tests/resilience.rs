@@ -773,6 +773,12 @@ fn a_cli_command_beside_the_server_opens_no_second_writer() {
             _ => {
                 assert!(out.status.success(), "brain {args}: {stderr}");
                 assert!(stdout.starts_with(command), "brain {args}: {stdout}");
+                if command == "decay" {
+                    assert!(
+                        stdout.contains("0 moves, no report"),
+                        "brain {args}: {stdout}"
+                    );
+                }
             }
         }
     }

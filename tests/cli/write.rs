@@ -13,6 +13,37 @@ use brain::testing::{BLOCKED, NO_WAIT, warm_up};
 use brain::vault::session::CAPTURE_URL_TIMEOUT;
 
 #[test]
+fn upkeep_with_nothing_to_report_prints_no_path_and_writes_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    let config_path = dir.path().join("brain.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "vault = \"{vault}\"\ndata_dir = \"{data}\"\n\n[[sources]]\nname = \"vault\"\npath = \"{vault}\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = false\n",
+            vault = vault.display(),
+            data = dir.path().join("data").display(),
+        ),
+    )
+    .unwrap();
+
+    for (args, want) in [
+        (&["decay"][..], "decay applied: 0 moves, no report\n"),
+        (
+            &["consolidate"],
+            "consolidate applied: 0 changes, no report\n",
+        ),
+        (&["lint"], "lint: 0 findings, no report\n"),
+    ] {
+        let out = output(&config_path, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    }
+    assert!(!vault.join("inbox").exists(), "a run left a report");
+}
+
+#[test]
 fn remember_edit_and_forget_from_the_cli() {
     let dir = tempfile::tempdir().unwrap();
     let vault = dir.path().join("vault");
@@ -178,7 +209,7 @@ fn remember_edit_and_forget_from_the_cli() {
     assert!(!inbox.contains(&proposed.id), "{inbox}");
 }
 
-fn run(config: &Path, args: &[&str]) -> Written {
+fn output(config: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_brain"));
     cmd.arg("--config").arg(config).args(args);
     cmd.env_remove("BRAIN_URL");
@@ -187,7 +218,11 @@ fn run(config: &Path, args: &[&str]) -> Written {
     let home = config.parent().unwrap();
     cmd.env("XDG_CONFIG_HOME", home.join("config"));
     cmd.env("BRAIN_STATE_DIR", home.join("state"));
-    let output = cmd.output().unwrap();
+    cmd.output().unwrap()
+}
+
+fn run(config: &Path, args: &[&str]) -> Written {
+    let output = output(config, args);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

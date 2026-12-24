@@ -17,6 +17,7 @@ use crate::text::chunk::count_tokens;
 use crate::text::entries::similarity;
 use crate::text::props::Schema;
 use crate::text::{meta, props};
+use crate::upkeep::report::{deserialize_path, serialize_path};
 use crate::vault::write::{Planned, body_of, file_of, write_files};
 
 /// Global always-rules stay under this many tokens
@@ -65,7 +66,13 @@ pub struct Finding {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub date: String,
-    pub path: String,
+    /// `None` when the run had nothing to report, so it wrote no file
+    #[serde(
+        default,
+        serialize_with = "serialize_path",
+        deserialize_with = "deserialize_path"
+    )]
+    pub path: Option<String>,
     pub findings: Vec<Finding>,
 }
 
@@ -112,8 +119,14 @@ impl Note {
     }
 }
 
-/// Reads on read-only connections, so the writer only writes the report
 pub fn run(writer: &Writer, config: &Config, options: Options) -> Result<Report> {
+    let result = run_job(writer, config, options);
+    writer.record("lint", None, &result);
+    result
+}
+
+/// Reads on read-only connections, so the writer only writes the report
+fn run_job(writer: &Writer, config: &Config, options: Options) -> Result<Report> {
     let date = format_day(options.today);
     let findings = find(&Readers::open(config)?.cx(config), options)?;
     writer.check_open()?;
@@ -123,7 +136,7 @@ pub fn run(writer: &Writer, config: &Config, options: Options) -> Result<Report>
     }))?;
     Ok(Report {
         date,
-        path: written.path,
+        path: (!findings.is_empty()).then_some(written.path),
         findings,
     })
 }
@@ -423,12 +436,14 @@ fn conn_of<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a Connection {
     }
 }
 
+/// Returns the report's path, empty when there is nothing to report
 fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<String> {
     let path = config.vault.join("inbox").join(format!("lint-{date}.md"));
-    let mut body = format!("# Lint {date}\n\n");
     if findings.is_empty() {
-        body.push_str("No findings.\n");
+        return Ok(String::new());
     }
+
+    let mut body = format!("# Lint {date}\n\n");
     for kind in [
         Kind::Cap,
         Kind::Contradiction,
@@ -594,5 +609,26 @@ mod tests {
         let report = run(&writer, &config, options()).unwrap();
 
         assert!(!report.failed(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn a_run_with_no_findings_writes_no_report_and_keeps_an_earlier_one() {
+        let (writer, config, vault, _dir) = tree();
+        let report_file = vault.join("inbox/lint-2026-10-29.md");
+
+        let report = run(&writer, &config, options()).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert_eq!(report.path, None);
+        assert!(!report_file.exists(), "wrote an empty report");
+        let (jobs, _) = writer.jobs().snapshot(0);
+        assert!(jobs["lint"].last_ok.is_some(), "the run left no record");
+
+        // Not UTF-8, so a run that reads the old report fails
+        let earlier = b"# Lint 2026-10-29\n\n- `a.md`: caf\xe9\n";
+        fs::create_dir_all(vault.join("inbox")).unwrap();
+        fs::write(&report_file, earlier).unwrap();
+        let report = run(&writer, &config, options()).unwrap();
+        assert_eq!(report.path, None);
+        assert_eq!(fs::read(&report_file).unwrap(), earlier);
     }
 }
