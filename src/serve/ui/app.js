@@ -99,6 +99,8 @@
   const notes = document.querySelector(".side .notes button");
   const tree = document.getElementById("side-tree");
   if (notes && tree) {
+    // The width where app.css turns the left column into a drawer
+    const phone = window.matchMedia("(max-width: 719px)");
     notes.addEventListener("click", () => {
       notes.setAttribute("aria-expanded", String(notes.getAttribute("aria-expanded") !== "true"));
     });
@@ -107,7 +109,11 @@
     let latest = null;
     tree.addEventListener("click", async (event) => {
       const link = event.target.closest("a[data-dir]");
-      if (!link || !body.classList.contains("nav-open")) {
+      if (!link || !phone.matches || !body.classList.contains("nav-open")) {
+        return;
+      }
+
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
         return;
       }
 
