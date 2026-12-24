@@ -8,10 +8,11 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Source};
+use crate::config::{Config, Scope, Source};
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::errors::{BadQuery, DocMissing, check_slug};
+use crate::store::index::db_for;
 use crate::store::sqlite::{Db, open_reader};
 use crate::store::tasks::{self, Tasks, checkbox, hash_of, line_hash, valid_date};
 use crate::vault::write::{self, Claimed, Key, NewRow, NoteText, Planned, Replayed, WriteDeny};
@@ -542,12 +543,19 @@ fn create_todo(
     key: Option<&Key>,
     change: Change,
 ) -> Result<VaultOut> {
-    if !access.allows_write("project", Some(project)) {
+    let vault = write::vault_source(cx.config.context("writer has no vault")?)?;
+    // A folder the config keeps private stays private, as for a note written there by hand
+    let scope = match vault.scope_for(rel_of(path)) {
+        private @ (Scope::Personal | Scope::Finance) => private,
+        Scope::Global | Scope::Project => Scope::Project,
+    };
+    let db = db_for(scope);
+    let scope = scope.as_str();
+    if !access.allows_write(scope, Some(project)) {
         return Err(AclDeny.into());
     }
 
     check_slug(project, "project")?;
-    let vault = write::vault_source(cx.config.context("writer has no vault")?)?;
     let file = real_file(vault, path)?;
     if file.try_exists()? {
         // Its frontmatter may name another scope, so it waits for the watcher to index it
@@ -560,7 +568,7 @@ fn create_todo(
         name: "todo",
         title: &title,
         doc_type: "doc",
-        scope: "project",
+        scope,
         project: Some(project),
         status: "active",
         always: false,
@@ -578,12 +586,12 @@ fn create_todo(
         path: path.to_string(),
         rev: 1,
         status: "active".into(),
-        scope: "project".into(),
+        scope: scope.into(),
         project: Some(project.to_string()),
         superseded: Vec::new(),
     };
     // The claim starts from the head, so a replay after a crash looks for the task line alone
-    let id = land(cx, Db::Index, file, &head, &new, key, |tx, hash| {
+    let id = land(cx, db, file, &head, &new, key, |tx, hash| {
         let id = write::insert_doc(
             tx,
             &NewRow {
@@ -592,7 +600,7 @@ fn create_todo(
                 rev: 1,
                 title: &title,
                 doc_type: "doc",
-                scope: "project",
+                scope,
                 project: Some(project),
                 status: "active",
                 created: None,
@@ -603,11 +611,11 @@ fn create_todo(
                 always: false,
             },
         )?;
-        written.id = write::doc_id(Db::Index, id);
+        written.id = write::doc_id(db, id);
         write::log_event(tx, "task_add", &serde_json::to_string(&written)?)?;
         Ok(id)
     })?;
-    Ok((written, new, vec![(Db::Index, id)]))
+    Ok((written, new, vec![(db, id)]))
 }
 
 fn rel_of(path: &str) -> &str {
@@ -691,7 +699,7 @@ mod tests {
 
     use super::*;
     use crate::vault::write::{CRASH_AFTER_RENAME, CRASH_BEFORE_RENAME, LOST};
-    use crate::{config, read::since, store::acl, upkeep::ingest, vault::write};
+    use crate::{config, config::ScopeRule, read::since, store::acl, upkeep::ingest, vault::write};
 
     struct Tree {
         config: Config,
@@ -1604,5 +1612,36 @@ mod tests {
             refuse("vault/projects/Empty/todo.md");
             assert!(!projects.join("empty/todo.md").exists());
         }
+    }
+
+    #[test]
+    fn a_new_todo_keeps_the_private_scope_a_rule_gives_its_folder() {
+        let tree = Tree::new();
+        let mut config = tree.config.clone();
+        config.sources[0].scope_rules = vec![ScopeRule {
+            glob: "projects/blog/**".into(),
+            scope: Scope::Personal,
+        }];
+        drop(tree.writer);
+        let writer = Writer::spawn_configured(&config, None, None, None).unwrap();
+        let try_add =
+            |client: &str| add(&config, &writer, &access(client), BLOG, "draft", None, None);
+        let err = try_add("blogger").unwrap_err();
+        assert!(err.downcast_ref::<AclDeny>().is_some(), "{err:#}");
+        assert!(!config.vault.join("projects/blog").exists());
+
+        try_add("owner").unwrap();
+        let filter = Filter {
+            path: Some(BLOG.into()),
+            ..Filter::default()
+        };
+        let items = list(&config, &access("owner"), &filter).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].scope, "personal");
+        assert!(items[0].id.starts_with("personal:"), "{}", items[0].id);
+        let blogger = list(&config, &access("blogger"), &filter).unwrap();
+        assert!(blogger.is_empty(), "{blogger:?}");
+        let stats = ingest::ingest(&config, &writer).unwrap();
+        assert_eq!((stats.upserted, stats.deleted), (0, 0), "{stats:?}");
     }
 }
