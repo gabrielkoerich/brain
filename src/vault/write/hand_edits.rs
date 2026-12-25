@@ -12,8 +12,8 @@ use super::files::file_of;
 use super::tests::{Tree, VECTOR_MODEL, edit_req, remember_req, statuses};
 use super::{
     AppendEntries, Approve, Conflict, Edit, Forget, Handoff, HandoffBy, HandoffJob, MemoryFile,
-    WriteDeny, Written, append_entries, approve, edit, forget, handoff, memory, remember,
-    sha256_hex,
+    WriteDeny, Written, append_entries, approve, caught_up, edit, finish, forget, handoff, memory,
+    nothing_written, remember, sha256_hex,
 };
 use crate::clock::today;
 use crate::store::acl::{Access, Acl, AclDeny};
@@ -85,6 +85,24 @@ impl Tree {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    fn wait_for_vectors(&self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let missing = || -> i64 {
+            open_reader(&self.config.index_db())
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM chunks WHERE id NOT IN (SELECT chunk_id FROM vectors WHERE model = ?1)",
+                    [VECTOR_MODEL],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        while missing() > 0 {
+            assert!(Instant::now() < deadline, "a chunk has no vector");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn inbox(&self) -> Vec<String> {
@@ -247,31 +265,14 @@ fn a_spooled_edit_over_an_unindexed_hand_edit_waits_in_the_inbox_and_replays_onc
 fn a_conflict_still_embeds_the_hand_edit_it_indexed() {
     let tree = Tree::with_embedder();
     let note = tree.note("embedded");
-    let missing = || -> i64 {
-        open_reader(&tree.config.index_db())
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM chunks WHERE id NOT IN (SELECT chunk_id FROM vectors WHERE model = ?1)",
-                [VECTOR_MODEL],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
-    let wait = || {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while missing() > 0 {
-            assert!(Instant::now() < deadline, "a chunk has no vector");
-            thread::sleep(Duration::from_millis(10));
-        }
-    };
-    wait();
+    tree.wait_for_vectors();
     tree.replace(&note.path, "old", "The owner wrote this");
     conflict_rev(edit(
         &tree.writer,
         &Access::all(),
         edit_req(&note.id, note.rev, "Note", "new", "e1"),
     ));
-    wait();
+    tree.wait_for_vectors();
 }
 
 #[test]
@@ -1200,4 +1201,26 @@ fn a_parked_memory_file_keeps_its_own_scope() {
     );
     let [copy] = tree.inbox().try_into().unwrap();
     assert!(copy.contains("\nscope: project\nproject: shop\n"), "{copy}");
+}
+
+/// Catches up with the given paths and writes nothing
+struct CatchUp(Vec<String>);
+
+impl Apply for CatchUp {
+    fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
+        finish(caught_up(cx, &self.0, || Ok(nothing_written())))
+    }
+}
+
+#[test]
+fn an_edit_indexed_before_another_file_fails_still_gets_its_vectors() {
+    let tree = Tree::with_embedder();
+    let note = tree.note("first");
+    tree.replace(&note.path, "old", "The owner wrote kiwiword");
+    let folder = "vault/global/folder.md";
+    fs::create_dir_all(tree.file(folder)).unwrap();
+    let job = CatchUp(vec![note.path, folder.into()]);
+    tree.writer.apply(Box::new(job)).unwrap_err();
+    assert!(tree.finds("kiwiword"));
+    tree.wait_for_vectors();
 }

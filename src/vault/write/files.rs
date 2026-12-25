@@ -192,19 +192,23 @@ pub(crate) fn caught_up(
 ) -> Result<ApplyOut> {
     let config = config(cx)?;
     let mut fresh = Vec::new();
-    for path in paths {
-        if !ahead(cx, config, path)? {
-            continue;
+    let mut catch_up = || -> Result<()> {
+        for path in paths {
+            if !ahead(cx, config, path)? {
+                continue;
+            }
+
+            let (name, _) = path.split_once('/').context("doc path has no source")?;
+            let source = config
+                .source(name)
+                .with_context(|| format!("unknown source {name}"))?;
+            fresh.extend(index_now(cx, source, &[file_of(config, path)?])?);
         }
-
-        let (name, _) = path.split_once('/').context("doc path has no source")?;
-        let source = config
-            .source(name)
-            .with_context(|| format!("unknown source {name}"))?;
-        fresh.extend(index_now(cx, source, &[file_of(config, path)?])?);
-    }
-
-    let mut out = finish(write());
+        Ok(())
+    };
+    let caught = catch_up();
+    // A row committed before a later path failed still needs its vectors
+    let mut out = finish(caught.and_then(|()| write()));
     fresh.retain(|doc| !out.embeds.contains(doc));
     out.embeds.extend(fresh);
     Ok(out)
