@@ -214,10 +214,11 @@ pub(crate) fn caught_up(
     Ok(out)
 }
 
-/// `caught_up` for the note a request names by id. A bad id or a missing note is left for `write` to refuse
+/// `caught_up` for the note a request names by id. A bad id, a missing note or one the caller may not
+/// write is left for `write` to refuse
 pub(crate) fn caught_up_doc(
     cx: &ApplyCx<'_>,
-    id: &str,
+    (id, access): (&str, &Access),
     write: impl FnOnce() -> Result<ApplyOut>,
 ) -> Result<ApplyOut> {
     let config = config(cx)?;
@@ -231,9 +232,24 @@ pub(crate) fn caught_up_doc(
     };
     let paths: Vec<String> = path
         .into_iter()
-        .filter(|path| ensure_writable(config, path).is_ok())
+        .filter(|path| ensure_writable(config, path).is_ok() && may_write(cx, access, path))
         .collect();
     caught_up(cx, &paths, write)
+}
+
+/// Whether the index holds the note and the caller may write it, so nobody else makes brain read the file
+pub(crate) fn may_write(cx: &ApplyCx<'_>, access: &Access, path: &str) -> bool {
+    [cx.index, cx.personal].iter().any(|conn| {
+        conn.query_row(
+            "SELECT scope, project FROM docs WHERE path = ?1",
+            [path],
+            |row| {
+                let project: Option<String> = row.get(1)?;
+                Ok(access.allows_write(&row.get::<_, String>(0)?, project.as_deref()))
+            },
+        )
+        .unwrap_or(false)
+    })
 }
 
 /// The file holds bytes no row was made from. A missing file has nothing to lose, so it is not ahead

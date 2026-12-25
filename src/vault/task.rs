@@ -428,11 +428,7 @@ impl Apply for VaultJob {
         let target = (self.path.as_str(), self.todo.as_deref());
         // A file with no row stays out, since `create_todo` refuses it until the watcher indexed it
         let mut known = vec![self.path.clone()];
-        known.retain(|path| {
-            [cx.index, cx.personal]
-                .iter()
-                .any(|conn| write::path_taken(conn, path).unwrap_or(false))
-        });
+        known.retain(|path| write::may_write(cx, &self.access, path));
         let out = write::caught_up(cx, &known, || {
             let (written, content, embeds) =
                 vault_change(cx, target, &self.access, self.key.as_ref(), change)?;

@@ -1224,3 +1224,34 @@ fn an_edit_indexed_before_another_file_fails_still_gets_its_vectors() {
     assert!(tree.finds("kiwiword"));
     tree.wait_for_vectors();
 }
+
+#[test]
+fn a_caller_without_a_grant_never_makes_brain_read_or_index_a_note() {
+    let tree = Tree::new();
+    let mut req = remember_req("secret", "## Note\n\nold\n", "p1");
+    (req.scope, req.project) = ("personal".into(), None);
+    let note = remember(&tree.writer, &Access::all(), req).unwrap();
+    tree.replace(&note.path, "old", "The owner wrote this");
+    let before = tree.rows(&note.path);
+    let access = agent_of_shop();
+    let edited = edit(
+        &tree.writer,
+        &access,
+        edit_req(&note.id, note.rev, "Note", "new", "e1"),
+    );
+    let forgotten = forget(&tree.writer, &access, forget_req(&note.id, note.rev, "f1"));
+    let added = task::add(
+        &tree.config,
+        &tree.writer,
+        &access,
+        &note.path,
+        "a task",
+        None,
+        None,
+    );
+    for result in [edited, forgotten] {
+        assert!(result.unwrap_err().is::<AclDeny>());
+    }
+    added.unwrap_err();
+    assert_eq!(tree.rows(&note.path), before);
+}
