@@ -6,13 +6,13 @@ use anyhow::{Context, Result};
 use rusqlite::{Transaction, params};
 
 use super::files::{
-    Disk, body_of, caught_up, check_token, commit_files, commit_indexed, config, doc_id,
+    body_of, caught_up, check_token, commit_files, commit_indexed, config, doc_id,
     ensure_trailing_nl, ensure_writable, file_of, ledger_body, load_by_path, load_row, log_event,
     log_ledger, log_redactions, other, parse_doc_id, pick, provenance, read_note, refuse_elsewhere,
     replace_body, replace_section, rewrite, sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
-use super::{Conflict, Edit, Forget, MemoryFile, Planned, Row, WriteDeny};
+use super::{Conflict, Edit, Forget, MemoryFile, Planned, Row, WriteDeny, mark};
 use crate::config::{Config, is_note_name};
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, Written};
@@ -95,7 +95,8 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
         ],
         Some(&new_body),
     );
-    let redacted = redact::redact(&content);
+    let mut redacted = redact::redact(&content);
+    redacted.text = mark::restamp(&old, redacted.text);
     let bytes = redacted.text.as_bytes().to_vec();
     let hash = sha256_hex(&bytes);
     let rev = row.rev + 1;
@@ -244,8 +245,8 @@ pub(super) fn memory_in(cx: &ApplyCx<'_>, req: &MemoryFile, access: &Access) -> 
     let source = vault_source(config)?;
     let path = format!("{}/{}", source.name, note.rel);
     ensure_writable(config, &path)?;
-    caught_up(cx, slice::from_ref(&path), |disk| {
-        land_memory(cx, req, access, &note, &path, disk)
+    caught_up(cx, slice::from_ref(&path), || {
+        land_memory(cx, req, access, &note, &path)
     })
 }
 
@@ -255,7 +256,6 @@ fn land_memory(
     access: &Access,
     note: &MemoryNote,
     path: &str,
-    disk: Disk,
 ) -> Result<ApplyOut> {
     let config = config(cx)?;
     let source = vault_source(config)?;
@@ -264,13 +264,18 @@ fn land_memory(
         return Ok(replay_out(written));
     }
 
-    let redacted = redact::redact(&note.text);
-    let bytes = redacted.text.as_bytes().to_vec();
+    let mut redacted = redact::redact(&note.text);
+    let marked = mark::stamp(&redacted.text, mark::MEMORY);
     let file = file_of(config, path)?;
     let existing = load_by_path(&tx, path)?;
     refuse_elsewhere(existing.as_ref(), &file)?;
     if let Some(row) = existing {
-        if fs::read(&file).is_ok_and(|old| old == bytes) {
+        let old = read_note(&file)?;
+        // An import writes the note with no mark
+        if old
+            .as_ref()
+            .is_some_and(|old| *old == marked || *old == redacted.text)
+        {
             let mut written = written_from(&row, Db::Index, row.rev, Vec::new());
             written.status = "unchanged".into();
             store_key(&tx, &req.idempotency_key, "memory", &written)?;
@@ -278,12 +283,15 @@ fn land_memory(
             return Ok(replay_out(written));
         }
 
-        // Without a rev, only a note whose source is still the import's was written by nobody else
-        let stale = match req.rev {
-            Some(rev) => rev != row.rev,
-            None => {
-                disk == Disk::Edited
-                    || doc_source(&tx, row.id)?.as_deref() != Some(note.source.as_str())
+        // Without a rev, only a note with the import's source and a body brain wrote is safe to replace.
+        // An imported note has no mark and no event, and it is at rev 1 until something changes it
+        let stale = match (req.rev, &old) {
+            (Some(rev), _) => rev != row.rev,
+            (None, None) => false,
+            (None, Some(old)) => {
+                doc_source(&tx, row.id)?.as_deref() != Some(note.source.as_str())
+                    || !(mark::is_own(&tx, &row, old, (mark::MEMORY, "memory"))?
+                        || (row.rev == 1 && !mark::has(old, mark::MEMORY)))
             }
         };
         if stale {
@@ -309,6 +317,7 @@ fn land_memory(
         }
     }
 
+    redacted.text = marked;
     commit_indexed(
         cx,
         tx,

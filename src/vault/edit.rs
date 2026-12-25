@@ -18,7 +18,9 @@ use crate::store::index;
 use crate::store::sqlite::{Db, open_reader};
 use crate::text::fsio::atomic_write;
 use crate::text::links::extract_links;
-use crate::vault::write::{Claimed, Key, Planned, Replayed, WriteDeny, restore, write_files};
+use crate::vault::write::{
+    Claimed, Key, Planned, Replayed, WriteDeny, restamp, restore, write_files,
+};
 use crate::{
     LinkKind, clock, parse,
     read::tree,
@@ -648,7 +650,7 @@ fn relink(config: &Config, old: &Target, new: &Target, old_text: &str) -> Result
                 path: linker,
                 file,
                 before: bytes,
-                after: rewritten,
+                after: restamp(&text, rewritten),
             });
         }
     }
@@ -1265,5 +1267,22 @@ mod tests {
         assert_eq!(run(&|| {}).unwrap().relinked, ["notes/linker.md"]);
         let text = fs::read_to_string(&linker).unwrap();
         assert_eq!(text, edited.replace("n/0000", "n/moved"));
+    }
+
+    #[test]
+    fn a_rename_keeps_the_mark_of_a_handoff_it_relinks() {
+        let (_dir, config, notes) = notes_tree(1);
+        let linker = notes.join("handoff.md");
+        let marked = |body: &str| {
+            let hash = &write::sha256_hex(body.as_bytes())[..16];
+            format!("---\nhandoff_hash: sha256-{hash}\n---\n\n{body}\n")
+        };
+        fs::write(&linker, marked("See [[n/0000]]")).unwrap();
+        ingest::run(&config).unwrap();
+        let writer = Writer::open(&config).unwrap();
+        let names = ("notes/n/0000.md", "notes/n/moved.md");
+        rename(&config, &writer, &Access::all(), names.0, names.1, None).unwrap();
+        let text = fs::read_to_string(&linker).unwrap();
+        assert_eq!(text, marked("See [[n/moved]]"));
     }
 }

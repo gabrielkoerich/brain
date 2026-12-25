@@ -6,13 +6,12 @@ use rusqlite::{Transaction, params};
 
 use super::edit::{Parked, conflict_note};
 use super::files::{
-    Disk, NewRow, NoteText, body_of, caught_up, check_token, commit_files, config, doc_id,
-    ensure_trailing_nl, ensure_writable, file_of, insert_doc, load_by_path, log_event,
-    log_redactions, provenance, read_note, refuse_elsewhere, render_note, replace_body, sha256_hex,
-    vault_source, written_from,
+    NewRow, NoteText, caught_up, check_token, commit_files, config, doc_id, ensure_trailing_nl,
+    ensure_writable, file_of, insert_doc, load_by_path, log_event, log_redactions, provenance,
+    read_note, refuse_elsewhere, render_note, replace_body, sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
-use super::{Handoff, HandoffBy, Planned, Row};
+use super::{Handoff, HandoffBy, Planned, Row, mark};
 use crate::clock::stamp_secs;
 use crate::config::Config;
 use crate::store::acl::{Access, AclDeny};
@@ -42,8 +41,8 @@ pub(super) fn handoff_in(
     let source = vault_source(config)?;
     let path = format!("{}/projects/{}/handoff.md", source.name, req.project);
     ensure_writable(config, &path)?;
-    caught_up(cx, slice::from_ref(&path), |disk| {
-        replace_handoff(cx, req, access, by, &path, disk)
+    caught_up(cx, slice::from_ref(&path), || {
+        replace_handoff(cx, req, access, by, &path)
     })
 }
 
@@ -53,7 +52,6 @@ fn replace_handoff(
     access: &Access,
     by: &HandoffBy,
     path: &str,
-    disk: Disk,
 ) -> Result<ApplyOut> {
     let config = config(cx)?;
     let tx = cx.index.unchecked_transaction()?;
@@ -92,6 +90,15 @@ fn replace_handoff(
         return Ok(nothing_written());
     }
 
+    // Checked before the row and the events change, since both tell who wrote an unmarked note
+    let mut by_hand = None;
+    if let Some(row) = &existing
+        && let Some(old) = read_note(&file)?
+        && !mark::is_own(&tx, row, &old, (mark::HANDOFF, "handoff"))?
+    {
+        by_hand = Some(old);
+    }
+
     // Decay ages a note from its creation too, so a late summary is created when it is written
     let created = existing
         .as_ref()
@@ -113,7 +120,9 @@ fn replace_handoff(
         updated: Some(&now),
         body: &req.body,
     });
-    let redacted = redact::redact(&content);
+    let mut redacted = redact::redact(&content);
+    // The mark is of the text the file holds, so it comes after the redaction
+    redacted.text = mark::stamp(&redacted.text, mark::HANDOFF);
     let bytes = redacted.text.as_bytes().to_vec();
     let hash = sha256_hex(&bytes);
     let id = if let Some(row) = &existing {
@@ -161,17 +170,11 @@ fn replace_handoff(
     log_redactions(&tx, &written.path, &redacted)?;
     log_event(&tx, "handoff", &serde_json::to_string(&written)?)?;
     let mut planned = Vec::new();
-    if disk == Disk::Edited
-        && let Some(row) = &existing
-    {
-        let old = read_note(&file)?.unwrap_or_default();
-        // A replay after a crash finds the handoff it wrote itself, which loses nothing
-        if body_of(&old) != body_of(&redacted.text) {
-            let (path, copy) = kept_copy(config, row, req, &old);
-            let payload = serde_json::json!({ "path": path, "target": row.path });
-            log_event(&tx, "conflict", &payload.to_string())?;
-            planned.push(copy);
-        }
+    if let (Some(row), Some(old)) = (&existing, &by_hand) {
+        let (path, copy) = kept_copy(config, row, req, old);
+        let payload = serde_json::json!({ "path": path, "target": row.path });
+        log_event(&tx, "conflict", &payload.to_string())?;
+        planned.push(copy);
     }
     planned.push(Planned {
         path: file,
@@ -185,7 +188,7 @@ fn replace_handoff(
     })
 }
 
-/// The inbox note that keeps a handoff edited by hand which `req` replaces. Its name holds the hash of
+/// The inbox note that keeps a handoff brain did not write, which `req` replaces. Its name holds the hash of
 /// the old text, so a retry writes the same note and another edit never replaces it
 fn kept_copy(config: &Config, row: &Row, req: &Handoff, old: &str) -> (String, Planned) {
     let (yaml, body) = split_raw(old).unwrap_or(("", old));
@@ -206,7 +209,7 @@ fn kept_copy(config: &Config, row: &Row, req: &Handoff, old: &str) -> (String, P
             agent: &req.agent,
             session: &req.session,
             why: format!(
-                "[[{}]] was edited by hand, and a new handoff replaced it before the index saw the edit. This is the text it held.",
+                "[[{}]] held a text brain did not write, such as an edit by hand, when a new handoff replaced it. This is that text.",
                 row.path
             ),
             body: &text,

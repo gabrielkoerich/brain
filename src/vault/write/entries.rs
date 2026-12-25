@@ -50,7 +50,7 @@ pub(super) fn entries_in(
     let source = vault_source(config)?;
     let path = format!("{}/{rel}", source.name);
     ensure_writable(config, &path)?;
-    caught_up(cx, slice::from_ref(&path), |_| {
+    caught_up(cx, slice::from_ref(&path), || {
         append_to(cx, req, access, scope, &path)
     })
 }

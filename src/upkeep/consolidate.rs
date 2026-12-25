@@ -22,8 +22,8 @@ use crate::text::marks::REVIEW_TYPE;
 use crate::upkeep::report::{deserialize_path, mode_line, serialize_path};
 use crate::vault::write::{
     NewRow, NoteText, Planned, body_of, doc_id, ensure_trailing_nl, ensure_writable, file_of,
-    insert_doc, join_doc, log_event, log_ledger, render_note, replace_body, restore, sha256_hex,
-    vault_source, write_files, yaml_quote,
+    insert_doc, join_doc, log_event, log_ledger, render_note, replace_body, restamp, restore,
+    sha256_hex, vault_source, write_files, yaml_quote,
 };
 use crate::{clock, text::redact};
 
@@ -1200,8 +1200,11 @@ fn commit(cx: &ApplyCx<'_>, config: &Config, groups: &[Vec<Note>]) -> Result<Com
     for note in notes {
         let tx = pick_tx(note.db, &index_tx, &personal_tx);
 
-        let redacted = redact::redact(&note.raw);
-        let bytes = redacted.text.into_bytes();
+        let mut text = redact::redact(&note.raw).text;
+        if note.doc_id.is_some() {
+            text = restamp(&fs::read_to_string(file_of(config, &note.path)?)?, text);
+        }
+        let bytes = text.into_bytes();
         let hash = sha256_hex(&bytes);
         let id = match note.doc_id {
             Some(id) => {

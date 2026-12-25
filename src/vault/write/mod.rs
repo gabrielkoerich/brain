@@ -5,6 +5,7 @@ mod files;
 mod hand_edits;
 mod handoff;
 mod keys;
+mod mark;
 mod remember;
 mod review;
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub(crate) use self::files::{
 use self::handoff::handoff_in;
 pub(crate) use self::handoff::{nothing_written, summary_handoff};
 pub use self::keys::{Claimed, Key, LOST, Pending, Replayed, once};
+pub(crate) use self::mark::restamp;
 pub use self::remember::remember;
 use self::review::review_in;
 pub(crate) use self::review::{NEXT, WORRIES, answer, quoted};

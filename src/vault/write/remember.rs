@@ -139,7 +139,7 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
         if ahead(cx, config, path)? {
             // A hand edit can make a match an always-rule or another note, so match again on what the files say
             drop(tx);
-            return caught_up(cx, &changed, |_| remember_in(cx, job));
+            return caught_up(cx, &changed, || remember_in(cx, job));
         }
     }
 

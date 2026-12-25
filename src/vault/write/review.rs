@@ -12,9 +12,10 @@ use super::WriteDeny;
 use super::files::{
     NoteText, body_of, check_token, commit_indexed, config, doc_id, ensure_trailing_nl,
     ensure_writable, file_of, indexed_as, load_by_path, path_taken, provenance, read_note,
-    render_note, rewrite, sha256_hex, vault_source,
+    render_note, rewrite, vault_source,
 };
 use super::keys::{Grant, cached, replay_out};
+use super::mark::text_hash;
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut};
 use crate::store::errors::{BadQuery, check_slug};
@@ -222,11 +223,6 @@ fn split(body: &str) -> (String, String) {
     (own.join("\n\n"), added.join("\n\n"))
 }
 
-fn hash_of(own: &str) -> String {
-    // The prefix keeps a hash of digits alone a string in YAML
-    format!("sha256-{}", &sha256_hex(own.as_bytes())[..16])
-}
-
 pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Result<ApplyOut> {
     req.check()?;
     check_token(&req.idempotency_key, "idempotency_key")?;
@@ -307,7 +303,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
             // Where case does not tell two names apart, the file can be another session's
             (row.is_some() || kept.source.as_ref() == Some(&source_ref))
                 && kept.mapping.get(HASH_KEY).and_then(|value| value.as_str())
-                    == Some(&hash_of(&own))
+                    == Some(&text_hash(&own))
         }
     };
     if !allowed {
@@ -353,7 +349,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     };
     let mut redacted = redact::redact(&content);
     // The hash is of the text the file holds, so it comes after the redaction
-    let hash = hash_of(&split(&body_of(&redacted.text)).0);
+    let hash = text_hash(&split(&body_of(&redacted.text)).0);
     redacted.text = upsert_fields(&redacted.text, &[(HASH_KEY, &hash)]);
     commit_indexed(
         cx,

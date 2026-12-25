@@ -43,7 +43,11 @@ A note is one markdown file with optional frontmatter. Agents write notes with `
 
 You can edit any vault file in your own editor while agents write. Before a write changes a note, brain compares the file with its index. When you changed the file and the index has not seen it yet, brain indexes your text first, which raises the `rev`. The agent's `edit` or `forget` then fails with a conflict, and the agent reads your text before it tries again.
 
-`handoff` takes no `rev`, since the last call of a session must not fail. It replaces the note and keeps your version in the vault's `inbox/` as `conflict-<hash>.md`, a note that names the handoff it came from. The next pass over the inbox files that copy under `docs/` like any other drop, and `inbox/labeled-<date>.md` says where. An edit the index already held gets no copy. The vault's git history has it only when brain made a commit between the edit and the handoff.
+`handoff` takes no `rev`, since the last call of a session must not fail. It replaces the note, and when you changed the text, it keeps your version in the vault's `inbox/` as `conflict-<hash>.md`, a note that names the handoff it came from. The next pass over the inbox files that copy under `docs/` like any other drop, and `inbox/labeled-<date>.md` says where.
+
+To tell your text from an agent's, brain writes the hash of the text into the frontmatter of a handoff, as `handoff_hash`. An agent's handoff over another agent's gets no copy, and neither does a change you make only in the frontmatter. A handoff from a brain version without the hash gets one copy when brain has no record that it wrote the text.
+
+`brain save` marks the notes it makes of Claude memory files the same way, with `memory_hash`. When you changed such a note, the next version of the memory file waits in the inbox and your note stays. `brain import claude-memory` does not check: it overwrites the note when the memory file changed, and your edit is lost.
 
 `handoff`, a learning and a saved Claude memory file never replace a file you moved to another scope. The write is refused as forbidden. `remember` never replaces a file it does not know, and writes `<name>--proposal.md` beside it.
 

@@ -1,9 +1,9 @@
-//! Every vault writer against a file that changed on disk before the index saw it
+//! Every vault writer against a file changed by hand, mostly before the index saw it
 
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
-use std::{fs, thread};
+use std::{fs, mem, thread};
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -15,11 +15,12 @@ use super::{
     Written, append_entries, approve, edit, forget, handoff, memory, remember, sha256_hex,
 };
 use crate::store::acl::{Access, AclDeny};
-use crate::store::db::{Apply, ApplyCx, ApplyOut};
+use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer};
 use crate::store::index::tests::prepared;
 use crate::store::sqlite::open_reader;
 use crate::text::entries::Candidate;
-use crate::upkeep::ingest::ingest;
+use crate::upkeep::consolidate;
+use crate::upkeep::ingest::{Missing, ingest, reindex};
 use crate::vault::task;
 
 const HANDOFF: &str = "vault/projects/shop/handoff.md";
@@ -91,6 +92,61 @@ impl Tree {
         files
             .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
             .collect()
+    }
+
+    fn index(&self) {
+        ingest(&self.config, &self.writer).unwrap();
+    }
+
+    fn reindex(&mut self) {
+        drop(mem::replace(&mut self.writer, Writer::reader_only()));
+        reindex(&self.config, Missing::Refuse).unwrap();
+        self.writer = Writer::spawn_configured(&self.config, None, None, None).unwrap();
+    }
+
+    fn sql(&self, statements: &str) {
+        Connection::open(self.config.index_db())
+            .unwrap()
+            .execute_batch(statements)
+            .unwrap();
+    }
+
+    /// The kept texts, in the inbox or in `docs/` once an ingest filed them
+    fn copies(&self) -> usize {
+        let mut dirs = vec![
+            self.config.vault.join("inbox"),
+            self.config.vault.join("docs"),
+        ];
+        let mut found = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if fs::read_to_string(path)
+                    .unwrap()
+                    .contains("conflict_target")
+                {
+                    found += 1;
+                }
+            }
+        }
+        found
+    }
+
+    /// Turns the note into one a version before the marks wrote, at the same rev
+    fn unmark(&self, path: &str) {
+        let text = self.text(path);
+        let old: String = text
+            .split_inclusive('\n')
+            .filter(|line| !line.contains("_hash: "))
+            .collect();
+        assert_ne!(old, text);
+        self.put(path, &old);
+        let hash = sha256_hex(old.as_bytes());
+        self.sql(&format!(
+            "UPDATE docs SET hash = '{hash}' WHERE path = '{path}'"
+        ));
     }
 
     fn note(&self, name: &str) -> Written {
@@ -313,6 +369,182 @@ fn a_handoff_keeps_a_file_the_owner_made_before_the_first_one() {
         copy.contains("The owner planned the kiwi release"),
         "{copy}"
     );
+}
+
+#[test]
+fn a_hand_edit_the_index_holds_gives_one_copy_and_an_agents_handoff_none() {
+    let tree = Tree::new();
+    tree.hand_off("first state\n", "h1").unwrap();
+    tree.hand_off("second state\n", "h2").unwrap();
+    assert_eq!(tree.copies(), 0);
+
+    tree.replace(
+        HANDOFF,
+        "second state",
+        "second state\n\nCall the kiwi shop",
+    );
+    tree.index();
+    tree.hand_off("third state\n", "h3").unwrap();
+    let [copy] = tree.inbox().try_into().unwrap();
+    assert!(copy.contains("Call the kiwi shop"), "{copy}");
+    for n in 4..=6 {
+        tree.index();
+        tree.hand_off(&format!("state {n}\n"), &format!("h{n}"))
+            .unwrap();
+    }
+    assert_eq!(tree.copies(), 1);
+}
+
+#[test]
+fn an_agents_edit_of_a_handoff_is_brains_text_and_hides_no_hand_edit_under_it() {
+    let tree = Tree::new();
+    let body = "## State\n\nfirst\n\n## Next\n\nship\n";
+    let agent_edits = |id: &str, key: &str| {
+        let rev = tree.rows(HANDOFF)[0].0;
+        let req = edit_req(id, rev, "State", key, key);
+        edit(&tree.writer, &Access::all(), req).unwrap();
+    };
+    let id = tree.hand_off(body, "h1").unwrap().id;
+    agent_edits(&id, "e1");
+    tree.hand_off(body, "h2").unwrap();
+    assert_eq!(tree.copies(), 0);
+
+    tree.replace(HANDOFF, "ship", "ship and call the kiwi shop");
+    tree.index();
+    agent_edits(&id, "e2");
+    tree.hand_off(body, "h3").unwrap();
+    let [copy] = tree.inbox().try_into().unwrap();
+    assert!(copy.contains("call the kiwi shop"), "{copy}");
+}
+
+#[test]
+fn ingest_reindex_consolidate_and_git_never_make_brains_handoff_look_edited() {
+    let mut tree = Tree::new();
+    tree.hand_off("first state\n", "h1").unwrap();
+    let first = tree.text(HANDOFF);
+    tree.hand_off("second state\n", "h2").unwrap();
+
+    // A checkout of an older version, then one with Windows line endings
+    tree.put(HANDOFF, &first);
+    tree.index();
+    tree.hand_off("third state\n\nin two parts\n", "h3")
+        .unwrap();
+    let text = tree.text(HANDOFF);
+    tree.put(HANDOFF, text.replace('\n', "\r\n"));
+    tree.index();
+    tree.hand_off("fourth state, ready tomorrow\n", "h4")
+        .unwrap();
+    assert_eq!(tree.copies(), 0);
+
+    consolidate::run(
+        &tree.writer,
+        &tree.config,
+        consolidate::Options {
+            dry_run: false,
+            today: 20_000,
+        },
+    )
+    .unwrap();
+    assert!(!tree.text(HANDOFF).contains("tomorrow"));
+    tree.hand_off("fifth state\n", "h5").unwrap();
+    assert_eq!(tree.copies(), 0);
+
+    // The events are gone after a reindex, and the mark in the file is not
+    tree.reindex();
+    tree.hand_off("sixth state\n", "h6").unwrap();
+    assert_eq!(tree.copies(), 0);
+}
+
+#[test]
+fn a_handoff_from_before_the_mark_is_kept_only_when_brain_may_not_have_written_it() {
+    let tree = Tree::new();
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        tree.hand_off(&format!("state {n}\n"), &format!("h{n}"))
+            .unwrap();
+        tree.copies()
+    };
+    next();
+    tree.unmark(HANDOFF);
+    assert_eq!(next(), 0, "the newest handoff event vouches for the text");
+
+    tree.unmark(HANDOFF);
+    tree.replace(HANDOFF, "state 2", "The owner wrote this");
+    tree.index();
+    assert_eq!(next(), 1, "an edit raised the rev past the event");
+
+    tree.unmark(HANDOFF);
+    tree.sql("DELETE FROM events");
+    assert_eq!(next(), 2, "nothing vouches for the text");
+    assert_eq!(next(), 2, "the new handoff has the mark");
+}
+
+#[test]
+fn a_handoff_the_owner_made_after_removing_brains_is_kept_at_the_same_rev() {
+    let tree = Tree::new();
+    tree.hand_off("first state\n", "h1").unwrap();
+    fs::remove_file(tree.file(HANDOFF)).unwrap();
+    tree.put("vault/global/other.md", "# Other\n");
+    tree.index();
+    tree.put(HANDOFF, "The owner started over\n");
+    tree.index();
+    assert_eq!(tree.rows(HANDOFF)[0].0, 1);
+    tree.hand_off("second state\n", "h2").unwrap();
+    assert_eq!(tree.copies(), 1);
+}
+
+#[test]
+fn a_changed_memory_file_with_no_rev_replaces_only_a_body_brain_wrote() {
+    let tree = Tree::new();
+    let first = land(&tree, "a fact\n", None, "m1").unwrap();
+    assert_eq!(
+        land(&tree, "a fact\n", None, "m2").unwrap().status,
+        "unchanged"
+    );
+    let second = land(&tree, "a second fact\n", None, "m3").unwrap();
+    assert_eq!((second.status.as_str(), second.rev), ("active", 2));
+
+    // A note from before the mark, vouched for by its event
+    tree.unmark(&first.path);
+    let third = land(&tree, "a third fact\n", None, "m4").unwrap();
+    assert_eq!((third.status.as_str(), third.rev), ("active", 3));
+
+    for marked in [true, false] {
+        if !marked {
+            tree.unmark(&first.path);
+        }
+        let edited = tree.replace(&first.path, "a third fact", "a third fact\n\nThe owner's");
+        tree.index();
+        let parked = land(&tree, "a newer fact\n", None, &format!("m5-{marked}")).unwrap();
+        assert_eq!(parked.status, "conflict", "{marked}");
+        assert_eq!(tree.text(&first.path), edited);
+    }
+}
+
+#[test]
+fn a_memory_note_edited_before_a_reindex_is_still_kept() {
+    let mut tree = Tree::new();
+    let first = land(&tree, "a fact\n", None, "m1").unwrap();
+    let edited = tree.replace(&first.path, "a fact", "The owner's fact");
+    tree.reindex();
+    assert_eq!(tree.rows(&first.path)[0].0, 1);
+    let parked = land(&tree, "a newer fact\n", None, "m2").unwrap();
+    assert_eq!(parked.status, "conflict");
+    assert_eq!(tree.text(&first.path), edited);
+}
+
+#[test]
+fn a_memory_file_replaces_the_note_an_import_wrote() {
+    let tree = Tree::new();
+    let path = "vault/projects/shop/memory/fact.md";
+    let imported = super::memory_note("-src-shop", "fact.md", "shop", "a fact\n");
+    tree.put(path, &imported.text);
+    tree.index();
+    let same = land(&tree, "a fact\n", None, "m1").unwrap();
+    assert_eq!(same.status, "unchanged");
+    let next = land(&tree, "a newer fact\n", None, "m2").unwrap();
+    assert_eq!((next.status.as_str(), next.rev), ("active", 2));
 }
 
 #[test]

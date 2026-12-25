@@ -175,14 +175,6 @@ pub(super) fn commit_indexed(
     }
 }
 
-/// How the files of a write stood against their rows when it started
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Disk {
-    AsIndexed,
-    /// A file changed since the index saw it, such as by a hand edit
-    Edited,
-}
-
 /**
  * Indexes each vault file in `paths` that changed on disk since the index saw it, then runs `write`.
  * The write then meets the file's own rev, scope and always flag, and a hand edit conflicts like any
@@ -192,10 +184,9 @@ pub(crate) enum Disk {
 pub(crate) fn caught_up(
     cx: &ApplyCx<'_>,
     paths: &[String],
-    write: impl FnOnce(Disk) -> Result<ApplyOut>,
+    write: impl FnOnce() -> Result<ApplyOut>,
 ) -> Result<ApplyOut> {
     let config = config(cx)?;
-    let mut disk = Disk::AsIndexed;
     let mut fresh = Vec::new();
     for path in paths {
         if !ahead(cx, config, path)? {
@@ -207,10 +198,9 @@ pub(crate) fn caught_up(
             .source(name)
             .with_context(|| format!("unknown source {name}"))?;
         fresh.extend(index_now(cx, source, &[file_of(config, path)?])?);
-        disk = Disk::Edited;
     }
 
-    let mut out = finish(write(disk));
+    let mut out = finish(write());
     fresh.retain(|doc| !out.embeds.contains(doc));
     out.embeds.extend(fresh);
     Ok(out)
@@ -235,7 +225,7 @@ pub(crate) fn caught_up_doc(
         .into_iter()
         .filter(|path| ensure_writable(config, path).is_ok())
         .collect();
-    caught_up(cx, &paths, |_| write())
+    caught_up(cx, &paths, write)
 }
 
 /// The file holds bytes no row was made from. A missing file has nothing to lose, so it is not ahead
