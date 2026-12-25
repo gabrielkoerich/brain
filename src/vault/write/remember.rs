@@ -19,6 +19,7 @@ use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::errors::{BadQuery, check_slug};
 use crate::store::sqlite::Db;
 use crate::text::entries::{Candidate, MERGE_SIMILARITY, similarity};
+use crate::text::frontmatter::split_and_parse;
 use crate::text::marks::REVIEW_TYPE;
 use crate::{clock, text::redact};
 
@@ -149,7 +150,10 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     let mut superseded = Vec::new();
     let mut supersede_names = Vec::new();
     let leaves = !blocked && matches.iter().any(|row| row.path == canonical);
-    let held = !leaves && holds_other_text(&file_of(config, &canonical)?, &req.body)?;
+    let own = (scope, source_ref.as_str(), req.body.as_str());
+    let held = !leaves
+        && (path_taken(other(cx, db), &canonical)?
+            || holds_other_note(&file_of(config, &canonical)?, own)?);
     let path = if !matches.is_empty() && !blocked {
         for row in &matches {
             let archived = archive_row(&tx, config, row, &now)?;
@@ -256,10 +260,15 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     })
 }
 
-/// A file with another body than `body`. A replay after a crash finds its own file, which is not another
-fn holds_other_text(file: &Path, body: &str) -> Result<bool> {
-    let body = redact::redact(body).text;
-    Ok(read_note(file)?.is_some_and(|old| body_of(&old).trim() != body.trim()))
+/// Whether the file is not the note this call writes, which a replay after a crash finds on disk
+fn holds_other_note(file: &Path, (scope, source, body): (&str, &str, &str)) -> Result<bool> {
+    let Some(old) = read_note(file)? else {
+        return Ok(false);
+    };
+    let kept = split_and_parse(&old).0;
+    Ok(kept.scope.as_deref() != Some(scope)
+        || kept.source.as_deref() != Some(source)
+        || body_of(&old).trim() != redact::redact(body).text.trim())
 }
 
 fn find_active(

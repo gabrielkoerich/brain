@@ -987,3 +987,31 @@ fn a_learning_is_refused_when_the_owner_gave_its_file_to_others_or_made_it_a_rul
         assert_eq!(tree.text(path), edited);
     }
 }
+
+#[test]
+fn remember_never_replaces_a_file_with_the_same_text_that_is_not_its_own() {
+    let path = "vault/projects/shop/memory/fact.md";
+    for (from, to) in [
+        ("scope: project", "scope: personal"),
+        ("source: ", "source: mine # "),
+    ] {
+        for indexed in [true, false] {
+            let tree = Tree::new();
+            let req = |key: &str| remember_req("fact", "the same fact\n", key);
+            remember(&tree.writer, &Access::all(), req("r1")).unwrap();
+            let edited = tree
+                .replace(path, from, to)
+                .replace("name: fact", "name: other")
+                .replace("\ntype: ", "\ntype: other-");
+            tree.put(path, &edited);
+            if indexed {
+                tree.index();
+            } else {
+                tree.sql("DELETE FROM docs");
+            }
+            let again = remember(&tree.writer, &Access::all(), req("r2")).unwrap();
+            assert_ne!(again.path, path, "{to} {indexed}");
+            assert_eq!(tree.text(path), edited, "{to} {indexed}");
+        }
+    }
+}
