@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use regex::Regex;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Deserialize;
 
 use super::files::{
@@ -220,6 +220,14 @@ fn hash_of(own: &str) -> String {
     format!("sha256-{}", &sha256_hex(own.as_bytes())[..16])
 }
 
+fn indexed_hash(tx: &Transaction<'_>, path: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row("SELECT hash FROM docs WHERE path = ?1", [path], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
 pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Result<ApplyOut> {
     req.check()?;
     check_token(&req.idempotency_key, "idempotency_key")?;
@@ -247,6 +255,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err).with_context(|| format!("read {}", file.display())),
     };
+    let kept = split_and_parse(old.as_deref().unwrap_or_default()).0;
     // The index can lag behind a hand edit, so the note must be this project's in both
     let disk = old.as_deref().map(|text| parse(&file, text));
     let ours = |scope: &str, project: Option<&str>| {
@@ -260,6 +269,8 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
             let scope = row_scope(source, &file, doc.scope.as_deref());
             !ours(scope.as_str(), project.as_deref())
         })
+        // Frontmatter that does not parse hides the scope, the status and the always-rule
+        || kept.warning.is_some()
         || path_taken(&cx.personal.unchecked_transaction()?, &path)?;
     // The answer of a missing grant, so it tells nothing of a note the caller may not see
     if elsewhere {
@@ -291,10 +302,12 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     };
     let (own, added) = split(&body_of(old.as_deref().unwrap_or_default()));
     let allowed = match (&old, req.rev) {
-        (_, Some(given)) => row.is_some() && given == rev,
-        (None, None) => true,
-        (Some(old), None) => {
-            let kept = split_and_parse(old).0;
+        // A rev vouches for the file only while the index holds that same file
+        (Some(old), Some(given)) => {
+            given == rev && indexed_hash(&tx, &path)? == Some(sha256_hex(old.as_bytes()))
+        }
+        (None, given) => row.is_none() && given.is_none(),
+        (Some(_), None) => {
             kept.mapping.get(HASH_KEY).and_then(|value| value.as_str()) == Some(&hash_of(&own))
         }
     };
@@ -408,11 +421,12 @@ mod tests {
 
     use super::*;
     use crate::clock::{format_day, today};
-    use crate::config::ToolGroup;
+    use crate::config::{Scope, ScopeRule, ToolGroup};
     use crate::read::context::{CONTEXT_LINE_CAP, load_with};
     use crate::read::search::{get_with, search_with};
     use crate::serve::browse;
     use crate::store::acl::Acl;
+    use crate::store::db::Writer;
     use crate::store::filters::Filters;
     use crate::store::sqlite::open_reader;
     use crate::text::redact::{aws_key, github_token};
@@ -662,6 +676,80 @@ mod tests {
                     assert!(err.downcast_ref::<AclDeny>().is_some(), "{to}: {err}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_hand_edit_between_the_read_and_the_write_is_never_lost() {
+        let tree = Tree::new();
+        let first = write(&tree, req("s1", "k1"));
+        let file = path_of(&tree, "s1");
+        let read = get_with(&tree.config, &tree.writer, &first.id, &Access::all()).unwrap();
+        let edited = fs::read_to_string(&file)
+            .unwrap()
+            .replace("The retry path has no test", "The owner fixed this");
+        fs::write(&file, &edited).unwrap();
+        for (rev, key) in [(Some(read.rev), "k2"), (None, "k3")] {
+            let again = Review {
+                rev,
+                ..req("s1", key)
+            };
+            let err = review(&tree.writer, &Access::all(), again).unwrap_err();
+            assert!(err.downcast_ref::<ReviewChanged>().is_some(), "{err}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        }
+
+        // Once the index holds the edit, the rev of that text replaces it
+        ingest(&tree.config, &tree.writer).unwrap();
+        let read = get_with(&tree.config, &tree.writer, &first.id, &Access::all()).unwrap();
+        assert!(read.body.contains("The owner fixed this"), "{}", read.body);
+        write(
+            &tree,
+            Review {
+                rev: Some(read.rev),
+                ..req("s1", "k4")
+            },
+        );
+
+        fs::remove_file(&file).unwrap();
+        let err = review(&tree.writer, &Access::all(), req("s1", "k5")).unwrap_err();
+        assert!(err.downcast_ref::<ReviewChanged>().is_some(), "{err}");
+        assert!(!file.exists(), "a file the owner removed came back");
+    }
+
+    #[test]
+    fn a_review_whose_frontmatter_does_not_parse_is_never_replaced() {
+        let mut tree = Tree::new();
+        // The folder alone gives the scope, so only the broken frontmatter refuses the write
+        tree.config.data_dir = tree.config.data_dir.join("scoped");
+        for source in &mut tree.config.sources {
+            source.scope_rules.push(ScopeRule {
+                glob: "projects/**".into(),
+                scope: Scope::Project,
+            });
+        }
+        fs::create_dir_all(&tree.config.data_dir).unwrap();
+        tree.writer = Writer::spawn_configured(&tree.config, None, None, None).unwrap();
+        let first = write(&tree, req("s1", "k1"));
+        let file = path_of(&tree, "s1");
+        let broken = fs::read_to_string(&file).unwrap().replacen(
+            "status: active",
+            "always: true\nstatus: [active",
+            1,
+        );
+        fs::write(&file, &broken).unwrap();
+        ingest(&tree.config, &tree.writer).unwrap();
+        let rev = get_with(&tree.config, &tree.writer, &first.id, &Access::all())
+            .unwrap()
+            .rev;
+        for (rev, key) in [(Some(rev), "k2"), (None, "k3")] {
+            let again = Review {
+                rev,
+                ..req("s1", key)
+            };
+            let err = review(&tree.writer, &writer_of_shop(), again).unwrap_err();
+            assert!(err.downcast_ref::<AclDeny>().is_some(), "{err}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), broken);
         }
     }
 
