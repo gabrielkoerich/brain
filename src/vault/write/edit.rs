@@ -286,7 +286,13 @@ fn land_memory(
         // Without a rev, only a note with the import's source and a body brain wrote is safe to replace.
         // An imported note has no mark and no event, and it is at rev 1 until something changes it
         let stale = match (req.rev, &old) {
-            (Some(rev), _) => rev != row.rev,
+            // A reindex starts the revs again, so a hand edit can sit at the rev the client knows
+            (Some(rev), old) => {
+                rev != row.rev
+                    || old
+                        .as_ref()
+                        .is_some_and(|old| mark::broken(old, mark::MEMORY))
+            }
             (None, None) => false,
             (None, Some(old)) => {
                 doc_source(&tx, row.id)?.as_deref() != Some(note.source.as_str())

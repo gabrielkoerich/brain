@@ -52,6 +52,11 @@ pub(super) fn has(note: &str, key: &str) -> bool {
     holds(note, key).is_some()
 }
 
+/// Whether the mark says somebody else changed the note
+pub(super) fn broken(note: &str, key: &str) -> bool {
+    holds(note, key) == Some(false)
+}
+
 /// The mark of a changed note, for a write that is no hand edit. One that did not hold stays as it
 /// is, so a hand edit under the change still shows
 pub(crate) fn restamp(old: &str, new: String) -> String {

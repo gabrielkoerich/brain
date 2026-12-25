@@ -916,3 +916,15 @@ fn a_frontmatter_edit_gets_one_copy_and_a_stale_mark_from_decay_none() {
         assert_eq!(tree.copies(), 1);
     }
 }
+
+#[test]
+fn a_memory_file_with_the_rev_a_reindex_gave_back_never_replaces_a_hand_edit() {
+    let mut tree = Tree::new();
+    let first = land(&tree, "a fact\n", None, "m1").unwrap();
+    let edited = tree.replace(&first.path, "a fact", "The owner's fact");
+    tree.reindex();
+    assert_eq!(tree.rows(&first.path)[0].0, first.rev);
+    let parked = land(&tree, "a newer fact\n", Some(first.rev), "m2").unwrap();
+    assert_eq!(parked.status, "conflict");
+    assert_eq!(tree.text(&first.path), edited);
+}
