@@ -18,6 +18,7 @@ use crate::store::jobs::Run;
 use crate::store::sqlite::Db;
 use crate::text::entries::{MERGE_SIMILARITY, parse_entries, similarity};
 use crate::text::frontmatter::{split_raw, upsert_fields};
+use crate::text::marks::REVIEW_TYPE;
 use crate::upkeep::report::{deserialize_path, mode_line, serialize_path};
 use crate::vault::write::{
     NewRow, NoteText, Planned, body_of, doc_id, ensure_trailing_nl, ensure_writable, file_of,
@@ -741,7 +742,8 @@ fn absolute_dates_pass(notes: &mut [Note], changes: &mut Vec<Change>) {
             continue;
         }
 
-        if note.path.contains("/inbox/") {
+        // A review stays as its agent wrote it, and a rewrite would block the agent's next update
+        if note.path.contains("/inbox/") || note.doc_type == REVIEW_TYPE {
             continue;
         }
 

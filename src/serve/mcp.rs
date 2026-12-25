@@ -28,9 +28,12 @@ use crate::store::acl::{Access, AclDeny, refused_line};
 use crate::store::db::{Writer, Written};
 use crate::store::errors::{BadQuery, DocMissing};
 use crate::store::filters::{Ask, Asker, Filters, QUERY_VECTOR_WAIT};
+use crate::text::marks::REVIEW_TOOL;
 use crate::text::operators::DocFilter;
 use crate::vault::task::{self, Filter, TaskStale};
-use crate::vault::write::{self, Conflict, Edit, Forget, Handoff, Remember, WriteDeny};
+use crate::vault::write::{
+    self, Conflict, Edit, Forget, Handoff, Remember, Review, ReviewChanged, WriteDeny,
+};
 use crate::{
     clock,
     read::{context, query, since},
@@ -57,6 +60,7 @@ pub const GROUPS: &[(ToolGroup, &[&str])] = &[
     (ToolGroup::Query, &["query"]),
     (ToolGroup::Owner, &["daily_append", "note_create"]),
     (ToolGroup::Code, &CODE_TOOLS),
+    (ToolGroup::Reviews, &[REVIEW_TOOL]),
 ];
 
 /// What an agent reads of the `search` tool, which the answer judge reads too
@@ -83,6 +87,7 @@ pub const WRITE_TOOLS: &[&str] = &[
     "note_create",
     "task_add",
     "task_done",
+    REVIEW_TOOL,
 ];
 
 /// The token's client and grants, put in the request by the auth layer before rmcp sees it
@@ -237,6 +242,28 @@ pub struct HandoffArgs {
     /// Markdown body, replaces the project's handoff note. Leave it out to read the handoff
     pub body: Option<String>,
     pub session: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ReviewArgs {
+    pub project: String,
+    /// This session's id, as the session start names it. With none named, make one up and keep it for an update
+    pub session: String,
+    /// claude, codex, opencode or your own name
+    pub agent: String,
+    /// Your model, such as claude-opus-5
+    pub model: String,
+    /// What went well, what was frustrating, what you got wrong
+    pub went: String,
+    /// What you are unsure of or left unfinished
+    pub worries: Option<String>,
+    /// The one thing that matters most next, two at most, and why. An opinion, not a task list
+    pub next: Option<String>,
+    /// What the next session should know about working with the owner
+    pub together: Option<String>,
+    /// Only after a conflict, the rev from get
+    pub rev: Option<i64>,
     pub idempotency_key: Option<String>,
 }
 
@@ -399,6 +426,7 @@ impl Brain {
             let limit = args.limit.unwrap_or(10).clamp(1, SEARCH_MAX);
             let filters = Filters {
                 hide_agents: Vec::new(),
+                reviews: false,
                 scope: args.scope,
                 project: args.project,
                 source: args.source,
@@ -564,7 +592,7 @@ impl Brain {
     }
 
     #[tool(
-        description = "With body, replace the project's handoff note: the old one is gone. Without body, write nothing and return the project's current handoff with its rev, date and agent"
+        description = "With body, replace the project's handoff note: the old one is gone. Without body, write nothing and return the project's current handoff with its rev, date and agent. It holds the state, not your opinion of the session"
     )]
     async fn handoff(
         &self,
@@ -588,6 +616,32 @@ impl Brain {
                 idempotency_key: key(args.idempotency_key),
             };
             written(&write::handoff(writer, &caller.access, req)?)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Before you stop, leave a short review of this session, if something happened in it. The handoff says what is done and pending, the review what you think of it, so repeat nothing. One or two lines an answer. Name a mistake with what happened, \"all went well\" is no review, and leave out an answer with nothing to say. Write it by yourself: never ask the owner or wait for them. No secrets and no private details, such as home security or when the owner is away. Another call in the same session replaces it. A sub-agent writes none"
+    )]
+    async fn session_review(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(args): Parameters<ReviewArgs>,
+    ) -> ToolResult {
+        self.run(&parts, move |_, writer, caller| {
+            let req = Review {
+                project: args.project,
+                session: args.session,
+                agent: args.agent,
+                model: args.model,
+                went: args.went,
+                worries: args.worries,
+                next: args.next,
+                together: args.together,
+                rev: args.rev,
+                idempotency_key: key(args.idempotency_key),
+            };
+            written(&write::review(writer, &caller.access, req)?)
         })
         .await
     }
@@ -913,6 +967,9 @@ fn message(err: anyhow::Error) -> String {
             "conflict: the note is at rev {}, get it again and retry",
             conflict.rev
         );
+    }
+    if let Some(changed) = err.downcast_ref::<ReviewChanged>() {
+        return format!("conflict: {changed}");
     }
     if err.downcast_ref::<TaskStale>().is_some() {
         return "conflict: the task line changed, call tasks again and retry".into();

@@ -443,7 +443,7 @@ pub fn fit_prompt(session: &str, budget: usize) -> (String, String) {
     let budget = budget.max(1);
     let system = SYSTEM.to_string();
     let room = budget.saturating_sub(count_tokens(&system));
-    let user = fit_session(session, room);
+    let user = fit_session(&marks::without_reviews(session), room);
     (system, user)
 }
 

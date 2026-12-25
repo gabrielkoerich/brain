@@ -160,6 +160,7 @@ fn mcp_lists_tools_searches_writes_and_keeps_to_the_grants() {
             "related",
             "remember",
             "search",
+            "session_review",
             "since",
             "task_add",
             "task_done",
@@ -395,13 +396,13 @@ fn the_default_lists_every_tool_to_the_owner_and_hides_the_owner_tools_from_othe
         .map(|name| (*name).to_string())
         .collect();
     server_tools.sort_unstable();
-    assert_eq!(server_tools.len(), 15, "{server_tools:?}");
+    assert_eq!(server_tools.len(), 16, "{server_tools:?}");
     assert_eq!(tool_names(&base, &owner), server_tools);
     let offered = tool_names(&base, &agent);
     for name in ["daily_append", "note_create"] {
         assert!(!offered.iter().any(|tool| tool == name), "{offered:?}");
     }
-    assert_eq!(offered.len(), 13, "{offered:?}");
+    assert_eq!(offered.len(), 14, "{offered:?}");
 
     // Hidden is not off: a call still runs and the grants refuse it
     let (failed, text) = call(

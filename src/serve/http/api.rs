@@ -136,6 +136,7 @@ pub(super) async fn search(
     let detailed = search::detailed(params.detail.as_deref(), limit).map_err(classify)?;
     let filters = Filters {
         hide_agents: Vec::new(),
+        reviews: false,
         scope: params.scope,
         project: params.project,
         source: params.source,

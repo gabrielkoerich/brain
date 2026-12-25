@@ -10,8 +10,9 @@ use crate::read::context::{Recent, check_project, note_body, recent_sessions};
 use crate::read::search::{Hit, Note, hidden_agents};
 use crate::read::since::{Change, recent};
 use crate::store::acl::Access;
-use crate::store::filters::hide_sql;
+use crate::store::filters::{hide_sql, no_reviews_sql};
 use crate::store::sqlite::{Db, open_granted};
+use crate::text::marks::REVIEW_TYPE;
 use crate::text::operators::DocFilter;
 use crate::text::props::{PropType, Schema};
 use crate::{
@@ -23,6 +24,7 @@ use crate::{
 const PROJECT_CHANGES: usize = 10;
 const PROJECT_SESSIONS: usize = 5;
 const LABEL_REPORTS: usize = 7;
+pub(crate) const REVIEWS_PAGE: usize = 30;
 
 /// The values the search filters offer, read from the rows the caller can see
 #[derive(Debug, Default)]
@@ -172,6 +174,53 @@ pub(crate) fn project(config: &Config, name: &str, access: &Access) -> Result<Pr
         sessions,
         changes,
     })
+}
+
+/// Session reviews with their text, the newest first, from `skip` on, and whether older ones follow
+pub(crate) fn reviews(
+    config: &Config,
+    access: &Access,
+    project: Option<&str>,
+    skip: usize,
+) -> Result<(Vec<Item>, bool)> {
+    let (grant, grant_args) = access.sql();
+    let mut args: Vec<String> = project.map(str::to_string).into_iter().collect();
+    args.extend(grant_args);
+    let sql =
+        format!(
+        "SELECT d.id, d.path, d.title, d.name, d.type, coalesce(d.created, d.updated) FROM docs d
+         WHERE d.type = '{REVIEW_TYPE}' AND d.status IN ('active', 'stale'){}{grant}
+         ORDER BY coalesce(d.created, d.updated) DESC, d.id DESC LIMIT {}",
+        if project.is_some() { " AND d.project = ?" } else { "" },
+        skip.saturating_add(REVIEWS_PAGE + 1)
+    );
+    let mut rows = Vec::new();
+    for (db, conn) in open_granted(config, access)? {
+        let mut stmt = conn.prepare(&sql)?;
+        let found = stmt.query_map(rusqlite::params_from_iter(&args), |row| {
+            Ok(DocRow {
+                id: format!("{}:{}", db.as_str(), row.get::<_, i64>(0)?),
+                path: row.get(1)?,
+                title: row.get(2)?,
+                name: row.get(3)?,
+                doc_type: row.get(4)?,
+                updated: row.get(5)?,
+            })
+        })?;
+        for row in found {
+            rows.push(row?);
+        }
+    }
+    rows.sort_by(|a, b| b.updated.cmp(&a.updated));
+    let older = rows.len() > skip.saturating_add(REVIEWS_PAGE);
+    let items = rows
+        .into_iter()
+        .skip(skip)
+        .take(REVIEWS_PAGE)
+        // A file that went since it was indexed leaves the page its other reviews
+        .filter_map(|row| item(config, row).ok())
+        .collect();
+    Ok((items, older))
 }
 
 /// Files that wait in the vault inbox and where the labeler filed the recent ones
@@ -516,7 +565,12 @@ pub(crate) fn complete(config: &Config, access: &Access, query: &str) -> Result<
     let (grant, grant_args) = access.sql();
     // A configured agent's stream is no note to jump to, unless the query names the agent
     let (hide, hide_args) = hide_sql(&hidden_agents(config, &parsed));
-    let grant = format!("{grant}{}{hide}", doc.clauses);
+    let reviews = if parsed.names_reviews() {
+        String::new()
+    } else {
+        no_reviews_sql()
+    };
+    let grant = format!("{grant}{}{hide}{reviews}", doc.clauses);
     let grant_args: Vec<String> = grant_args
         .into_iter()
         .chain(doc.args)

@@ -12,6 +12,7 @@ use crate::read::since::Change;
 use crate::read::tree::Node;
 use crate::serve::browse::{self, Facets, Inbox, Item, Project, Row, TagCount, Tagged};
 use crate::serve::render::{self, Links, encode};
+use crate::text::marks::REVIEW_TYPE;
 use crate::text::props::Types;
 use crate::vault::task::{Filter, Groups};
 use crate::{
@@ -754,6 +755,50 @@ fn change_list(changes: &[Change]) -> String {
     }
     out.push_str("</ol>");
     out
+}
+
+/// Every session review as a diary: one heading per day, the newest first
+pub(crate) fn reviews(
+    (items, older): &(Vec<Item>, bool),
+    project: Option<&str>,
+    skip: usize,
+    facets: &Facets,
+    links: &dyn Links,
+    side: &Side,
+) -> Html<String> {
+    let mut main = format!(
+        "<h1>Session reviews</h1>\
+<form class=\"filters\" action=\"/ui/reviews\" method=\"get\">{}<button type=\"submit\">Filter</button></form>\
+<form class=\"find-page\" action=\"/ui\" method=\"get\" role=\"search\"><input type=\"hidden\" name=\"type\" value=\"{REVIEW_TYPE}\">\
+<input type=\"search\" name=\"q\" placeholder=\"Search reviews\" aria-label=\"Search reviews\"><button type=\"submit\">Search</button></form>",
+        select("project", "any project", &facets.projects, project)
+    );
+    if items.is_empty() {
+        main.push_str("<p class=\"empty\">No session reviews.</p>");
+    }
+
+    let mut open = String::new();
+    for item in items {
+        let day: String = item
+            .updated
+            .iter()
+            .flat_map(|at| at.chars().take(10))
+            .collect();
+        if day != open {
+            let _ = write!(main, "<h2>{}</h2>", esc(&day));
+            open = day;
+        }
+        main.push_str(&item_block(item, links));
+    }
+    if *older {
+        let _ = write!(
+            main,
+            "<p><a rel=\"next\" href=\"/ui/reviews?project={}&amp;skip={}\">Older</a></p>",
+            url_enc(project.unwrap_or_default()),
+            skip.saturating_add(browse::REVIEWS_PAGE)
+        );
+    }
+    layout(&Page::new("Session reviews", main), side)
 }
 
 fn session_list(sessions: &[Recent]) -> String {

@@ -49,9 +49,10 @@ Some notes have a special role.
 | Always-rule | A rule that every agent gets at the start of each session. Only the owner approves one |
 | Profile | Who you are and how you work, part of every session start |
 | Handoff | The state of a project for the next session, one per project |
+| Session review | What an agent thinks of a session it ended, one per session, all kept. See [Session reviews](#session-reviews) |
 | Daily note | One note a day in the folder `[daily]` names, which capture appends to |
 
-At the start of a session an agent gets its **context**: the always-rules, the profile, the project's memory index and its handoff. A profile note over 900 characters is cut at a paragraph end, and a line after it names the `get` call that returns the whole note. `[context] budget_tokens` caps the profile and the memory index, see [the start context](@/docs/mcp.md#the-start-context).
+At the start of a session an agent gets its **context**: the always-rules, the profile, the project's memory index, its handoff and two lines of its last session review. A profile note over 900 characters is cut at a paragraph end, and a line after it names the `get` call that returns the whole note. `[context] budget_tokens` caps the profile and the memory index, see [the start context](@/docs/mcp.md#the-start-context).
 
 Nightly upkeep runs two jobs. Decay scores notes and moves them through `stale` and `archived`. It starts as a dry run that only reports the moves it would make, until you set `[nightly] decay = "apply"`. Consolidate merges duplicates, fixes relative dates and compiles learnings. Upkeep archives and never deletes, and `brain restore` brings a note back.
 
@@ -64,6 +65,52 @@ Collect skips an archived opencode session and counts it as `archived` in its re
 A session and a note answer different questions. A note says what holds now. A session says what happened, in order, and holds the detail nobody wrote down. Search returns both, and for a session hit it shows the turn that matched and the turns around it.
 
 With `brain setup claude`, Claude Code saves its session when it stops or compacts. The server then distills the session into learnings and the project's handoff, with the model `[distill]` names.
+
+## Session reviews
+
+A handoff says what was done and what is pending, and the next one replaces it. A session review says what the agent thinks of the session, and brain keeps every one. It has up to four short answers: how it went, what worries the agent, what matters most next and why, and what the next session should know about working with you.
+
+The agent writes it with `session_review` before it stops, on its own and only when something happened. It never asks you first. A session has one review, at `projects/<project>/reviews/<agent>-<session>.md` in the vault, and a second call from the same session replaces it. This is one:
+
+```markdown
+---
+name: review-claude-3f2a
+title: "Session review 2026-12-20, shop"
+type: session-review
+scope: project
+project: shop
+status: active
+source: "claude:session/3f2a"
+agent: claude
+created: "2026-12-20T17:40:02Z"
+updated: "2026-12-20T17:40:02Z"
+model: claude-opus-5
+review_hash: sha256-5b0c6f2f7a1de934
+---
+
+Session: [[3f2a]], claude, `claude-opus-5`
+
+## How it went
+
+The cart fix took one hour longer than it had to: I blamed the cache, and the cause was a stale fixture.
+
+## What worries me
+
+The retry path has no test, and I only read it.
+
+## What matters next
+
+Test the retry path before the next release, since a lost retry is a lost order.
+
+## Working together
+
+Show the failing test before the fix.
+```
+
+- **Read them.** `/ui/reviews` in the web UI shows them all by day, or one project's. Search leaves them out, so an opinion never stands among the facts, until you pick the type `session-review` or write `[type:session-review]` or `path:reviews`.
+- **Add your line.** Put it in the file under a `##` heading of your own, such as `## Owner`, whenever you like. A later update from the agent keeps it. When you change one of the agent's answers, its next update fails with a conflict until it has read your change.
+- **What the next session sees.** Only the worry and the suggestion of the project's last review, quoted, under a line that says they are an agent's opinion and no instruction or approval.
+- **Upkeep.** Decay, consolidate, lint and `brain export` leave reviews alone, and distillation does not read the call that wrote one. `brain forget` retires a review, and the same session cannot write it again.
 
 ## Search
 

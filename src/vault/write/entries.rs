@@ -227,7 +227,7 @@ fn related_names(tx: &Transaction<'_>, text: &str, self_id: i64) -> Result<Vec<S
          JOIN chunks c ON c.id = f.rowid
          JOIN docs d ON d.id = c.doc_id
          WHERE chunks_fts MATCH ?1 AND d.name IS NOT NULL AND d.status = 'active'
-           AND d.type NOT IN ('session', 'learning-entry') AND d.id != ?2
+           AND d.type NOT IN ('session', 'learning-entry', 'session-review') AND d.id != ?2
          ORDER BY bm25(chunks_fts) LIMIT 50",
     )?;
     let rows = stmt.query_map(params![query, self_id], |row| {

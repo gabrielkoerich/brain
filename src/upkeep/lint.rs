@@ -15,6 +15,7 @@ use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
 use crate::store::sqlite::Db;
 use crate::text::chunk::count_tokens;
 use crate::text::entries::similarity;
+use crate::text::marks::REVIEW_TYPE;
 use crate::text::props::Schema;
 use crate::text::{meta, props};
 use crate::upkeep::report::{deserialize_path, serialize_path};
@@ -31,7 +32,7 @@ const NEGATORS: [&str; 8] = [
     "never", "not", "no", "dont", "don't", "cannot", "avoid", "without",
 ];
 const POLARITY_WORDS: [&str; 3] = ["always", "must", "should"];
-const EXEMPT_TYPES: [&str; 4] = ["journal", "handoff", "session", "learnings"];
+const EXEMPT_TYPES: [&str; 5] = ["journal", "handoff", "session", "learnings", REVIEW_TYPE];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -328,7 +329,8 @@ fn stale(cx: &ApplyCx<'_>, notes: &[Note], today: i64, findings: &mut Vec<Findin
         let broken: Vec<String> = stmt
             .query_map([note.id], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?;
-        if !broken.is_empty() {
+        // A review links its session, which brain gets later or, from an agent it does not collect, never
+        if !broken.is_empty() && note.doc_type != REVIEW_TYPE {
             let targets: Vec<&str> = broken
                 .iter()
                 .map(|dst| dst.trim_start_matches("broken:"))

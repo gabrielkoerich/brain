@@ -73,7 +73,8 @@ warm_embedder = false
 # query: query, which runs a query block
 # owner: daily_append and note_create, listed to the owner's token only
 # code: the code_* tools the bridge answers from the local code index
-# tools = ["tasks", "query", "owner", "code"]
+# reviews: session_review
+# tools = ["tasks", "query", "owner", "code", "reviews"]
 
 # The tokens the profile and the memory index share at a session start. The newest print whole, older ones as one line with their date, unset prints them all
 # [context]

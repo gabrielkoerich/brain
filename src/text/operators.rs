@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use crate::text::marks::REVIEW_TYPE;
 use crate::text::scan::lines_with_offsets;
 
 /// SQL clauses on the `docs` table, aliased `d`, each starting with ` AND`
@@ -301,6 +302,18 @@ impl Parsed {
                 let path = path.trim_matches(|c| c == '"' || c == '(' || c == ')');
                 path == folder || path.starts_with(&format!("{folder}/"))
             }
+            _ => false,
+        })
+    }
+
+    /// True when an operator asks for session reviews: their type, or a path with a `reviews` folder
+    pub fn names_reviews(&self) -> bool {
+        self.groups.iter().flatten().any(|item| match &item.atom {
+            Atom::Prop { key, value } => key == "type" && value.as_deref() == Some(REVIEW_TYPE),
+            Atom::Path(path) => path
+                .trim_matches(|c| c == '"' || c == '(' || c == ')')
+                .split('/')
+                .any(|part| part == "reviews"),
             _ => false,
         })
     }

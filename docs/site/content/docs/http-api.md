@@ -85,7 +85,7 @@ curl -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/docs/index:40?tu
 
 ### `GET /api/v1/context`
 
-The session context of a project: always-rules, the profile, the memory index and the handoff. `project` is required.
+The session context of a project: always-rules, the profile, the memory index, the handoff and two lines of the last session review. `project` is required.
 
 ```sh
 curl -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/context?project=shop"

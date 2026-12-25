@@ -25,7 +25,8 @@ pub(crate) use self::eval::eval;
 pub(crate) use self::lists::project;
 use self::lists::tree_items;
 pub(crate) use self::lists::{
-    Lines, Vectors, complete, home, inbox, project_page, projects, recent, tag, tags, tasks, tree,
+    Lines, Vectors, complete, home, inbox, project_page, projects, recent, reviews, tag, tags,
+    tasks, tree,
 };
 pub(crate) use self::note::{CaptureForm, capture, editor, new_note, note};
 
@@ -274,6 +275,7 @@ fn side_html(side: &Side) -> String {
 <li><a href=\"/ui/tasks\">Tasks</a></li>\
 <li><a href=\"/ui/capture\">Capture</a></li>\
 <li><a href=\"/ui/recent\">Recent</a></li>\
+<li><a href=\"/ui/reviews\">Reviews</a></li>\
 <li><a href=\"/ui/inbox\">Inbox</a></li>\
 <li><a href=\"/ui/tags\">Tags</a></li>\
 <li><a href=\"/ui/eval\">Eval</a></li>\
