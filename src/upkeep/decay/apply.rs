@@ -19,7 +19,11 @@ use crate::store::sqlite::Db;
 use crate::text::frontmatter::{split_raw, upsert_fields};
 use crate::text::props::Props;
 use crate::upkeep::report::mode_line;
-use crate::{LinkKind, parse, text::props, vault::purge};
+use crate::{
+    LinkKind, parse,
+    text::{props, redact},
+    vault::purge,
+};
 
 #[derive(Serialize, Deserialize)]
 struct LedgerMove {
@@ -272,7 +276,8 @@ fn restore_git(cx: &ApplyCx<'_>, config: &Config, id: &str, path: &str) -> Resul
     let text =
         git_file(&config.vault, rel).with_context(|| format!("git has no copy of {path}"))?;
     let content = rewrite_note(&text, "active", &format_day(today()));
-    let parsed = parse(Path::new(path), &content);
+    let redacted = redact::redact(&content).text;
+    let parsed = parse(Path::new(path), &redacted);
     let bytes = content.into_bytes();
     let hash = sha256_hex(&bytes);
     let file = vault_file(config, path).with_context(|| format!("{path} is not in the vault"))?;
@@ -327,7 +332,7 @@ fn restore_git(cx: &ApplyCx<'_>, config: &Config, id: &str, path: &str) -> Resul
         )?;
         tx.last_insert_rowid()
     };
-    replace_body(&tx, other, db, doc_id, &bytes)?;
+    replace_body(&tx, other, db, doc_id, redacted.as_bytes())?;
     let written = Written {
         id: format!("{}:{doc_id}", db.as_str()),
         path: path.to_string(),

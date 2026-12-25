@@ -12,6 +12,7 @@ use crate::read::search::{get_with, search_with};
 use crate::store::acl::Access;
 use crate::store::filters::Filters;
 use crate::testing::{BLOCKED, NO_WAIT};
+use crate::text::redact::github_token;
 use crate::upkeep::ingest::ingest;
 use crate::vault::write::Remember;
 use crate::{clock, config, store::sqlite, vault::write};
@@ -999,6 +1000,34 @@ fn restore_indexes_a_hand_edit_and_never_replaces_another_note() {
         fs::read_to_string(tree.vault.join("global/old.md")).unwrap(),
         fresh
     );
+}
+
+#[test]
+fn a_secret_in_a_pruned_file_stays_out_of_the_index_when_git_restores_it() {
+    let tree = Tree::new();
+    let today = today();
+    let day = format_day(today - 100);
+    let secret = github_token();
+    let body = format!("The purpleanchor key is {secret}.");
+    write_note(
+        &tree.vault,
+        "global/pruned.md",
+        &note("pruned", "doc", "archived", &day, "", &body),
+    );
+    ingest(&tree.config, &tree.writer).unwrap();
+    let id = doc_id(&tree.config, "global/pruned.md");
+    tree.writer.flush_git().unwrap();
+    assert_eq!(run_decay(&tree, Run::Apply, today).moves.len(), 1);
+    restore(&tree.writer, &id).unwrap();
+    let (kept, leaked): (i64, i64) = sqlite::open_reader(&tree.config.index_db())
+        .unwrap()
+        .query_row(
+            "SELECT SUM(instr(text, 'purpleanchor') > 0), SUM(instr(text, ?1) > 0) FROM chunks",
+            [&secret],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((kept, leaked), (1, 0));
 }
 
 fn doc_id(config: &Config, suffix: &str) -> String {
