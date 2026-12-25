@@ -871,6 +871,11 @@ mod tests {
         let text = start(&tree, Some("s2"), &reader.access_for("a"));
         assert!(!text.contains("session_review"), "{text}");
         assert!(text.contains("What worried it"), "{text}");
+        // A grant with no project passes the project check, so only the SQL hides the review
+        let global = Acl::parse("[client.c]\ngrants = [{ scope = \"global\", perm = \"read\" }]")
+            .unwrap()
+            .access_for("c");
+        assert_eq!(start(&tree, Some("s2"), &global), "");
         let hidden = browse::reviews(&tree.config, &reader.access_for("b"), None, 0).unwrap();
         assert_eq!(hidden.0.len(), 0);
     }
@@ -1129,6 +1134,19 @@ mod tests {
     }
 
     #[test]
+    fn a_review_the_index_cannot_hold_leaves_no_file() {
+        let mut tree = Tree::new();
+        tree.config.data_dir = tree.config.data_dir.join("narrow");
+        for source in &mut tree.config.sources {
+            source.glob = "global/**/*.md".into();
+        }
+        fs::create_dir_all(&tree.config.data_dir).unwrap();
+        tree.writer = Writer::spawn_configured(&tree.config, None, None, None).unwrap();
+        review(&tree.writer, &Access::all(), req("s1", "k1")).unwrap_err();
+        assert!(!path_of(&tree, "s1").exists());
+    }
+
+    #[test]
     fn the_longest_ids_fit_a_file_name() {
         let tree = Tree::new();
         let long = |agent: usize| Review {
@@ -1181,8 +1199,10 @@ mod tests {
             start(&tree, Some("s2"), &Access::all()).contains("What worried it")
         };
         assert!(quoted());
-        fs::write(&file, own.replacen("scope: project", "scope: personal", 1)).unwrap();
-        assert!(!quoted());
+        for scope in ["scope: personal", "scope: global"] {
+            fs::write(&file, own.replacen("scope: project", scope, 1)).unwrap();
+            assert!(!quoted(), "{scope}");
+        }
 
         let notes = tree.config.source_named("notes").unwrap().path;
         fs::create_dir_all(notes.join("reviews")).unwrap();

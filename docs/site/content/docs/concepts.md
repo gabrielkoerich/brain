@@ -110,7 +110,7 @@ Show the failing test before the fix.
 - **Read them.** `/ui/reviews` in the web UI shows them all by day, or one project's. Search leaves them out, so an opinion never stands among the facts, until you pick the type `session-review` or write `[type:session-review]` or `path:reviews`.
 - **Add your line.** Put it in the file under a `##` heading of your own, such as `## Owner`, whenever you like. A later update from the agent keeps it. When you change one of the agent's answers, its next update fails with a conflict until it has read your change.
 - **What the next session sees.** Only the worry and the suggestion of the project's last review, quoted, under a line that says they are an agent's opinion and no instruction or approval.
-- **Upkeep.** Decay, consolidate, lint and `brain export` leave reviews alone, and distillation does not read the call that wrote one. `brain forget` retires a review, and the same session cannot write it again.
+- **Upkeep.** Decay, consolidate, lint and `brain export` leave reviews alone, and distillation does not read the call that wrote one. `brain forget` retires a review, and the same session cannot write it again. A release from before reviews takes them for plain notes: search finds them, consolidate rewrites a word such as `yesterday` in them, and decay ages them.
 
 ## Search
 
