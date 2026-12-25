@@ -14,13 +14,14 @@ use super::{
     AppendEntries, Approve, Conflict, Edit, Forget, Handoff, HandoffBy, HandoffJob, MemoryFile,
     Written, append_entries, approve, edit, forget, handoff, memory, remember, sha256_hex,
 };
+use crate::clock::today;
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer};
 use crate::store::index::tests::prepared;
 use crate::store::sqlite::open_reader;
 use crate::text::entries::Candidate;
-use crate::upkeep::consolidate;
 use crate::upkeep::ingest::{Missing, ingest, reindex};
+use crate::upkeep::{consolidate, decay};
 use crate::vault::task;
 
 const HANDOFF: &str = "vault/projects/shop/handoff.md";
@@ -887,4 +888,31 @@ fn race(saved_after: Option<&'static str>) {
     // So the next write meets no edit, and only the owner's text was kept
     tree.hand_off("third state\n", "h3").unwrap();
     assert_eq!(tree.inbox().len(), 1);
+}
+
+#[test]
+fn a_frontmatter_edit_gets_one_copy_and_a_stale_mark_from_decay_none() {
+    for indexed in [true, false] {
+        let tree = Tree::new();
+        tree.hand_off("first state\n", "h1").unwrap();
+        tree.replace(HANDOFF, "status: active", "status: active\npinned: true");
+        if indexed {
+            tree.index();
+        }
+        tree.hand_off("second state\n", "h2").unwrap();
+        let [copy] = tree.inbox().try_into().unwrap();
+        assert!(copy.contains("pinned: true"), "{copy}");
+
+        let options = decay::Options {
+            dry_run: false,
+            today: today() + 60,
+            repos: None,
+            scan: None,
+        };
+        decay::run(&tree.writer, &tree.config, &options).unwrap();
+        let text = tree.text(HANDOFF);
+        assert!(text.contains("status: stale"), "{text}");
+        tree.hand_off("third state\n", "h3").unwrap();
+        assert_eq!(tree.copies(), 1);
+    }
 }
