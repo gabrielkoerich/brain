@@ -6,10 +6,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::store::acl::Access;
+use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Writer, Written};
 use crate::text::entries::{Candidate, Learnings, MERGE_SIMILARITY, similarity};
-use crate::vault::write::{AppendEntries, append_entries};
+use crate::vault::write::{AppendEntries, WriteDeny, append_entries};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRef {
@@ -123,7 +123,8 @@ pub fn reduce(
     let mut written = Vec::new();
     for ((scope, project, topic), list) in groups {
         let key = idempotency_key(run, &scope, project.as_deref(), &topic, &list);
-        written.push(append_entries(
+        let name = format!("{scope} {} {topic}", project.as_deref().unwrap_or("-"));
+        let result = append_entries(
             writer,
             access,
             AppendEntries {
@@ -135,7 +136,15 @@ pub fn reduce(
                 session: run.to_string(),
                 idempotency_key: key,
             },
-        )?);
+        );
+        match result {
+            Ok(note) => written.push(note),
+            // The owner gave this file to others, and the other topics still land
+            Err(err) if err.is::<AclDeny>() || err.is::<WriteDeny>() => {
+                eprintln!("learnings of {name} refused: {err:#}")
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(Reduced {
         candidates: count,
@@ -258,6 +267,23 @@ mod tests {
         assert_eq!(text.matches("\n## ").count(), 1, "{text}");
         assert!(text.contains("Sources: [[sess-a]], [[sess-b]]"), "{text}");
         assert!(text.contains("type: learning-entry"), "{text}");
+    }
+
+    #[test]
+    fn a_topic_the_owner_moved_never_stops_the_other_topics() {
+        let tree = tree();
+        let moved = tree
+            .config
+            .vault
+            .join("projects/webapp/learnings/gotchas/entries.md");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::write(&moved, "---\nscope: personal\n---\n\nprivate\n").unwrap();
+        let (name, mut learnings) = session("sess-a", "The first learning of the session");
+        learnings.open_threads = vec!["The last topic of the session".into()];
+        let reduced = reduce(&tree.writer, &owner(), "run-1", &[(name, learnings)]).unwrap();
+        assert_eq!(reduced.written.len(), 1);
+        assert!(entries(&tree, "open-threads").contains("The last topic"));
+        assert!(!entries(&tree, "gotchas").contains("The first learning"));
     }
 
     #[test]
