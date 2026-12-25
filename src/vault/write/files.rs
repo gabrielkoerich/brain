@@ -11,14 +11,14 @@ use sha2::{Digest, Sha256};
 
 use super::keys::store_key;
 use super::{Active, Planned, Row, Saved, WriteDeny, finish};
-use crate::config::{Config, Source};
-use crate::store::acl::AclDeny;
+use crate::config::{Config, Scope, Source};
+use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, INSERT_LINK, Written};
 use crate::store::errors::BadQuery;
 use crate::store::index::{db_chunks, index_now, index_paths};
 use crate::store::sqlite::Db;
 use crate::store::tasks::Tasks;
-use crate::text::frontmatter::split_raw;
+use crate::text::frontmatter::{split_and_parse, split_raw};
 use crate::text::fsio::atomic_write;
 use crate::text::props::Props;
 use crate::text::redact::Redacted;
@@ -255,13 +255,28 @@ pub(super) fn indexed_as(conn: &Connection, path: &str, bytes: &[u8]) -> Result<
         .is_some())
 }
 
-/// Refuses a write over a file that has no row in the write's database after `caught_up`: it is in
-/// another scope or not text. The answer is the one of a missing grant, so it tells nothing of the file
-pub(super) fn refuse_elsewhere(row: Option<&Row>, file: &Path) -> Result<()> {
-    if row.is_none() && file.try_exists()? {
+/// Refuses a write over a note the caller may not write, once `caught_up` ran. A file with no row in
+/// the write's database is in another one or is not text. The answer tells nothing of the note
+pub(super) fn refuse_elsewhere(access: &Access, row: Option<&Row>, file: &Path) -> Result<()> {
+    let Some(old) = read_note(file)? else {
+        return Ok(());
+    };
+    let given_away = row.is_none_or(|row| {
+        names_scope(&old) && !access.allows_write(&row.scope, row.project.as_deref())
+    });
+    if given_away {
         return Err(AclDeny.into());
     }
     Ok(())
+}
+
+/// Whether the note itself says who may read it. Without it the row holds the folder's scope, which
+/// can be wider than the owner meant
+pub(super) fn names_scope(note: &str) -> bool {
+    split_and_parse(note)
+        .0
+        .scope
+        .is_some_and(|scope| Scope::parse_name(&scope).is_some())
 }
 
 /// The note's text, None when there is no file. Any other failed read is an error, never an empty note

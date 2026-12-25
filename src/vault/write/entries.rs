@@ -74,7 +74,7 @@ fn append_to(
     let date = now.get(..10).unwrap_or(&now).to_string();
     let existing = load_by_path(&tx, path)?;
     let file = file_of(config, path)?;
-    refuse_elsewhere(existing.as_ref(), &file)?;
+    refuse_elsewhere(access, existing.as_ref(), &file)?;
     let old = match &existing {
         Some(_) => {
             Some(fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?)
@@ -82,16 +82,20 @@ fn append_to(
         None => None,
     };
     let kept = split_and_parse(old.as_deref().unwrap_or_default()).0;
-    let moved = kept.scope.as_deref().is_some_and(|named| named != scope)
-        || (scope == "project" && kept.project.is_some() && kept.project != req.project);
-    // Frontmatter that does not parse hides the scope and the always-rule
-    if moved || kept.warning.is_some() {
-        return Err(AclDeny.into());
-    }
+    if let Some(row) = &existing {
+        let project = row.project.as_deref();
+        // The row gives a file that names no scope the one of its folder, which the owner may not mean
+        let ours = kept.scope.as_deref() == Some(scope)
+            && row.scope == scope
+            && (scope != "project" || project == req.project.as_deref())
+            && access.allows_write(scope, project);
+        if !ours {
+            return Err(AclDeny.into());
+        }
 
-    let always = existing.as_ref().is_some_and(|row| row.always);
-    if always && !access.allows_admin(scope, req.project.as_deref()) {
-        return Err(WriteDeny("always-rule").into());
+        if row.always && !access.allows_admin(scope, project) {
+            return Err(WriteDeny("always-rule").into());
+        }
     }
 
     let mut body = old
@@ -161,15 +165,11 @@ fn append_to(
         Some(old) => {
             let mut sets = vec![
                 ("type", "learning-entry".into()),
-                ("scope", scope.into()),
                 ("status", "active".into()),
                 ("updated", now.clone()),
                 ("agent", req.agent.clone()),
                 ("source", source_ref),
             ];
-            if let Some(project) = &req.project {
-                sets.push(("project", project.clone()));
-            }
             // A file the owner started by hand can lack these, and one they set stays
             for (key, value) in [("name", name), ("title", title), ("created", now)] {
                 if !kept.mapping.contains_key(key) {

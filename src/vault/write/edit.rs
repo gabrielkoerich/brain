@@ -268,7 +268,7 @@ fn land_memory(
     let marked = mark::stamp(&redacted.text, mark::MEMORY);
     let file = file_of(config, path)?;
     let existing = load_by_path(&tx, path)?;
-    refuse_elsewhere(existing.as_ref(), &file)?;
+    refuse_elsewhere(access, existing.as_ref(), &file)?;
     if let Some(row) = existing {
         let old = read_note(&file)?;
         // An import writes the note with no mark
@@ -283,23 +283,11 @@ fn land_memory(
             return Ok(replay_out(written));
         }
 
-        // Without a rev, only a note with the import's source and a body brain wrote is safe to replace.
-        // An imported note has no mark and no event, and it is at rev 1 until something changes it
-        let stale = match (req.rev, &old) {
-            // A reindex starts the revs again, so a hand edit can sit at the rev the client knows
-            (Some(rev), old) => {
-                rev != row.rev
-                    || old
-                        .as_ref()
-                        .is_some_and(|old| mark::broken(old, mark::MEMORY))
-            }
-            (None, None) => false,
-            (None, Some(old)) => {
-                doc_source(&tx, row.id)?.as_deref() != Some(note.source.as_str())
-                    || !(mark::is_own(&tx, &row, old, (mark::MEMORY, "memory"))?
-                        || (row.rev == 1 && !mark::has(old, mark::MEMORY)))
-            }
-        };
+        let stale = req.rev.is_some_and(|rev| rev != row.rev)
+            || match &old {
+                None => false,
+                Some(old) => !vouched(&tx, &row, old, note)? && !answered(&tx, &row, req.rev)?,
+            };
         if stale {
             let why = match req.rev {
                 Some(rev) => format!(
@@ -319,6 +307,12 @@ fn land_memory(
                 why,
                 body: &redacted.text,
             };
+            // The note can be wider than the memory file, which keeps its own scope
+            let row = Row {
+                scope: note.scope.into(),
+                project: Some(req.project.clone()),
+                ..row
+            };
             return park(config, tx, Db::Index, &row, &parked);
         }
     }
@@ -332,6 +326,29 @@ fn land_memory(
         &redacted,
         (&req.idempotency_key, "memory"),
     )
+}
+
+/// The note has the import's source and a text brain wrote. An imported note has no mark and no event,
+/// and it is at rev 1 until something changes it
+fn vouched(tx: &Transaction<'_>, row: &Row, old: &str, note: &MemoryNote) -> Result<bool> {
+    Ok(
+        doc_source(tx, row.id)?.as_deref() == Some(note.source.as_str())
+            && (mark::is_own(tx, row, old, (mark::MEMORY, "memory"))?
+                || (row.rev == 1 && !mark::has(old, mark::MEMORY))),
+    )
+}
+
+/// Whether brain gave this client the rev of the note. A reindex starts the revs again and drops the
+/// stored answers with them, so an answer that is still here is of this very text
+fn answered(tx: &Transaction<'_>, row: &Row, rev: Option<i64>) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM idempotency
+             WHERE kind = 'memory' AND json_extract(result, '$.path') = ?1
+               AND json_extract(result, '$.rev') = ?2)",
+        params![row.path, rev],
+        |found| found.get(0),
+    )?)
 }
 
 /// The encoded folder Claude names after a cwd, and a plain note name in it

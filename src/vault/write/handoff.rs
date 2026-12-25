@@ -7,8 +7,9 @@ use rusqlite::{Transaction, params};
 use super::edit::{Parked, conflict_note};
 use super::files::{
     NewRow, NoteText, caught_up, check_token, commit_files, config, doc_id, ensure_trailing_nl,
-    ensure_writable, file_of, insert_doc, load_by_path, log_event, log_redactions, provenance,
-    read_note, refuse_elsewhere, render_note, replace_body, sha256_hex, vault_source, written_from,
+    ensure_writable, file_of, insert_doc, load_by_path, log_event, log_redactions, names_scope,
+    provenance, read_note, refuse_elsewhere, render_note, replace_body, sha256_hex, vault_source,
+    written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{Handoff, HandoffBy, Planned, Row, mark};
@@ -18,7 +19,7 @@ use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, Written};
 use crate::store::errors::{BadQuery, check_slug};
 use crate::store::sqlite::Db;
-use crate::text::frontmatter::{split_and_parse, split_raw};
+use crate::text::frontmatter::split_raw;
 use crate::{clock, text::redact};
 
 pub(super) fn handoff_in(
@@ -67,7 +68,7 @@ fn replace_handoff(
     };
     let existing = load_by_path(&tx, path)?;
     let file = file_of(config, path)?;
-    refuse_elsewhere(existing.as_ref(), &file)?;
+    refuse_elsewhere(access, existing.as_ref(), &file)?;
     let kept = match (by, &existing) {
         (HandoffBy::Distiller { started }, Some(row)) => {
             agent_handoff_wins(&tx, row.id, &req.agent, &req.session, started.as_deref())?
@@ -200,9 +201,8 @@ fn kept_copy(config: &Config, row: &Row, req: &Handoff, old: &str) -> (String, P
             ensure_trailing_nl(yaml)
         );
     }
-    // Frontmatter that does not parse hides the scope, and the row then holds the wider default
     let mut row = row.clone();
-    if split_and_parse(old).0.warning.is_some() {
+    if !names_scope(old) {
         row.scope = "personal".into();
         row.project = None;
     }

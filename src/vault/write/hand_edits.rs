@@ -371,6 +371,11 @@ fn a_handoff_keeps_a_file_the_owner_made_before_the_first_one() {
         copy.contains("The owner planned the kiwi release"),
         "{copy}"
     );
+    // The text names no scope, and who may read it is the owner's to say
+    assert!(
+        copy.contains("\nscope: personal\nconflict_target"),
+        "{copy}"
+    );
 }
 
 #[test]
@@ -668,16 +673,26 @@ fn append(tree: &Tree, text: &str, key: &str) -> Result<Written> {
 }
 
 fn append_as(tree: &Tree, access: &Access, text: &str, key: &str) -> Result<Written> {
+    append_in(tree, access, ("project", Some("shop")), text, key)
+}
+
+fn append_in(
+    tree: &Tree,
+    access: &Access,
+    (scope, project): (&str, Option<&str>),
+    text: &str,
+    key: &str,
+) -> Result<Written> {
     append_entries(
         &tree.writer,
         access,
         AppendEntries {
-            scope: "project".into(),
-            project: Some("shop".into()),
+            scope: scope.into(),
+            project: project.map(str::to_string),
             topic: "deploy".into(),
             candidates: vec![Candidate {
-                scope: "project".into(),
-                project: Some("shop".into()),
+                scope: scope.into(),
+                project: project.map(str::to_string),
                 topic: "deploy".into(),
                 text: text.into(),
                 sessions: vec!["sess-1".into()],
@@ -693,7 +708,13 @@ fn append_as(tree: &Tree, access: &Access, text: &str, key: &str) -> Result<Writ
 fn a_learning_is_added_to_entries_the_owner_started_by_hand() {
     let tree = Tree::new();
     let path = "vault/projects/shop/learnings/deploy/entries.md";
-    tree.put(path, "# deploy entries\n\nThe owner wrote kiwiword\n");
+    let own = "# deploy entries\n\nThe owner wrote kiwiword\n";
+    tree.put(path, own);
+    // A file that names no scope is refused, since its text could be private
+    let err = append(&tree, "Deploys fail when the vault is locked", "a0").unwrap_err();
+    assert!(err.is::<AclDeny>(), "{err}");
+    assert_eq!(tree.text(path), own);
+    tree.put(path, format!("---\nscope: project\n---\n\n{own}"));
     append(&tree, "Deploys fail when the vault is locked", "a1").unwrap();
     let text = tree.text(path);
     assert!(text.contains("The owner wrote kiwiword"), "{text}");
@@ -702,18 +723,18 @@ fn a_learning_is_added_to_entries_the_owner_started_by_hand() {
 }
 
 fn land(tree: &Tree, text: &str, rev: Option<i64>, key: &str) -> Result<Written> {
-    memory(
-        &tree.writer,
-        &Access::all(),
-        MemoryFile {
-            project: "shop".into(),
-            dir: "-src-shop".into(),
-            name: "fact.md".into(),
-            text: text.into(),
-            rev,
-            idempotency_key: key.into(),
-        },
-    )
+    memory(&tree.writer, &Access::all(), memory_req(text, rev, key))
+}
+
+fn memory_req(text: &str, rev: Option<i64>, key: &str) -> MemoryFile {
+    MemoryFile {
+        project: "shop".into(),
+        dir: "-src-shop".into(),
+        name: "fact.md".into(),
+        text: text.into(),
+        rev,
+        idempotency_key: key.into(),
+    }
 }
 
 #[test]
@@ -935,24 +956,94 @@ fn a_memory_file_with_the_rev_a_reindex_gave_back_never_replaces_a_hand_edit() {
 }
 
 #[test]
-fn a_copy_of_a_handoff_whose_frontmatter_does_not_parse_is_private() {
+fn a_copy_of_a_handoff_that_names_no_scope_brain_knows_is_private() {
+    for (from, to) in [
+        ("scope: project", "scope: personal\ntags: [open"),
+        ("scope: project", "scope: Personal"),
+        ("scope: project\n", ""),
+        ("---\nname: handoff", "--- \nname: handoff"),
+        ("---\nname: handoff", "name: handoff"),
+    ] {
+        for indexed in [true, false] {
+            let tree = Tree::new();
+            tree.hand_off("first state\n", "h1").unwrap();
+            tree.replace(HANDOFF, from, to);
+            if indexed {
+                tree.index();
+            }
+            tree.hand_off("second state\n", "h2").unwrap();
+            let [copy] = tree.inbox().try_into().unwrap();
+            assert!(
+                copy.contains("\nscope: personal\nconflict_target"),
+                "{to} {indexed}: {copy}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_memory_note_nobody_vouches_for_is_kept_also_at_the_rev_the_client_knows() {
+    for (from, to) in [
+        ("scope: project", "scope: project\ntags: [open"),
+        ("memory_hash: ", "note: "),
+        ("---\n", "--- \n"),
+    ] {
+        for known in [true, false] {
+            let mut tree = Tree::new();
+            let first = land(&tree, "a fact\n", None, "m1").unwrap();
+            // The first write leaves one row at rev 1, and the owner's note comes back at rev 2
+            tree.reindex();
+            tree.replace(&first.path, "a fact", "The owner's fact");
+            let edited = tree.replace(&first.path, from, to);
+            tree.index();
+            let rev = tree.rows(&first.path)[0].0;
+            assert_eq!(rev, 2);
+            let parked = land(&tree, "a newer fact\n", known.then_some(rev), "m2").unwrap();
+            assert_eq!(parked.status, "conflict", "{to} {known}");
+            assert_eq!(tree.text(&first.path), edited);
+        }
+    }
+}
+
+#[test]
+fn a_damaged_memory_note_a_reindex_took_in_is_kept() {
+    let mut tree = Tree::new();
+    let first = land(&tree, "a fact\n", None, "m1").unwrap();
+    tree.replace(&first.path, "a fact", "The owner's fact");
+    let edited = tree.replace(&first.path, "scope: project", "scope: project\ntags: [open");
+    tree.reindex();
+    assert_eq!(tree.rows(&first.path)[0].0, first.rev);
+    let parked = land(&tree, "a newer fact\n", Some(first.rev), "m2").unwrap();
+    assert_eq!(parked.status, "conflict");
+    assert_eq!(tree.text(&first.path), edited);
+}
+
+#[test]
+fn the_first_save_after_an_upgrade_lands_with_the_rev_the_client_knows() {
+    // A note an older version landed, vouched for by its event
     let tree = Tree::new();
-    tree.hand_off("first state\n", "h1").unwrap();
-    tree.replace(HANDOFF, "scope: project", "scope: personal\ntags: [open");
-    tree.hand_off("second state\n", "h2").unwrap();
-    let [copy] = tree.inbox().try_into().unwrap();
-    assert!(
-        copy.contains("\nscope: personal\nconflict_target"),
-        "{copy}"
-    );
+    land(&tree, "a fact\n", None, "m1").unwrap();
+    let second = land(&tree, "a second fact\n", Some(1), "m2").unwrap();
+    tree.unmark(&second.path);
+    let third = land(&tree, "a third fact\n", Some(2), "m3").unwrap();
+    assert_eq!((third.status.as_str(), third.rev), ("active", 3));
+
+    // A note an import wrote twice, whose rev the client learned from an unchanged file
+    let tree = Tree::new();
+    let path = "vault/projects/shop/memory/fact.md";
+    for text in ["a fact\n", "a second fact\n"] {
+        let imported = super::memory_note("-src-shop", "fact.md", "shop", text);
+        tree.put(path, &imported.text);
+        tree.index();
+    }
+    let same = land(&tree, "a second fact\n", None, "m1").unwrap();
+    assert_eq!((same.status.as_str(), same.rev), ("unchanged", 2));
+    let next = land(&tree, "a third fact\n", Some(2), "m2").unwrap();
+    assert_eq!((next.status.as_str(), next.rev), ("active", 3));
 }
 
 fn agent_of_shop() -> Access {
-    Acl::parse(
-        "[client.a]\ngrants = [{ scope = \"project\", project = \"shop\", perm = \"write\" }]",
-    )
-    .unwrap()
-    .access_for("a")
+    access("{ scope = \"project\", project = \"shop\", perm = \"write\" }")
 }
 
 #[test]
@@ -976,6 +1067,9 @@ fn a_learning_is_refused_when_the_owner_gave_its_file_to_others_or_made_it_a_rul
         ("scope: project", "scope: global"),
         ("project: shop", "project: tenor"),
         ("scope: project", "scope: project\ntags: [open"),
+        ("scope: project\n", ""),
+        ("scope: project", "scope: Personal"),
+        ("---\nname: ", "--- \nname: "),
         ("status: active", "status: active\nalways: true"),
     ] {
         let tree = Tree::new();
@@ -1014,4 +1108,96 @@ fn remember_never_replaces_a_file_with_the_same_text_that_is_not_its_own() {
             assert_eq!(tree.text(path), edited, "{to} {indexed}");
         }
     }
+}
+
+fn access(grants: &str) -> Access {
+    Acl::parse(&format!("[client.a]\ngrants = [{grants}]"))
+        .unwrap()
+        .access_for("a")
+}
+
+#[test]
+fn a_learning_needs_the_grant_of_the_global_or_personal_note_it_is_added_to() {
+    for scope in ["global", "personal"] {
+        let tree = Tree::new();
+        let path = format!("vault/{scope}/learnings/deploy/entries.md");
+        let at = |access: &Access, project: Option<&str>, text: &str, key: &str| {
+            append_in(&tree, access, (scope, project), text, key)
+        };
+        at(
+            &Access::all(),
+            Some("tenor"),
+            "Deploys fail when the vault is locked",
+            "a1",
+        )
+        .unwrap();
+        let before = tree.text(&path);
+        let shop = access(&format!(
+            "{{ scope = \"{scope}\", project = \"shop\", perm = \"admin\" }}"
+        ));
+        let err = at(&shop, Some("shop"), "Another learning here", "a2").unwrap_err();
+        assert!(err.is::<AclDeny>(), "{err}");
+        assert_eq!(tree.text(&path), before);
+
+        // Whoever may write the note adds to it, and the note stays in its project
+        let whole = access(&format!("{{ scope = \"{scope}\", perm = \"write\" }}"));
+        at(&whole, Some("shop"), "Another learning here", "a3").unwrap();
+        let text = tree.text(&path);
+        assert!(text.contains("project: tenor\n"), "{text}");
+        assert_eq!(text.matches("\n## ").count(), 2, "{text}");
+
+        // An admin of the project the request names is no admin of the note
+        tree.replace(&path, "status: active", "status: active\nalways: true");
+        let mixed = access(&format!(
+            "{{ scope = \"{scope}\", perm = \"write\" }}, {{ scope = \"{scope}\", project = \"shop\", perm = \"admin\" }}"
+        ));
+        let err = at(&mixed, Some("shop"), "A third learning now", "a4").unwrap_err();
+        assert!(err.is::<WriteDeny>(), "{err}");
+    }
+}
+
+#[test]
+fn a_note_the_owner_gave_to_another_project_or_scope_needs_a_grant_there() {
+    let memory_path = "vault/projects/shop/memory/fact.md";
+    for (from, to) in [
+        ("project: shop", "project: tenor"),
+        ("scope: project", "scope: global"),
+    ] {
+        let tree = Tree::new();
+        tree.hand_off("first state\n", "h1").unwrap();
+        land(&tree, "a fact\n", None, "m1").unwrap();
+        let handoff_text = tree.replace(HANDOFF, from, to);
+        let memory_text = tree.replace(memory_path, from, to);
+        let agent = agent_of_shop();
+        let req = handoff_req("second state\n", "h2");
+        let err = handoff(&tree.writer, &agent, req).unwrap_err();
+        assert!(err.is::<AclDeny>(), "{to}: {err}");
+        let err = memory(
+            &tree.writer,
+            &agent,
+            memory_req("a newer fact\n", None, "m2"),
+        );
+        assert!(err.unwrap_err().is::<AclDeny>(), "{to}");
+        assert_eq!(tree.text(HANDOFF), handoff_text);
+        assert_eq!(tree.text(memory_path), memory_text);
+
+        tree.hand_off("third state\n", "h3").unwrap();
+        assert_eq!(tree.copies(), 1, "{to}");
+    }
+}
+
+#[test]
+fn a_parked_memory_file_keeps_its_own_scope() {
+    let tree = Tree::new();
+    let first = land(&tree, "a fact\n", None, "m1").unwrap();
+    tree.replace(&first.path, "scope: project", "scope: Personal");
+    tree.index();
+    assert_eq!(tree.rows(&first.path)[0].2, "global");
+    let parked = land(&tree, "a newer fact\n", None, "m2").unwrap();
+    assert_eq!(
+        (parked.status.as_str(), parked.scope.as_str()),
+        ("conflict", "project")
+    );
+    let [copy] = tree.inbox().try_into().unwrap();
+    assert!(copy.contains("\nscope: project\nproject: shop\n"), "{copy}");
 }
