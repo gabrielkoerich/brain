@@ -1163,4 +1163,13 @@ mod tests {
         fs::write(notes.join("reviews/a.md"), own).unwrap();
         assert!(!quoted());
     }
+
+    #[test]
+    fn a_review_file_that_is_gone_leaves_the_request_in_the_start_context() {
+        let tree = Tree::new();
+        write(&tree, req("s1", "k1"));
+        fs::remove_file(path_of(&tree, "s1")).unwrap();
+        let text = start(&tree, Some("s2"), &Access::all());
+        assert!(text.contains("with session `s2`"), "{text}");
+    }
 }

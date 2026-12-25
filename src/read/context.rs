@@ -133,11 +133,7 @@ pub fn context_text(
         None => Vec::new(),
     };
     let review = match project {
-        Some(project) => review_section(config, &conns, project, session, &grant, access)
-            .unwrap_or_else(|err| {
-                eprintln!("context: session review: {err:#}");
-                Vec::new()
-            }),
+        Some(project) => review_section(config, &conns, project, session, &grant, access),
         None => Vec::new(),
     };
     // These two keep their lines, so a long handoff never pushes them out
@@ -168,7 +164,7 @@ fn review_section(
     session: Option<&str>,
     grant: &(String, Vec<String>),
     access: &Access,
-) -> Result<Vec<String>> {
+) -> Vec<String> {
     let mut body = Vec::new();
     // The id goes into the text as an instruction of brain, so it must be nothing but an id
     if let Some(session) = session.filter(|id| check_slug(id, "session").is_ok())
@@ -179,8 +175,12 @@ fn review_section(
             "If something happens in this session, leave a `{REVIEW_TOOL}` before you stop, with session `{session}`. Do not ask the owner first."
         ));
     }
-    body.extend(last_review(config, conns, project, grant)?);
-    Ok(section("Session review", &body))
+    // A review whose file is gone leaves the request in place
+    match last_review(config, conns, project, grant) {
+        Ok(lines) => body.extend(lines),
+        Err(err) => eprintln!("context: session review: {err:#}"),
+    }
+    section("Session review", &body)
 }
 
 fn last_review(
