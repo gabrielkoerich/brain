@@ -1112,4 +1112,22 @@ mod tests {
         assert!(long(AGENT_CHARS + 1).check().is_err());
         write(&tree, long(AGENT_CHARS));
     }
+
+    #[test]
+    fn a_negated_operator_never_lets_reviews_in() {
+        let tree = Tree::new();
+        write(&tree, req("s1", "k1"));
+        for query in [
+            "kiwiword -path:projects/tenor/reviews",
+            "kiwiword -[type:session-review]",
+        ] {
+            let filters = Filters {
+                rerank: false,
+                ..Filters::default()
+            };
+            let found =
+                search_with(&tree.config, &tree.writer, query, &filters, &Access::all()).unwrap();
+            assert!(found.hits.is_empty(), "{query}: {:?}", found.hits);
+        }
+    }
 }

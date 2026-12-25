@@ -306,9 +306,11 @@ impl Parsed {
         })
     }
 
-    /// True when an operator asks for session reviews: their type, or a path with a `reviews` folder
+    /// True when an operator asks for session reviews: their type, or a path with a `reviews` folder.
+    /// A negated one asks for none, and `-path:` of one project's reviews says nothing of the others
     pub fn names_reviews(&self) -> bool {
-        self.groups.iter().flatten().any(|item| match &item.atom {
+        let mut asked = self.groups.iter().flatten().filter(|item| !item.negate);
+        asked.any(|item| match &item.atom {
             Atom::Prop { key, value } => key == "type" && value.as_deref() == Some(REVIEW_TYPE),
             Atom::Path(path) => path
                 .trim_matches(|c| c == '"' || c == '(' || c == ')')
