@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use super::{Checkpoint, Chunk, Doc, Link, Upsert};
+use super::{Checkpoint, Chunk, Doc, Link, RowMoved, Upsert};
 use crate::store::sqlite::{MIGRATIONS, open_reader, run_schema};
 use crate::store::tasks::{self, Tasks};
 use crate::text::props;
@@ -59,6 +59,19 @@ pub(super) fn log_use(conn: &Connection, path: &str, kind: &str) -> Result<()> {
 
 pub(super) fn upsert_doc(conn: &Connection, cmd: &Upsert) -> Result<i64> {
     let tx = conn.unchecked_transaction()?;
+    if cmd.keep_newer {
+        let rev: Option<i64> = tx
+            .query_row(
+                "SELECT rev FROM docs WHERE path = ?1",
+                [&cmd.doc.path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if rev.is_some_and(|rev| rev >= cmd.doc.rev) {
+            return Err(RowMoved.into());
+        }
+    }
+
     let id = write_doc(
         &tx,
         &cmd.doc,
