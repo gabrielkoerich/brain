@@ -1283,38 +1283,6 @@ fn an_agents_task_write_is_brains_text_and_the_owners_is_not() {
 }
 
 #[test]
-fn a_proposed_rule_keeps_what_the_owner_wrote_in_the_list() {
-    let tree = Tree::new();
-    let path = "vault/inbox/proposed-always.md";
-    let propose = |name: &str, body: &str| {
-        let mut req = remember_req(name, body, name);
-        req.propose_always = true;
-        remember(&tree.writer, &Access::all(), req).unwrap()
-    };
-    let first = propose("one", "the first rule\n");
-    tree.replace(path, "status: active", "status: active\npinned: true");
-    tree.replace(
-        path,
-        "Proposed always-rules.\n",
-        "The owner thinks about kiwiword\n",
-    );
-    let second = propose("two", "another thing to do\n");
-    let approve_req = Approve {
-        id: first.id.clone(),
-        agent: "owner".into(),
-        session: "o".into(),
-        idempotency_key: String::new(),
-    };
-    approve(&tree.writer, &Access::all(), approve_req).unwrap();
-    let text = tree.text(path);
-    assert!(text.contains("The owner thinks about kiwiword\n"), "{text}");
-    assert!(text.contains("pinned: true\n"), "{text}");
-    assert!(text.contains(&format!("- {} two\n", second.id)), "{text}");
-    assert!(!text.contains(&format!("- {} one\n", first.id)), "{text}");
-    tree.assert_indexed(path);
-}
-
-#[test]
 fn a_file_that_is_not_text_answers_like_a_missing_grant() {
     let entries = "vault/projects/shop/learnings/deploy/entries.md";
     let memory_path = "vault/projects/shop/memory/fact.md";

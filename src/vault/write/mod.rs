@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use self::edit::memory_note;
 use self::edit::{edit_in, forget_in, memory_in};
-use self::entries::{approve_in, entries_in, proposals_caught_up};
+use self::entries::{approve_in, entries_in};
 #[cfg(test)]
 pub(crate) use self::files::{CRASH_AFTER_RENAME, CRASH_BEFORE_RENAME};
 pub(crate) use self::files::{
@@ -344,7 +344,7 @@ impl Apply for ReviewJob {
 impl Apply for ApproveJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
         finish(caught_up_doc(cx, (&self.req.id, &self.access), || {
-            proposals_caught_up(cx, || approve_in(cx, &self.req, &self.access))
+            approve_in(cx, &self.req, &self.access)
         }))
     }
 }

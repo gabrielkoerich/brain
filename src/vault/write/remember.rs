@@ -4,7 +4,7 @@ use std::result;
 use anyhow::{Result, bail};
 use rusqlite::{Transaction, params};
 
-use super::entries::{proposals_caught_up, upsert_proposal};
+use super::entries::upsert_proposal;
 use super::files::{
     NewRow, NoteText, ahead, archive_row, body_of, caught_up, check_token, commit_files, config,
     db_for, doc_id, ensure_writable, file_of, insert_doc, ledger_body, log_event, log_ledger,
@@ -73,7 +73,7 @@ pub fn remember(writer: &Writer, access: &Access, req: Remember) -> Result<Writt
 
 impl Apply for RememberJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
-        finish(proposals_caught_up(cx, || remember_in(cx, &self)))
+        finish(remember_in(cx, &self))
     }
 }
 
@@ -237,12 +237,12 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     let extra = if !propose {
         None
     } else if db == Db::Index {
-        let proposal_id = upsert_proposal(&tx, cx, &line, &mut planned)?;
+        let proposal_id = upsert_proposal(&tx, other(cx, db), config, &line, &mut planned)?;
         embeds.push((Db::Index, proposal_id));
         None
     } else {
         let index_tx = cx.index.unchecked_transaction()?;
-        let proposal_id = upsert_proposal(&index_tx, cx, &line, &mut planned)?;
+        let proposal_id = upsert_proposal(&index_tx, cx.personal, config, &line, &mut planned)?;
         embeds.push((Db::Index, proposal_id));
         Some(index_tx)
     };

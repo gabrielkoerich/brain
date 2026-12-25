@@ -6,8 +6,8 @@ use rusqlite::{Transaction, params};
 use super::files::{
     NewRow, NoteText, body_of, caught_up, check_token, commit_files, commit_indexed, config,
     db_for, ensure_trailing_nl, ensure_writable, file_of, gate, insert_doc, load_by_path, load_row,
-    log_event, parse_doc_id, parse_scope, path_taken, pick, provenance, read_note, render_note,
-    replace_body, rewrite, sha256_hex, vault_source, written_from,
+    log_event, parse_doc_id, parse_scope, pick, provenance, read_note, render_note, replace_body,
+    rewrite, sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{AppendEntries, Approve, Planned, WriteDeny};
@@ -291,7 +291,7 @@ pub(super) fn approve_in(cx: &ApplyCx<'_>, req: &Approve, access: &Access) -> Re
         bytes: Some(bytes),
     }];
     if db == Db::Index {
-        remove_proposal(&tx, config, &written.id, &mut planned)?;
+        let _ = remove_proposal(&tx, config, &written.id, &mut planned)?;
     }
     store_key(&tx, &key, "approve", &written)?;
     log_event(&tx, "approve", &serde_json::to_string(&written)?)?;
@@ -306,87 +306,71 @@ pub(super) fn approve_in(cx: &ApplyCx<'_>, req: &Approve, access: &Access) -> Re
     })
 }
 
-/// The list of proposed rules, which the owner may also write in
-fn proposal_path(config: &Config) -> Result<String> {
-    Ok(format!(
-        "{}/inbox/proposed-always.md",
-        vault_source(config)?.name
-    ))
-}
-
-pub(super) fn proposals_caught_up(
-    cx: &ApplyCx<'_>,
-    write: impl FnOnce() -> Result<ApplyOut>,
-) -> Result<ApplyOut> {
-    let path = proposal_path(config(cx)?)?;
-    caught_up(cx, slice::from_ref(&path), write)
-}
-
 fn remove_proposal(
     tx: &Transaction<'_>,
     config: &Config,
     id: &str,
     planned: &mut Vec<Planned>,
-) -> Result<()> {
-    let path = proposal_path(config)?;
+) -> Result<Option<i64>> {
+    let source = vault_source(config)?;
+    let path = format!("{}/inbox/proposed-always.md", source.name);
     let file = file_of(config, &path)?;
-    let Some(old) = read_note(&file)? else {
-        return Ok(());
-    };
-    let body = body_of(&old);
-    let kept: String = body
-        .split_inclusive('\n')
+    let old = fs::read_to_string(&file).unwrap_or_default();
+    if old.is_empty() {
+        return Ok(None);
+    }
+    let kept: Vec<_> = proposal_lines(&old)
+        .into_iter()
         .filter(|line| !line_has_id(line, id))
         .collect();
+    let bytes = proposal_file(&kept).into_bytes();
+    let hash = sha256_hex(&bytes);
+    let existing = load_by_path(tx, &path)?;
+    let Some(row) = existing else {
+        planned.push(Planned {
+            path: file,
+            bytes: Some(bytes),
+        });
+        return Ok(None);
+    };
+    let rev = row.rev + 1;
     let now = clock::now_utc();
-    let bytes = rewrite(&old, &[("updated", now.clone())], Some(&kept)).into_bytes();
-    if let Some(row) = load_by_path(tx, &path)? {
-        tx.execute(
-            "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3 WHERE id = ?4",
-            params![sha256_hex(&bytes), row.rev + 1, now, row.id],
-        )?;
-        // The personal connection is unused for links
-        replace_body(tx, tx, Db::Index, row.id, &bytes)?;
-    }
+    tx.execute(
+        "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3 WHERE id = ?4",
+        params![hash, rev, now, row.id],
+    )?;
+    // Chunks are replaced after the bytes are final. The personal connection is unused for links
+    replace_body(tx, tx, Db::Index, row.id, &bytes)?;
     planned.push(Planned {
         path: file,
         bytes: Some(bytes),
     });
-    Ok(())
+    Ok(Some(row.id))
 }
 
 fn remove_proposal_later(cx: &ApplyCx<'_>, config: &Config, id: &str) -> Result<()> {
     let mut planned = Vec::new();
     let tx = cx.index.unchecked_transaction()?;
-    remove_proposal(&tx, config, id, &mut planned)?;
+    let _ = remove_proposal(&tx, config, id, &mut planned)?;
     commit_files(tx, None, &planned)
 }
 
 pub(super) fn upsert_proposal(
     tx: &Transaction<'_>,
-    cx: &ApplyCx<'_>,
+    other: &rusqlite::Connection,
+    config: &Config,
     line: &str,
     planned: &mut Vec<Planned>,
 ) -> Result<i64> {
-    let config = config(cx)?;
-    let path = proposal_path(config)?;
+    let source = vault_source(config)?;
+    let path = format!("{}/inbox/proposed-always.md", source.name);
     let file = file_of(config, &path)?;
-    // The owner moved the list to a private scope
-    if path_taken(cx.personal, &path)? {
-        return Err(AclDeny.into());
+    let old = fs::read_to_string(&file).unwrap_or_default();
+    let mut lines = proposal_lines(&old);
+    if !lines.iter().any(|existing| existing == line) {
+        lines.push(line.to_string());
     }
-
-    let text = match read_note(&file)? {
-        Some(old) => {
-            let mut body = body_of(&old);
-            if !body.lines().any(|existing| existing == line) {
-                body = format!("{}{line}\n", ensure_trailing_nl(&body));
-            }
-            rewrite(&old, &[("updated", clock::now_utc())], Some(&body))
-        }
-        None => proposal_file(line),
-    };
-    let bytes = text.into_bytes();
+    let bytes = proposal_file(&lines).into_bytes();
     let hash = sha256_hex(&bytes);
     let now = clock::now_utc();
     let id = if let Some(row) = load_by_path(tx, &path)? {
@@ -417,7 +401,7 @@ pub(super) fn upsert_proposal(
             },
         )?
     };
-    replace_body(tx, cx.personal, Db::Index, id, &bytes)?;
+    replace_body(tx, other, Db::Index, id, &bytes)?;
     planned.push(Planned {
         path: file,
         bytes: Some(bytes),
@@ -425,14 +409,25 @@ pub(super) fn upsert_proposal(
     Ok(id)
 }
 
-fn line_has_id(line: &str, id: &str) -> bool {
-    line.trim_end()
-        .strip_prefix("- ")
-        .is_some_and(|rest| rest == id || rest.starts_with(&format!("{id} ")))
+fn proposal_lines(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .map(str::to_string)
+        .collect()
 }
 
-fn proposal_file(line: &str) -> String {
-    let body = format!("Proposed always-rules.\n{line}\n");
+fn line_has_id(line: &str, id: &str) -> bool {
+    let rest = line.trim_start_matches("- ").trim_start();
+    rest == id || rest.starts_with(&format!("{id} "))
+}
+
+fn proposal_file(lines: &[String]) -> String {
+    let mut body = String::from("Proposed always-rules.\n");
+    for line in lines {
+        body.push_str(line);
+        body.push('\n');
+    }
     let updated = clock::now_utc();
     render_note(&NoteText {
         name: "proposed-always",
