@@ -1491,6 +1491,7 @@ fn every_read_answers_within_the_no_wait_bound_while_the_writer_is_busy() {
         ("mcp related", String::new()),
         ("mcp since", String::new()),
         ("ui recent", "/ui/recent".into()),
+        ("ui reviews", "/ui/reviews".into()),
         ("ui project", "/ui/projects/shop".into()),
         ("api doc", format!("/api/docs/{id}")),
         ("api handoff", "/api/handoff?project=shop".into()),

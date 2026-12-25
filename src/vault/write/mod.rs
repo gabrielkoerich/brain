@@ -4,6 +4,7 @@ mod files;
 mod handoff;
 mod keys;
 mod remember;
+mod review;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,9 @@ use self::handoff::handoff_in;
 pub(crate) use self::handoff::{nothing_written, summary_handoff};
 pub use self::keys::{Claimed, Key, LOST, Pending, Replayed, once};
 pub use self::remember::remember;
+use self::review::review_in;
+pub(crate) use self::review::{NEXT, WORRIES, answer, quoted};
+pub use self::review::{Review, ReviewChanged};
 use crate::store::acl::Access;
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::text::entries::Candidate;
@@ -182,6 +186,11 @@ enum HandoffBy {
     },
 }
 
+struct ReviewJob {
+    req: Review,
+    access: Access,
+}
+
 struct ApproveJob {
     req: Approve,
     access: Access,
@@ -225,6 +234,14 @@ pub fn handoff(writer: &Writer, access: &Access, req: Handoff) -> Result<Written
         req,
         access: access.clone(),
         by: HandoffBy::Agent,
+    }))
+}
+
+/// Writes the session's review, or replaces the one the same session wrote before
+pub fn review(writer: &Writer, access: &Access, req: Review) -> Result<Written> {
+    writer.apply(Box::new(ReviewJob {
+        req,
+        access: access.clone(),
     }))
 }
 
@@ -307,6 +324,12 @@ impl Apply for ForgetJob {
 impl Apply for HandoffJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
         finish(handoff_in(cx, &self.req, &self.access, &self.by))
+    }
+}
+
+impl Apply for ReviewJob {
+    fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
+        finish(review_in(cx, &self.req, &self.access))
     }
 }
 

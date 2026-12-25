@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use crate::config::{Config, SESSIONS, Scope, Source};
 use crate::store::index::row_scope;
 use crate::text::fsio::atomic_write;
-use crate::text::marks::{strip_marks, without_summaries};
+use crate::text::marks::{REVIEW_TYPE, strip_marks, without_summaries};
 use crate::text::redact::redact;
 use crate::text::scan::{Heading, headings};
 use crate::upkeep::ingest::walk_files;
@@ -42,6 +42,7 @@ pub struct Report {
     pub skipped_stream: usize,
     pub skipped_daily: usize,
     pub skipped_inactive: usize,
+    pub skipped_review: usize,
     pub skipped_project: usize,
     pub redacted: usize,
 }
@@ -158,6 +159,11 @@ fn read_doc(
 
     if matches!(parsed.status.as_deref(), Some("superseded" | "archived")) {
         report.skipped_inactive += 1;
+        return Ok(None);
+    }
+
+    if parsed.doc_type.as_deref() == Some(REVIEW_TYPE) {
+        report.skipped_review += 1;
         return Ok(None);
     }
 

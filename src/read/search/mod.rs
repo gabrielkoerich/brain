@@ -329,6 +329,7 @@ pub fn search_with(
     let filters = Filters {
         ops: ops.doc_filter(),
         hide_agents: hidden_agents(config, &ops),
+        reviews: ops.names_reviews(),
         ..filters.clone()
     };
     let loose = if ops.is_plain() {

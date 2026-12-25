@@ -133,6 +133,51 @@ fn relative_links_in_a_memory_index_lead_to_their_notes_on_the_project_and_note_
     check(&body);
 }
 
+/// The diary lists the reviews of the caller's projects, each under its day with its session link
+fn assert_reviews(base: &str, agent: &str, owner: &[(&str, &str)]) {
+    let (status, body) = request_with(base, None, "/ui/reviews", owner);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("No session reviews."), "{body}");
+    for (project, session, went) in [
+        ("shop", "sess-ui", "shopreview <b>went</b> wrong"),
+        ("tenor", "t1", "tenorreview"),
+    ] {
+        let (failed, text) = call(
+            base,
+            agent,
+            "session_review",
+            &serde_json::json!({
+                "project": project, "session": session, "agent": "claude", "model": "m", "went": went
+            }),
+        );
+        // This token writes to shop only
+        assert_eq!(failed, project != "shop", "{text}");
+    }
+
+    let (_, body) = request_with(base, None, "/ui/reviews", owner);
+    let day = clock::today_date();
+    for want in [
+        format!("<h2>{day}</h2>"),
+        format!("Session review {day}, shop"),
+        "shopreview".into(),
+        "claude, <code>m</code>".into(),
+        "/ui/docs/index:".into(),
+    ] {
+        assert!(body.contains(&want), "{want}: {body}");
+    }
+    assert!(!body.contains("<b>went</b>"), "{body}");
+    assert!(!body.contains("tenorreview"), "{body}");
+    let (_, body) = request_with(base, None, "/ui/reviews?project=tenor", owner);
+    assert!(body.contains("No session reviews."), "{body}");
+    let (_, body) = request_with(base, None, "/ui/reviews?project=shop&skip=1", owner);
+    assert!(body.contains("No session reviews."), "{body}");
+    let (_, body) = request_with(base, None, "/ui?q=shopreview&type=session-review", owner);
+    assert!(
+        ui_paths(&body)[0].ends_with("reviews/claude.sess-ui.md"),
+        "{body}"
+    );
+}
+
 #[test]
 fn the_ui_filters_search_shows_a_project_recent_changes_a_session_and_takes_an_upload() {
     let tree = Tree::new();
@@ -206,6 +251,8 @@ fn the_ui_filters_search_shows_a_project_recent_changes_a_session_and_takes_an_u
     assert!(body.contains("<option value=\"shop\" selected>"), "{body}");
     assert!(body.contains("<option value=\"vault\" selected>"), "{body}");
     assert!(body.contains("/ui/projects/shop"), "{body}");
+
+    assert_reviews(&base, &agent, &owner);
 
     let (status, body) = request_with(&base, None, "/ui/projects", &owner);
     assert_eq!(status, 200, "{body}");

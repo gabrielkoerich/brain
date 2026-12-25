@@ -235,6 +235,37 @@ pub(super) async fn ui_recent(
 }
 
 #[derive(Deserialize)]
+pub(super) struct UiReviews {
+    project: Option<String>,
+    #[serde(default)]
+    skip: usize,
+}
+
+pub(super) async fn ui_reviews(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<UiReviews>,
+) -> Result<Html<String>, ApiError> {
+    ui_page(state, &headers, "ui reviews", move |state, access| {
+        let project = params.project.as_deref().filter(|name| !name.is_empty());
+        let facets = browse::facets(&state.config, access).map_err(classify)?;
+        let found =
+            browse::reviews(&state.config, access, project, params.skip).map_err(classify)?;
+        let links = render::DocLinks::new(&state.config, access, "").map_err(classify)?;
+        let side = ui_side(state, access, "")?;
+        Ok(ui::reviews(
+            &found,
+            project,
+            params.skip,
+            &facets,
+            &links,
+            &side,
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 pub(super) struct UiTasks {
     project: Option<String>,
     tag: Option<String>,

@@ -52,8 +52,8 @@ use self::auth::{
 use self::pages::{
     ui_block, ui_calc_wasm, ui_capture, ui_capture_page, ui_complete, ui_create, ui_css, ui_delete,
     ui_doc, ui_edit, ui_eval, ui_file, ui_font, ui_home, ui_inbox, ui_js, ui_new, ui_preview,
-    ui_project, ui_projects, ui_recent, ui_rename, ui_save, ui_status, ui_tag, ui_tags, ui_task,
-    ui_tasks, ui_today, ui_today_create, ui_tree, ui_upload,
+    ui_project, ui_projects, ui_recent, ui_rename, ui_reviews, ui_save, ui_status, ui_tag, ui_tags,
+    ui_task, ui_tasks, ui_today, ui_today_create, ui_tree, ui_upload,
 };
 pub use self::remote::{
     LocalServer, live_local_server, local_server, remote_admin, remote_context, remote_get,
@@ -662,6 +662,7 @@ fn router(state: AppState) -> Router {
         .route("/ui/projects", get(ui_projects))
         .route("/ui/projects/{name}", get(ui_project))
         .route("/ui/recent", get(ui_recent))
+        .route("/ui/reviews", get(ui_reviews))
         .route("/ui/tasks", get(ui_tasks))
         .route("/ui/api/task", post(ui_task))
         .route("/ui/tags", get(ui_tags))

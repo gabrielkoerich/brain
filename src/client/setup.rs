@@ -819,7 +819,7 @@ mod tests {
         let plugin =
             fs::read_to_string(home.path().join(".config/opencode/plugins/brain-map.js")).unwrap();
         assert!(plugin.contains("experimental.chat.system.transform"));
-        assert!(plugin.contains("sessionID"));
+        assert!(plugin.contains("sessionID") && plugin.contains("\"--session\", session"));
         let extension =
             fs::read_to_string(home.path().join(".pi/agent/extensions/brain-map.ts")).unwrap();
         assert!(extension.contains("session_start") && extension.contains("before_agent_start"));

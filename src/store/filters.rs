@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::store::acl::Access;
 use crate::store::errors::BadQuery;
+use crate::text::marks::REVIEW_TYPE;
 use crate::text::operators::DocFilter;
 
 /// Who asked for a search, which the slow-search warning names
@@ -73,6 +74,10 @@ pub struct Filters {
     /// request cannot set it
     #[serde(skip)]
     pub hide_agents: Vec<String>,
+    /// Let session reviews in. A search sets it when its operators name them, and the type filter
+    /// lets them in by itself, so their opinions never stand among the facts of another search
+    #[serde(skip)]
+    pub reviews: bool,
 }
 
 fn default_vector_wait() -> Duration {
@@ -116,8 +121,14 @@ impl Default for Filters {
             detailed: DETAILED_HITS,
             debug: Ask::default(),
             hide_agents: Vec::new(),
+            reviews: false,
         }
     }
+}
+
+/// `AND` the doc is no session review
+pub(crate) fn no_reviews_sql() -> String {
+    format!(" AND d.type != '{REVIEW_TYPE}'")
 }
 
 /// `AND` the doc is of none of these agents. Empty for an empty list, so a config with no hidden agent adds no SQL
@@ -175,6 +186,10 @@ pub(crate) fn filter_sql(filters: &Filters, access: &Access) -> (String, Vec<Str
 
     clauses.push_str(&filters.ops.clauses);
     args.extend(filters.ops.args.iter().cloned());
+
+    if !filters.reviews && filters.doc_type.as_deref() != Some(REVIEW_TYPE) {
+        clauses.push_str(&no_reviews_sql());
+    }
 
     let (hide, hidden) = hide_sql(&filters.hide_agents);
     clauses.push_str(&hide);

@@ -254,10 +254,17 @@ pub enum ToolGroup {
     Query,
     Owner,
     Code,
+    Reviews,
 }
 
 impl ToolGroup {
-    pub const ALL: [Self; 4] = [Self::Tasks, Self::Query, Self::Owner, Self::Code];
+    pub const ALL: [Self; 5] = [
+        Self::Tasks,
+        Self::Query,
+        Self::Owner,
+        Self::Code,
+        Self::Reviews,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -265,6 +272,7 @@ impl ToolGroup {
             Self::Query => "query",
             Self::Owner => "owner",
             Self::Code => "code",
+            Self::Reviews => "reviews",
         }
     }
 }
@@ -1234,7 +1242,7 @@ sources = []
         let message = err(&format!("{base}[mcp]\ntools = [\"tasks\", \"notes\"]\n"));
         assert!(message.contains("notes"), "{message}");
         assert!(
-            message.contains("`tasks`, `query`, `owner`, `code`"),
+            message.contains("`tasks`, `query`, `owner`, `code`, `reviews`"),
             "{message}"
         );
     }

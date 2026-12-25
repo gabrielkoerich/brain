@@ -40,6 +40,10 @@ fn tree(root: &Path) -> Config {
         "---\nname: old\nscope: global\nstatus: superseded\n---\n\nOLD-RULE\n",
     );
     write(
+        &vault.join("projects/shop/reviews/claude.a.md"),
+        "---\nname: review-claude.a\ntype: session-review\nscope: project\nproject: shop\n---\n\nAN-OPINION\n",
+    );
+    write(
         &vault.join("journal/2026-10-03.md"),
         "---\nname: day\nscope: global\n---\n\nDAILY-NOTE\n",
     );
@@ -143,6 +147,7 @@ fn export_keeps_agent_work_and_leaves_private_rows_out() {
             skipped_stream: 1,
             skipped_daily: 2,
             skipped_inactive: 1,
+            skipped_review: 1,
             skipped_project: 0,
             redacted: 1,
         },

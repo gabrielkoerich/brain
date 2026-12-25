@@ -134,7 +134,7 @@ Which optional tool groups the MCP server lists. The core tools are always on. S
 
 | Key | Default | What it does |
 |---|---|---|
-| `tools` | every group | The groups to turn on: `tasks`, `query`, `owner` and `code`. `[]` lists the core tools alone. An unknown name fails the load |
+| `tools` | every group | The groups to turn on: `tasks`, `query`, `owner`, `code` and `reviews`. `[]` lists the core tools alone. An unknown name fails the load |
 
 | Group | Tools |
 |---|---|
@@ -142,8 +142,9 @@ Which optional tool groups the MCP server lists. The core tools are always on. S
 | `query` | `query` |
 | `owner` | `daily_append`, `note_create`, listed to the owner's token only |
 | `code` | `code_map`, `code_where`, `code_refs`, `code_related`, which the bridge answers |
+| `reviews` | `session_review` |
 
-A tool of a group that is off is not listed, and a call to it answers `tool not found`.
+A tool of a group that is off is not listed, and a call to it answers `tool not found`. A release from before the `reviews` group refuses a config that names it, so take the name out before a rollback.
 
 ### `[context]`
 

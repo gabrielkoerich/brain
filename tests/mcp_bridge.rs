@@ -1314,6 +1314,117 @@ fn a_handoff_with_a_blank_body_gets_a_tool_error_and_is_never_spooled() {
     assert_eq!(none, "no handoff for project alpha");
 }
 
+fn review_args(session: &str, went: &str) -> Value {
+    json!({
+        "project": "alpha", "session": session, "agent": "codex", "model": "gpt-5",
+        "went": went, "worries": "The retry path has no test"
+    })
+}
+
+#[test]
+fn a_session_review_never_waits_for_a_stalled_brain_or_holds_the_end_of_the_session() {
+    let (mut tree, _proxy, state, cwd) = behind_proxy();
+    let quiet = Path::new("/usr/bin/true");
+    let mut agent = Agent::start_exe(&tree.base, &tree.token, &cwd, &state, quiet);
+    agent.initialize();
+    assert!(agent.list(2)["result"]["tools"].is_array());
+
+    tree.stop();
+    let stalled = BlackHole::start(&tree.base);
+    let start = Instant::now();
+    assert_queued(&agent.ok(
+        3,
+        "session_review",
+        &review_args("s1", "reviewword, I read the wrong log"),
+    ));
+    drop(agent.child.stdin.take());
+    while agent.child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < NO_WAIT, "the bridge held the session");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(spooled(&state).len(), 1);
+
+    stalled.close();
+    tree.start();
+    let mut next = Agent::start_exe(&tree.base, &tree.token, &cwd, &state, quiet);
+    next.initialize();
+    eventually("the review never landed", || {
+        spooled(&state).is_empty() && notes_with(&tree.root, "reviewword").len() == 1
+    });
+}
+
+#[test]
+fn a_bad_session_review_is_refused_at_once_and_never_spooled() {
+    let (tree, _proxy, state, cwd) = behind_proxy();
+    let mut agent = Agent::start_with(&tree.base, &tree.token, &cwd, &state);
+    agent.initialize();
+    assert!(agent.list(2)["result"]["tools"].is_array());
+    for (id, went, why) in [
+        (3, " ".to_string(), "went is empty"),
+        (4, "x".repeat(401), "has 401 characters, the most is 400"),
+    ] {
+        let reply = agent.call(id, "session_review", &review_args("s1", &went));
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        let text = &texts(&reply)[0];
+        assert!(text.contains(why), "{text}");
+        assert!(text.ends_with("nothing was saved"), "{text}");
+    }
+    assert_eq!(spooled(&state), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_server_with_no_session_review_refuses_it_once_and_the_client_keeps_the_text() {
+    let mut tree = tree();
+    // A group that is off answers as a server from before the tool does, with an unknown tool
+    tree.stop();
+    tree.config
+        .mcp
+        .tools
+        .retain(|group| group.as_str() != "reviews");
+    tree.start();
+    let cwd = tree.root.join("outside");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // The client knows the server's list, so it queues nothing
+    let state = tree.root.join("state-listed");
+    let mut agent = Agent::start_with(&tree.base, &tree.token, &cwd, &state);
+    agent.initialize();
+    let list = agent.list(2)["result"]["tools"].to_string();
+    assert!(!list.contains("session_review"), "{list}");
+    let reply = agent.call(3, "session_review", &review_args("s1", "keptword"));
+    assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+    assert!(
+        texts(&reply)[0].contains("takes no session_review, nothing was saved"),
+        "{reply}"
+    );
+    assert_eq!(spooled(&state), Vec::<PathBuf>::new());
+
+    // The client never saw a list, so the server refuses the queued write
+    let state = tree.root.join("state-unlisted");
+    let mut agent = Agent::start_with(&tree.base, &tree.token, &cwd, &state);
+    agent.initialize();
+    assert_queued(&agent.ok(2, "session_review", &review_args("s1", "keptword")));
+    let rejected = state.join("spool/rejected/writes");
+    eventually("the server never refused the review", || {
+        spooled(&state).is_empty() && rejected.is_dir()
+    });
+    let kept = fs::read_dir(&rejected)
+        .unwrap()
+        .flatten()
+        .filter_map(|file| fs::read_to_string(file.path()).ok())
+        .any(|text| text.contains("keptword"));
+    assert!(kept, "the refused review is gone");
+    let told = texts(&agent.call(3, "search", &json!({ "query": "boostword" })));
+    assert!(
+        told[1].starts_with(
+            "brain refused an earlier write of this session, it is not saved: session_review alpha:"
+        ) && told[1].contains("tool not found"),
+        "{told:?}"
+    );
+    let after = texts(&agent.call(4, "search", &json!({ "query": "boostword" })));
+    assert_eq!(after.len(), 1, "{after:?}");
+}
+
 /// Kills the process whose pid a fake indexer wrote, also when the test panics
 struct KillPid(PathBuf);
 

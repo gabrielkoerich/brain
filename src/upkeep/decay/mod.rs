@@ -25,6 +25,7 @@ use crate::parse;
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
 use crate::store::jobs::{Findings, Run};
 use crate::store::sqlite::Db;
+use crate::text::marks::REVIEW_TYPE;
 use crate::upkeep::report::{deserialize_path, serialize_path};
 
 const STALE_SCORE: f64 = 0.3;
@@ -422,7 +423,7 @@ fn movement(fact: &Fact, to: &str, reason: String) -> Move {
 fn score_exempt(fact: &Fact, exempt: &[String]) -> bool {
     matches!(
         fact.doc_type.as_str(),
-        "user" | "feedback" | "journal" | "research" | "learning-entry"
+        "user" | "feedback" | "journal" | "research" | "learning-entry" | REVIEW_TYPE
     ) || exempt
         .iter()
         .any(|folder| fact.path.contains(&format!("/{folder}/")))

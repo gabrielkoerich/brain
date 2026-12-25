@@ -12,10 +12,12 @@ use crate::config::ToolGroup;
 use crate::read::code::{CodeIndex, Mode, StartMap, TOOLS};
 use crate::read::{code, hook};
 use crate::serve::mcp::{GROUPS_META, WRITE_TOOLS};
+use crate::text::marks::REVIEW_TOOL;
 use crate::vault::session::{
     self, CONNECT_TIMEOUT, Fate, Parked, Rejected, ServerStatus, Spool, SpooledWrite, UNREACHABLE,
     Unreachable, messages, no_connection, queued_line, saved_line, unreachable, valid_protocol,
 };
+use crate::vault::write::Review;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// `initialize`, and `tools/list` with a saved list, wait this long before the local answer. A
@@ -33,6 +35,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
 const BLANK_HANDOFF: &str =
     "handoff body is empty, nothing was saved. Leave body out to read the handoff";
+const NO_REVIEWS: &str = "this brain server takes no session_review, nothing was saved. It is older than the tool or has it turned off, so do not try again";
 /// Ends the answer to a queued write, see `Bridge::report_rejected`
 const REFUSAL_NOTE: &str = "A refusal is reported on your next call";
 /// The protocol version a local `initialize` answer names when the agent sent none
@@ -324,6 +327,10 @@ impl Bridge {
                 return vec![tool_error(&id, &text)];
             }
 
+            if let Some(text) = self.review_problem(&message) {
+                return vec![tool_error(&id, &text)];
+            }
+
             if blank_handoff(&message) {
                 return vec![tool_error(&id, BLANK_HANDOFF)];
             }
@@ -519,6 +526,32 @@ impl Bridge {
             },
             _ => vec![fault(id, INTERNAL_ERROR, UNREACHABLE)],
         }
+    }
+
+    /**
+     * Why the server would refuse this `session_review`, which is often the last call of a session,
+     * so a refusal on the next call would reach nobody. A server from before the tool, or one with
+     * its group off, lists none
+     **/
+    fn review_problem(&self, message: &Value) -> Option<String> {
+        if message["params"]["name"] != json!(REVIEW_TOOL) {
+            return None;
+        }
+
+        let list = self.spool.as_ref().and_then(Spool::tools);
+        let served = list
+            .as_ref()
+            .and_then(|list| list["tools"].as_array())
+            .is_none_or(|tools| tools.iter().any(|tool| tool["name"] == json!(REVIEW_TOOL)));
+        if !served {
+            return Some(NO_REVIEWS.into());
+        }
+
+        serde_json::from_value::<Review>(message["params"]["arguments"].clone())
+            .map_err(Into::into)
+            .and_then(|review| review.check())
+            .err()
+            .map(|err| format!("{err:#}, nothing was saved"))
     }
 
     /// Answers a `code_*` tool from the local code index of the bridge's working directory

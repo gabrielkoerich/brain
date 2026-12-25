@@ -3,11 +3,11 @@ import { execFile } from "node:child_process"
 
 const LIMIT_MS = 3000
 
-function brainContext(directory) {
+function brainContext(directory, session) {
   return new Promise((resolve) => {
     execFile(
       "brain",
-      ["context", "--hook", "--cwd", directory],
+      ["context", "--hook", "--cwd", directory, "--session", session],
       { timeout: LIMIT_MS, maxBuffer: 1 << 20 },
       (error, stdout) => {
         resolve(error ? "" : stdout.trim())
@@ -27,7 +27,7 @@ export const BrainMap = async ({ directory }) => {
       }
 
       seen.add(id)
-      const text = await brainContext(directory)
+      const text = await brainContext(directory, id)
       if (text) {
         output.system.push(text)
       }

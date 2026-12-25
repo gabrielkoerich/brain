@@ -6,10 +6,10 @@ use anyhow::{Context, Result};
 use rusqlite::{Transaction, params};
 
 use super::files::{
-    body_of, check_token, commit_files, config, doc_id, ensure_trailing_nl, ensure_writable,
-    file_of, ledger_body, load_by_path, load_row, log_event, log_ledger, log_redactions, other,
-    parse_doc_id, pick, provenance, replace_body, replace_section, restore, rewrite, sha256_hex,
-    vault_source, write_files, written_from,
+    body_of, check_token, commit_files, commit_indexed, config, doc_id, ensure_trailing_nl,
+    ensure_writable, file_of, ledger_body, load_by_path, load_row, log_event, log_ledger,
+    log_redactions, other, parse_doc_id, pick, provenance, replace_body, replace_section, rewrite,
+    sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{Conflict, Edit, Forget, MemoryFile, Planned, Row, WriteDeny};
@@ -17,7 +17,6 @@ use crate::config::{Config, is_note_name};
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, Written};
 use crate::store::errors::{BadQuery, DocMissing, check_slug};
-use crate::store::index::index_paths;
 use crate::store::sqlite::Db;
 use crate::text::frontmatter::upsert_fields;
 use crate::{
@@ -288,35 +287,14 @@ pub(super) fn memory_in(cx: &ApplyCx<'_>, req: &MemoryFile, access: &Access) -> 
         }
     }
 
-    let saved = write_files(&[Planned {
-        path: file.clone(),
-        bytes: Some(bytes),
-    }])?;
-    let indexed = index_paths(&tx, cx.personal, config, source, &[file]).and_then(|embeds| {
-        let row = load_by_path(&tx, &path)?.context("the memory note has no row")?;
-        let written = written_from(&row, Db::Index, row.rev, Vec::new());
-        store_key(&tx, &req.idempotency_key, "memory", &written)?;
-        log_redactions(&tx, &path, &redacted)?;
-        log_event(&tx, "memory", &serde_json::to_string(&written)?)?;
-        Ok((embeds, written))
-    });
-    let (embeds, written) = match indexed {
-        Ok(done) => done,
-        Err(err) => {
-            restore(&saved);
-            return Err(err);
-        }
-    };
-    if let Err(err) = tx.commit() {
-        restore(&saved);
-        return Err(err.into());
-    }
-
-    Ok(ApplyOut {
-        result: Ok(written),
-        embeds,
-        changed: true,
-    })
+    commit_indexed(
+        cx,
+        tx,
+        source,
+        &path,
+        &redacted,
+        (&req.idempotency_key, "memory"),
+    )
 }
 
 /// The encoded folder Claude names after a cwd, and a plain note name in it

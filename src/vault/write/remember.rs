@@ -17,6 +17,7 @@ use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::errors::{BadQuery, check_slug};
 use crate::store::sqlite::Db;
 use crate::text::entries::{Candidate, MERGE_SIMILARITY, similarity};
+use crate::text::marks::REVIEW_TYPE;
 use crate::{clock, text::redact};
 
 struct RememberJob {
@@ -96,6 +97,10 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     let wants_always = req.always && !req.propose_always;
     if wants_always && !job.access.allows_admin(scope, req.project.as_deref()) {
         return Err(WriteDeny("always-rule").into());
+    }
+
+    if req.doc_type.as_deref() == Some(REVIEW_TYPE) {
+        return Err(BadQuery("type session-review is for session_review".into()).into());
     }
 
     let db = db_for(scope);

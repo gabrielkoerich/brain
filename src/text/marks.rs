@@ -28,6 +28,11 @@ pub(crate) fn summary_time(heading: &str) -> Option<&str> {
 /// The compaction summary sections of a transcript, each from its heading to the next turn, tool
 /// call or thinking heading, the headings `render_turns` writes
 pub(crate) fn summary_ranges(body: &str) -> Vec<Range<usize>> {
+    ranges_of(body, |heading| summary_time(heading).is_some())
+}
+
+/// The turn, tool and thinking sections of a transcript whose heading `pick` takes
+fn ranges_of(body: &str, pick: impl Fn(&str) -> bool) -> Vec<Range<usize>> {
     let turns: Vec<_> = headings(body)
         .into_iter()
         .filter(|heading| {
@@ -46,7 +51,7 @@ pub(crate) fn summary_ranges(body: &str) -> Vec<Range<usize>> {
     turns
         .iter()
         .enumerate()
-        .filter(|(_, heading)| summary_time(&heading.text).is_some())
+        .filter(|(_, heading)| pick(heading.text.trim()))
         .map(|(at, heading)| {
             let end = turns.get(at + 1).map_or(body.len(), |next| next.offset);
             heading.offset..end
@@ -56,7 +61,21 @@ pub(crate) fn summary_ranges(body: &str) -> Vec<Range<usize>> {
 
 /// A transcript without its compaction summaries, which search, the index and distillation never read
 pub(crate) fn without_summaries(body: &str) -> Cow<'_, str> {
-    let ranges = summary_ranges(body);
+    without(body, summary_ranges(body))
+}
+
+/// A transcript without its `session_review` calls, so distillation never reads an opinion as a fact
+pub(crate) fn without_reviews(body: &str) -> Cow<'_, str> {
+    let ranges = ranges_of(body, |heading| {
+        heading
+            .strip_prefix("tool:")
+            .or_else(|| heading.strip_prefix("tool error:"))
+            .is_some_and(|tool| tool.trim().ends_with(REVIEW_TOOL))
+    });
+    without(body, ranges)
+}
+
+fn without(body: &str, ranges: Vec<Range<usize>>) -> Cow<'_, str> {
     if ranges.is_empty() {
         return Cow::Borrowed(body);
     }
@@ -69,6 +88,11 @@ pub(crate) fn without_summaries(body: &str) -> Cow<'_, str> {
     out.push_str(&body[from..]);
     Cow::Owned(out)
 }
+
+/// The type of a session review. A plain `review` would also catch a note about a book
+pub const REVIEW_TYPE: &str = "session-review";
+/// The MCP tool that writes one. Agents list it under a prefix, such as `mcp__brain__`
+pub const REVIEW_TOOL: &str = "session_review";
 
 /// The first line of a handoff taken from a compaction summary, which says no agent wrote it
 pub const HEADING: &str = "# Handoff from a compacted session";
