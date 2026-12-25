@@ -1444,3 +1444,48 @@ fn an_unreadable_file_fails_every_write_and_never_shows_its_path() {
         assert_eq!(err.to_string(), "the note's file cannot be read");
     }
 }
+
+#[test]
+fn a_write_by_id_or_path_obeys_the_scope_and_rule_the_owner_just_set() {
+    for (from, to) in [
+        ("scope: project", "scope: personal"),
+        ("project: shop", "project: tenor"),
+        ("status: active", "status: active\nalways: true"),
+    ] {
+        let rule = to.contains("always");
+        let tree = Tree::new();
+        let agent = agent_of_shop();
+        let note = tree.note("guarded");
+        let edited = tree.replace(&note.path, from, to);
+        // The rev after the catch-up, so only the scope and the rule can refuse
+        for rev in [note.rev, note.rev + 1] {
+            let key = |kind: &str| format!("{kind}-{rev}");
+            let add = task::add(
+                &tree.config,
+                &tree.writer,
+                &agent,
+                &note.path,
+                "a task",
+                None,
+                None,
+            );
+            let results = [
+                edit(
+                    &tree.writer,
+                    &agent,
+                    edit_req(&note.id, rev, "Note", "new", &key("e")),
+                ),
+                forget(&tree.writer, &agent, forget_req(&note.id, rev, &key("f"))),
+            ];
+            for err in results
+                .into_iter()
+                .map(Result::unwrap_err)
+                .chain([add.err().unwrap()])
+            {
+                assert_eq!(err.is::<WriteDeny>(), rule, "{to}: {err:#}");
+                assert!(!err.is::<Conflict>(), "{to}: a refusal names the rev");
+            }
+        }
+        assert_eq!(tree.text(&note.path), edited, "{to}");
+    }
+}
