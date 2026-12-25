@@ -92,6 +92,11 @@ fn append_to(
         if !ours {
             return Err(AclDeny.into());
         }
+
+        // The distiller appends with every grant, and an entry must not become part of a rule
+        if row.always {
+            return Err(WriteDeny("always-rule").into());
+        }
     }
 
     let mut body = old

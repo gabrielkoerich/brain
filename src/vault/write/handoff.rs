@@ -70,6 +70,8 @@ fn replace_handoff(
     let file = file_of(config, path)?;
     gate(access, existing.as_ref(), &file)?;
     let kept = match (by, &existing) {
+        // An automatic handoff runs with every grant, so the gate lets it past the owner's rule
+        (HandoffBy::Distiller { .. } | HandoffBy::Summary { .. }, Some(row)) if row.always => true,
         (HandoffBy::Distiller { started }, Some(row)) => {
             agent_handoff_wins(&tx, row.id, &req.agent, &req.session, started.as_deref())?
         }

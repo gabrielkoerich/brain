@@ -12,8 +12,8 @@ use super::files::file_of;
 use super::tests::{Tree, VECTOR_MODEL, edit_req, remember_req, statuses};
 use super::{
     AppendEntries, Approve, Conflict, Edit, Forget, Handoff, HandoffBy, HandoffJob, MemoryFile,
-    WriteDeny, Written, append_entries, approve, caught_up, edit, finish, forget, handoff, memory,
-    nothing_written, remember, sha256_hex,
+    WriteDeny, Written, append_entries, approve, caught_up, distilled_handoff, edit, finish,
+    forget, handoff, memory, nothing_written, remember, sha256_hex, summary_handoff,
 };
 use crate::clock::today;
 use crate::store::acl::{Access, Acl, AclDeny};
@@ -21,6 +21,7 @@ use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer};
 use crate::store::index::tests::prepared;
 use crate::store::sqlite::open_reader;
 use crate::text::entries::Candidate;
+use crate::text::redact::github_token;
 use crate::upkeep::ingest::{Missing, ingest, reindex};
 use crate::upkeep::{consolidate, decay};
 use crate::vault::task;
@@ -1455,5 +1456,119 @@ fn a_write_by_id_or_path_obeys_the_scope_and_rule_the_owner_just_set() {
             }
         }
         assert_eq!(tree.text(&note.path), edited, "{to}");
+    }
+}
+
+#[test]
+fn a_secret_in_a_hand_edit_never_reaches_the_index_an_event_or_a_copy() {
+    let mut tree = Tree::new();
+    let entries = "vault/projects/shop/learnings/deploy/entries.md";
+    let secret = github_token();
+    tree.hand_off("state\n", "h0").unwrap();
+    append(&tree, "Deploys fail when the vault is locked", "a0").unwrap();
+    let fact = land(&tree, "a fact\n", None, "m0").unwrap();
+    let notes = ["edited", "gone", "rule", "tasked"].map(|name| {
+        let req = remember_req(name, &format!("## Note\n\n{name} {name}\n"), name);
+        remember(&tree.writer, &Access::all(), req).unwrap()
+    });
+    let paths: Vec<&str> = notes
+        .iter()
+        .map(|note| note.path.as_str())
+        .chain([HANDOFF, entries, &fact.path])
+        .collect();
+    for path in &paths {
+        let text = tree.text(path);
+        tree.put(path, format!("{text}\nThe key is {secret}\n"));
+    }
+
+    let all = Access::all();
+    let [edited, gone, rule, tasked] = &notes;
+    for note in [edited, gone] {
+        let req = edit_req(&note.id, note.rev, "Note", "new", &note.path);
+        assert_eq!(conflict_rev(edit(&tree.writer, &all, req)), 2);
+    }
+    let req = edit_req(&edited.id, 2, "Note", "new", "e2");
+    edit(&tree.writer, &all, req).unwrap();
+    forget(&tree.writer, &all, forget_req(&gone.id, 2, "f2")).unwrap();
+    let approved = Approve {
+        id: rule.id.clone(),
+        agent: "owner".into(),
+        session: "o".into(),
+        idempotency_key: String::new(),
+    };
+    approve(&tree.writer, &all, approved).unwrap();
+    task::add(
+        &tree.config,
+        &tree.writer,
+        &all,
+        &tasked.path,
+        "a task",
+        None,
+        None,
+    )
+    .unwrap();
+    tree.hand_off("next\n", "h1").unwrap();
+    append(&tree, "Another learning here", "a1").unwrap();
+    land(&tree, "a newer fact\n", None, "m1").unwrap();
+
+    let [copy, parked] = tree.inbox().try_into().unwrap();
+    for text in [copy, parked] {
+        assert!(!text.contains(&secret), "{text}");
+    }
+    drop(mem::replace(&mut tree.writer, Writer::reader_only()));
+    for db in [tree.config.index_db(), tree.config.personal_db()] {
+        let conn = open_reader(&db).unwrap();
+        let found: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM chunks WHERE instr(text, ?1))
+                      + (SELECT COUNT(*) FROM events WHERE instr(payload, ?1))
+                      + (SELECT COUNT(*) FROM ledger WHERE instr(payload, ?1))
+                      + (SELECT COUNT(*) FROM idempotency WHERE instr(result, ?1))",
+                [&secret],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 0);
+    }
+}
+
+/// The handoff a compaction summary far in the future gives
+struct Summary;
+
+impl Apply for Summary {
+    fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
+        let req = handoff_req("a summary\n", "s1");
+        finish(summary_handoff(
+            cx,
+            &req,
+            4_000_000_000,
+            "claude:session/s".into(),
+        ))
+    }
+}
+
+#[test]
+fn no_automatic_write_changes_a_note_the_owner_made_a_rule() {
+    let entries = "vault/projects/shop/learnings/deploy/entries.md";
+    for indexed in [true, false] {
+        let tree = Tree::new();
+        tree.hand_off("state\n", "h1").unwrap();
+        append(&tree, "Deploys fail when the vault is locked", "a1").unwrap();
+        let rules = [HANDOFF, entries]
+            .map(|path| tree.replace(path, "status: active", "status: active\nalways: true"));
+        if indexed {
+            tree.index();
+        }
+        let summary = tree.writer.apply(Box::new(Summary)).unwrap();
+        let req = Handoff {
+            agent: "claude".into(),
+            ..handoff_req("distilled\n", "d1")
+        };
+        let distilled = distilled_handoff(&tree.writer, &Access::all(), req, None).unwrap();
+        assert_eq!([summary.status, distilled.status], ["kept", "kept"]);
+        let err = append(&tree, "Another learning here", "a2").unwrap_err();
+        assert!(err.is::<WriteDeny>(), "{err:#}");
+        assert_eq!([HANDOFF, entries].map(|path| tree.text(path)), rules);
+        assert_eq!(tree.copies(), 0);
     }
 }
