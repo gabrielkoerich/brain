@@ -1039,8 +1039,9 @@ fn the_first_save_after_an_upgrade_lands_with_the_rev_the_client_knows() {
     }
     let same = land(&tree, "a second fact\n", None, "m1").unwrap();
     assert_eq!((same.status.as_str(), same.rev), ("unchanged", 2));
+    // Nothing in the file or the events tells it from a note the owner wrote, so it is kept once
     let next = land(&tree, "a third fact\n", Some(2), "m2").unwrap();
-    assert_eq!((next.status.as_str(), next.rev), ("active", 3));
+    assert_eq!(next.status, "conflict");
 }
 
 fn agent_of_shop() -> Access {
@@ -1311,4 +1312,135 @@ fn a_proposed_rule_keeps_what_the_owner_wrote_in_the_list() {
     assert!(text.contains(&format!("- {} two\n", second.id)), "{text}");
     assert!(!text.contains(&format!("- {} one\n", first.id)), "{text}");
     tree.assert_indexed(path);
+}
+
+#[test]
+fn a_file_that_is_not_text_answers_like_a_missing_grant() {
+    let entries = "vault/projects/shop/learnings/deploy/entries.md";
+    let memory_path = "vault/projects/shop/memory/fact.md";
+    for known in [true, false] {
+        let tree = Tree::new();
+        if known {
+            tree.hand_off("state\n", "h0").unwrap();
+            append(&tree, "Deploys fail when the vault is locked", "e0").unwrap();
+            land(&tree, "a fact\n", None, "m0").unwrap();
+        }
+        let bytes = b"The owner wrote caf\xe9\n";
+        for path in [HANDOFF, entries, memory_path] {
+            tree.put(path, bytes);
+        }
+        for result in [
+            tree.hand_off("new state\n", "h1"),
+            append(&tree, "Another learning here", "e1"),
+            land(&tree, "a newer fact\n", known.then_some(1), "m1"),
+        ] {
+            let err = result.unwrap_err();
+            assert!(err.is::<AclDeny>(), "{known}: {err:#}");
+        }
+        for path in [HANDOFF, entries, memory_path] {
+            assert_eq!(fs::read(tree.file(path)).unwrap(), bytes, "{path}");
+        }
+    }
+}
+
+#[test]
+fn only_an_admin_replaces_a_handoff_or_memory_note_the_owner_made_a_rule() {
+    for indexed in [true, false] {
+        let tree = Tree::new();
+        let agent = agent_of_shop();
+        handoff(&tree.writer, &agent, handoff_req("first state\n", "h1")).unwrap();
+        // The next normal handoff of the same agent always lands
+        handoff(&tree.writer, &agent, handoff_req("second state\n", "h2")).unwrap();
+        let first = land(&tree, "a fact\n", None, "m1").unwrap();
+        let rule = "status: active\nalways: true";
+        let texts = [HANDOFF, &first.path].map(|path| {
+            if path == HANDOFF {
+                tree.replace(path, "status: active", rule)
+            } else {
+                tree.replace(path, "scope: project", "scope: project\nalways: true")
+            }
+        });
+        if indexed {
+            tree.index();
+        }
+        let refused = [
+            handoff(&tree.writer, &agent, handoff_req("third state\n", "h3")),
+            memory(
+                &tree.writer,
+                &agent,
+                memory_req("a newer fact\n", Some(2), "m2"),
+            ),
+        ];
+        for result in refused {
+            let err = result.unwrap_err();
+            assert!(err.is::<WriteDeny>(), "{indexed}: {err:#}");
+        }
+        assert_eq!([HANDOFF, &first.path].map(|path| tree.text(path)), texts);
+
+        tree.hand_off("fourth state\n", "h4").unwrap();
+        let [copy] = tree.inbox().try_into().unwrap();
+        assert!(copy.contains("always: true"), "{copy}");
+    }
+}
+
+#[test]
+fn an_old_answer_never_vouches_for_a_note_the_owner_made_at_its_path_and_rev() {
+    let tree = Tree::new();
+    let path = "vault/projects/shop/memory/fact.md";
+    let write = |text: &str| {
+        tree.put(
+            path,
+            super::memory_note("-src-shop", "fact.md", "shop", text).text,
+        );
+        tree.index();
+    };
+    write("a fact\n");
+    write("a second fact\n");
+    let same = land(&tree, "a second fact\n", None, "m1").unwrap();
+    assert_eq!((same.status.as_str(), same.rev), ("unchanged", 2));
+
+    fs::remove_file(tree.file(path)).unwrap();
+    tree.put("vault/global/other.md", "# Other\n");
+    tree.index();
+    write("The owner started over\n");
+    write("The owner wrote more\n");
+    let own = tree.text(path);
+    assert_eq!(tree.rows(path)[0].0, 2);
+    let parked = land(&tree, "a third fact\n", Some(2), "m2").unwrap();
+    assert_eq!(parked.status, "conflict");
+    assert_eq!(tree.text(path), own);
+}
+
+#[test]
+fn an_unreadable_file_fails_every_write_and_never_shows_its_path() {
+    let tree = Tree::new();
+    let note = tree.note("locked");
+    let entries = "vault/projects/shop/learnings/deploy/entries.md";
+    let memory_path = "vault/projects/shop/memory/fact.md";
+    // A folder at the path fails to read for root too, unlike a file with no permission
+    let folder = |path: &str| {
+        let _ = fs::remove_file(tree.file(path));
+        fs::create_dir_all(tree.file(path)).unwrap();
+    };
+    for path in [&note.path, HANDOFF, entries, memory_path] {
+        folder(path);
+    }
+    for result in [
+        edit(
+            &tree.writer,
+            &Access::all(),
+            edit_req(&note.id, note.rev, "Note", "new", "e1"),
+        ),
+        forget(
+            &tree.writer,
+            &Access::all(),
+            forget_req(&note.id, note.rev, "f1"),
+        ),
+        tree.hand_off("state\n", "h1"),
+        append(&tree, "Another learning here", "a1"),
+        land(&tree, "a fact\n", None, "m1"),
+    ] {
+        let err = result.unwrap_err();
+        assert_eq!(err.to_string(), "the note's file cannot be read");
+    }
 }

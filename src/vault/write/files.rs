@@ -258,7 +258,12 @@ pub(super) fn ahead(cx: &ApplyCx<'_>, config: &Config, path: &str) -> Result<boo
     let bytes = match fs::read(&file) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err).with_context(|| format!("read {}", file.display())),
+        // The outer text is what an MCP client sees, so the path stays in the log
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("read {}", file.display()))
+                .context("the note's file cannot be read");
+        }
     };
     Ok(!indexed_as(cx.index, path, &bytes)? && !indexed_as(cx.personal, path, &bytes)?)
 }
@@ -277,15 +282,22 @@ pub(super) fn indexed_as(conn: &Connection, path: &str, bytes: &[u8]) -> Result<
 
 /// Refuses a write over a note the caller may not write, once `caught_up` ran. A file with no row in
 /// the write's database is in another one or is not text. The answer tells nothing of the note
-pub(super) fn refuse_elsewhere(access: &Access, row: Option<&Row>, file: &Path) -> Result<()> {
-    let Some(old) = read_note(file)? else {
-        return Ok(());
+pub(super) fn gate(access: &Access, row: Option<&Row>, file: &Path) -> Result<()> {
+    let Some(row) = row else {
+        return if file.try_exists()? {
+            Err(AclDeny.into())
+        } else {
+            Ok(())
+        };
     };
-    let given_away = row.is_none_or(|row| {
-        names_scope(&old) && !access.allows_write(&row.scope, row.project.as_deref())
-    });
-    if given_away {
+    let project = row.project.as_deref();
+    let named = read_note(file)?.is_some_and(|old| names_scope(&old));
+    if named && !access.allows_write(&row.scope, project) {
         return Err(AclDeny.into());
+    }
+
+    if row.always && !access.allows_admin(&row.scope, project) {
+        return Err(WriteDeny("always-rule").into());
     }
     Ok(())
 }

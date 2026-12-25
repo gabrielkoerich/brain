@@ -7,8 +7,8 @@ use rusqlite::{Transaction, params};
 
 use super::files::{
     body_of, caught_up, check_token, commit_files, commit_indexed, config, doc_id,
-    ensure_trailing_nl, ensure_writable, file_of, ledger_body, load_by_path, load_row, log_event,
-    log_ledger, log_redactions, other, parse_doc_id, pick, provenance, read_note, refuse_elsewhere,
+    ensure_trailing_nl, ensure_writable, file_of, gate, ledger_body, load_by_path, load_row,
+    log_event, log_ledger, log_redactions, other, parse_doc_id, pick, provenance, read_note,
     replace_body, replace_section, rewrite, sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
@@ -268,7 +268,7 @@ fn land_memory(
     let marked = mark::stamp(&redacted.text, mark::MEMORY);
     let file = file_of(config, path)?;
     let existing = load_by_path(&tx, path)?;
-    refuse_elsewhere(access, existing.as_ref(), &file)?;
+    gate(access, existing.as_ref(), &file)?;
     if let Some(row) = existing {
         let old = read_note(&file)?;
         // An import writes the note with no mark
@@ -286,7 +286,7 @@ fn land_memory(
         let stale = req.rev.is_some_and(|rev| rev != row.rev)
             || match &old {
                 None => false,
-                Some(old) => !vouched(&tx, &row, old, note)? && !answered(&tx, &row, req.rev)?,
+                Some(old) => !vouched(&tx, &row, old, note)?,
             };
         if stale {
             let why = match req.rev {
@@ -336,19 +336,6 @@ fn vouched(tx: &Transaction<'_>, row: &Row, old: &str, note: &MemoryNote) -> Res
             && (mark::is_own(tx, row, old, (mark::MEMORY, "memory"))?
                 || (row.rev == 1 && !mark::has(old, mark::MEMORY))),
     )
-}
-
-/// Whether brain gave this client the rev of the note. A reindex starts the revs again and drops the
-/// stored answers with them, so an answer that is still here is of this very text
-fn answered(tx: &Transaction<'_>, row: &Row, rev: Option<i64>) -> Result<bool> {
-    Ok(tx.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM idempotency
-             WHERE kind = 'memory' AND json_extract(result, '$.path') = ?1
-               AND json_extract(result, '$.rev') = ?2)",
-        params![row.path, rev],
-        |found| found.get(0),
-    )?)
 }
 
 /// The encoded folder Claude names after a cwd, and a plain note name in it
