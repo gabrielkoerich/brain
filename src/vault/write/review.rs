@@ -353,7 +353,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     redacted.text = upsert_fields(&redacted.text, &[(HASH_KEY, &hash)]);
     commit_indexed(
         cx,
-        tx,
+        (Db::Index, tx),
         source,
         &path,
         &redacted,

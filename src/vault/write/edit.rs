@@ -326,7 +326,7 @@ fn land_memory(
     redacted.text = marked;
     commit_indexed(
         cx,
-        tx,
+        (Db::Index, tx),
         source,
         path,
         &redacted,

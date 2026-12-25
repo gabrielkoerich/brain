@@ -12,10 +12,11 @@ use super::files::file_of;
 use super::tests::{Tree, VECTOR_MODEL, edit_req, remember_req, statuses};
 use super::{
     AppendEntries, Approve, Conflict, Edit, Forget, Handoff, HandoffBy, HandoffJob, MemoryFile,
-    Written, append_entries, approve, edit, forget, handoff, memory, remember, sha256_hex,
+    WriteDeny, Written, append_entries, approve, edit, forget, handoff, memory, remember,
+    sha256_hex,
 };
 use crate::clock::today;
-use crate::store::acl::{Access, AclDeny};
+use crate::store::acl::{Access, Acl, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer};
 use crate::store::index::tests::prepared;
 use crate::store::sqlite::open_reader;
@@ -663,9 +664,13 @@ fn a_replay_after_a_crash_between_the_file_and_the_index_keeps_no_copy() {
 }
 
 fn append(tree: &Tree, text: &str, key: &str) -> Result<Written> {
+    append_as(tree, &Access::all(), text, key)
+}
+
+fn append_as(tree: &Tree, access: &Access, text: &str, key: &str) -> Result<Written> {
     append_entries(
         &tree.writer,
-        &Access::all(),
+        access,
         AppendEntries {
             scope: "project".into(),
             project: Some("shop".into()),
@@ -940,4 +945,45 @@ fn a_copy_of_a_handoff_whose_frontmatter_does_not_parse_is_private() {
         copy.contains("\nscope: personal\nconflict_target"),
         "{copy}"
     );
+}
+
+fn agent_of_shop() -> Access {
+    Acl::parse(
+        "[client.a]\ngrants = [{ scope = \"project\", project = \"shop\", perm = \"write\" }]",
+    )
+    .unwrap()
+    .access_for("a")
+}
+
+#[test]
+fn a_learning_keeps_the_frontmatter_the_owner_wrote() {
+    let tree = Tree::new();
+    let path = "vault/projects/shop/learnings/deploy/entries.md";
+    append(&tree, "Deploys fail when the vault is locked", "a1").unwrap();
+    tree.replace(path, "status: active", "status: active\npinned: true");
+    let second = append(&tree, "The nightly job needs a writable folder", "a2").unwrap();
+    assert_eq!(second.rev, 3);
+    let text = tree.text(path);
+    assert!(text.contains("pinned: true\n"), "{text}");
+    assert_eq!(text.matches("\n## ").count(), 2, "{text}");
+    tree.assert_indexed(path);
+}
+
+#[test]
+fn a_learning_is_refused_when_the_owner_gave_its_file_to_others_or_made_it_a_rule() {
+    let path = "vault/projects/shop/learnings/deploy/entries.md";
+    for (from, to) in [
+        ("scope: project", "scope: global"),
+        ("project: shop", "project: tenor"),
+        ("scope: project", "scope: project\ntags: [open"),
+        ("status: active", "status: active\nalways: true"),
+    ] {
+        let tree = Tree::new();
+        append(&tree, "Deploys fail when the vault is locked", "a1").unwrap();
+        let edited = tree.replace(path, from, to);
+        let err = append_as(&tree, &agent_of_shop(), "Another learning here", "a2").unwrap_err();
+        assert_eq!(err.is::<WriteDeny>(), to.contains("always"), "{to}: {err}");
+        assert_eq!(err.is::<AclDeny>(), !to.contains("always"), "{to}: {err}");
+        assert_eq!(tree.text(path), edited);
+    }
 }
