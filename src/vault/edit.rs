@@ -635,7 +635,10 @@ fn relink(config: &Config, old: &Target, new: &Target, old_text: &str) -> Result
         let Some(bytes) = read(&file)? else {
             continue;
         };
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // The row is from before the file stopped being text, and a rewrite would damage its bytes
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
         let rewritten = rewrite_links(
             &text,
             &linker,
@@ -649,8 +652,8 @@ fn relink(config: &Config, old: &Target, new: &Target, old_text: &str) -> Result
             out.push(Relink {
                 path: linker,
                 file,
-                before: bytes,
                 after: restamp(&text, rewritten),
+                before: text.into_bytes(),
             });
         }
     }
@@ -1284,5 +1287,18 @@ mod tests {
         rename(&config, &writer, &Access::all(), names.0, names.1, None).unwrap();
         let text = fs::read_to_string(&linker).unwrap();
         assert_eq!(text, marked("See [[n/moved]]"));
+    }
+    #[test]
+    fn a_rename_leaves_a_linking_note_that_is_no_longer_text() {
+        let (_dir, config, notes) = notes_tree(1);
+        let linker = notes.join("linker.md");
+        fs::write(&linker, "See [[n/0000]]\n").unwrap();
+        ingest::run(&config).unwrap();
+        let bytes = b"See [[n/0000]] in the caf\xe9\n";
+        fs::write(&linker, bytes).unwrap();
+        let writer = Writer::open(&config).unwrap();
+        let names = ("notes/n/0000.md", "notes/n/moved.md");
+        rename(&config, &writer, &Access::all(), names.0, names.1, None).unwrap();
+        assert_eq!(fs::read(&linker).unwrap(), bytes);
     }
 }
