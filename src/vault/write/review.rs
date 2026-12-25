@@ -1143,4 +1143,24 @@ mod tests {
         assert!(err.to_string().contains("session_review"), "{err}");
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
     }
+
+    #[test]
+    fn a_review_moved_to_a_private_scope_or_from_another_source_is_never_quoted() {
+        let tree = Tree::new();
+        write(&tree, req("s1", "k1"));
+        let file = path_of(&tree, "s1");
+        let own = fs::read_to_string(&file).unwrap();
+        let quoted = || {
+            ingest(&tree.config, &tree.writer).unwrap();
+            start(&tree, Some("s2"), &Access::all()).contains("What worried it")
+        };
+        assert!(quoted());
+        fs::write(&file, own.replacen("scope: project", "scope: personal", 1)).unwrap();
+        assert!(!quoted());
+
+        let notes = tree.config.source_named("notes").unwrap().path;
+        fs::create_dir_all(notes.join("reviews")).unwrap();
+        fs::write(notes.join("reviews/a.md"), own).unwrap();
+        assert!(!quoted());
+    }
 }
