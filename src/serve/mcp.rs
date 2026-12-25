@@ -248,9 +248,9 @@ pub struct HandoffArgs {
 #[derive(Deserialize, JsonSchema)]
 pub struct ReviewArgs {
     pub project: String,
-    /// This session's id, as the session start names it. With none named, make one up and keep it for an update
+    /// The id the session start names, else make one up and reuse it
     pub session: String,
-    /// claude, codex, opencode or your own name
+    /// Your name, such as claude or codex
     pub agent: String,
     /// Your model, such as claude-opus-5
     pub model: String,
@@ -258,7 +258,7 @@ pub struct ReviewArgs {
     pub went: String,
     /// What you are unsure of or left unfinished
     pub worries: Option<String>,
-    /// The one thing that matters most next, two at most, and why. An opinion, not a task list
+    /// What matters most next and why, two things at most
     pub next: Option<String>,
     /// What the next session should know about working with the owner
     pub together: Option<String>,
@@ -592,7 +592,7 @@ impl Brain {
     }
 
     #[tool(
-        description = "With body, replace the project's handoff note: the old one is gone. Without body, write nothing and return the project's current handoff with its rev, date and agent. It holds the state, not your opinion of the session"
+        description = "With body, replace the project's handoff note: the old one is gone. Without body, write nothing and return the project's current handoff with its rev, date and agent."
     )]
     async fn handoff(
         &self,
@@ -621,7 +621,7 @@ impl Brain {
     }
 
     #[tool(
-        description = "Before you stop, leave a short review of this session, if something happened in it. The handoff says what is done and pending, the review what you think of it, so repeat nothing. One or two lines an answer. Name a mistake with what happened, \"all went well\" is no review, and leave out an answer with nothing to say. Write it by yourself: never ask the owner or wait for them. No secrets and no private details, such as home security or when the owner is away. Another call in the same session replaces it. A sub-agent writes none"
+        description = "Before you stop, review this session if something happened in it. The handoff holds the state, this your opinion, so repeat nothing. One or two lines an answer, and leave out one with nothing to say. Say what happened in a mistake, \"all went well\" is no review. Never ask the owner or wait for them. No secrets or private details, such as home security or when the owner is away. Another call in the session replaces it. A sub-agent writes none"
     )]
     async fn session_review(
         &self,

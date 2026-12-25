@@ -74,7 +74,7 @@ The agent writes it with `session_review` before it stops, on its own and only w
 
 ```markdown
 ---
-name: review-claude.3f2a
+name: "review-claude.3f2a"
 title: "Session review 2026-12-20, shop"
 type: session-review
 scope: project
