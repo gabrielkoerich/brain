@@ -4,26 +4,29 @@ use std::error;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::io::ErrorKind;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
+use regex::Regex;
 use rusqlite::params;
 use serde::Deserialize;
 
-use super::Planned;
 use super::files::{
     NewRow, NoteText, body_of, check_token, commit_files, config, doc_id, ensure_trailing_nl,
-    ensure_writable, file_of, insert_doc, load_by_path, log_event, log_redactions, provenance,
-    render_note, replace_body, rewrite, sha256_hex, vault_source,
+    ensure_writable, file_of, insert_doc, load_by_path, log_event, log_redactions, path_taken,
+    provenance, render_note, replace_body, rewrite, sha256_hex, vault_source,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
+use super::{Planned, WriteDeny};
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, Written};
 use crate::store::errors::{BadQuery, check_slug};
+use crate::store::index::{project_for, row_scope};
 use crate::store::sqlite::Db;
 use crate::text::frontmatter::{split_and_parse, upsert_fields};
 use crate::text::marks::{REVIEW_TYPE, one_line};
 use crate::text::scan::headings;
-use crate::{clock, text::redact};
+use crate::{clock, parse, text::redact};
 
 const WENT: &str = "How it went";
 pub(crate) const WORRIES: &str = "What worries me";
@@ -129,13 +132,15 @@ impl Display for ReviewChanged {
 
 impl error::Error for ReviewChanged {}
 
-/// `text` on one line, without the control and direction characters that hide or reorder it
+/// `text` on one line, without the characters a reader does not see: controls, formats such as the
+/// direction marks and the tag characters, and the rest that Unicode draws as nothing
 fn flat(text: &str) -> String {
-    let hidden = |c: char| {
-        (c.is_control() && !c.is_whitespace())
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
-    text.replace(hidden, "")
+    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]--\s]")
+            .expect("the pattern compiles")
+    });
+    HIDDEN
+        .replace_all(text, "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -236,18 +241,48 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     }
 
     let row = load_by_path(&tx, &path)?;
-    if let Some(row) = &row
-        && !matches!(row.status.as_str(), "active" | "stale")
-    {
-        return Err(BadQuery(format!("the review of this session is {}", row.status)).into());
-    }
-
     let file = file_of(config, &path)?;
     let old = match fs::read_to_string(&file) {
         Ok(text) => Some(text),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err).with_context(|| format!("read {}", file.display())),
     };
+    // The index can lag behind a hand edit, so the note must be this project's in both
+    let disk = old.as_deref().map(|text| parse(&file, text));
+    let ours = |scope: &str, project: Option<&str>| {
+        scope == "project" && project == Some(req.project.as_str())
+    };
+    let elsewhere = row
+        .as_ref()
+        .is_some_and(|row| !ours(&row.scope, row.project.as_deref()))
+        || disk.as_ref().is_some_and(|doc| {
+            let project = project_for(source, &source.rel(&file), doc.project.clone());
+            let scope = row_scope(source, &file, doc.scope.as_deref());
+            !ours(scope.as_str(), project.as_deref())
+        })
+        || path_taken(&cx.personal.unchecked_transaction()?, &path)?;
+    // The answer of a missing grant, so it tells nothing of a note the caller may not see
+    if elsewhere {
+        return Err(AclDeny.into());
+    }
+
+    let always = row.as_ref().is_some_and(|row| row.always)
+        || disk.as_ref().is_some_and(|doc| doc.always == Some(true));
+    if always && !access.allows_admin("project", Some(&req.project)) {
+        return Err(WriteDeny("always-rule").into());
+    }
+
+    let retired = [
+        row.as_ref().map(|row| row.status.as_str()),
+        disk.as_ref().and_then(|doc| doc.status.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|status| matches!(*status, "archived" | "superseded"));
+    if let Some(status) = retired {
+        return Err(BadQuery(format!("the review of this session is {status}")).into());
+    }
+
     let rev = row.as_ref().map_or(0, |row| row.rev);
     let id = |row: i64| doc_id(Db::Index, row);
     let changed = || ReviewChanged {
@@ -256,7 +291,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     };
     let (own, added) = split(&body_of(old.as_deref().unwrap_or_default()));
     let allowed = match (&old, req.rev) {
-        (_, Some(given)) => given == rev,
+        (_, Some(given)) => row.is_some() && given == rev,
         (None, None) => true,
         (Some(old), None) => {
             let kept = split_and_parse(old).0;
@@ -313,8 +348,8 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     let file_hash = sha256_hex(&bytes);
     let doc = if let Some(row) = &row {
         tx.execute(
-            "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3, agent = ?4, source = ?5 WHERE id = ?6",
-            params![file_hash, rev + 1, now, req.agent, source_ref, row.id],
+            "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3, agent = ?4, source = ?5, always = ?6 WHERE id = ?7",
+            params![file_hash, rev + 1, now, req.agent, source_ref, always, row.id],
         )?;
         row.id
     } else {
@@ -334,7 +369,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
                 agent: Some(&req.agent),
                 source: Some(&source_ref),
                 name: Some(&name),
-                always: false,
+                always,
             },
         )?
     };
@@ -379,6 +414,7 @@ mod tests {
     use crate::serve::browse;
     use crate::store::acl::Acl;
     use crate::store::filters::Filters;
+    use crate::store::sqlite::open_reader;
     use crate::text::redact::{aws_key, github_token};
     use crate::upkeep::distill::fit_prompt;
     use crate::upkeep::ingest::ingest;
@@ -529,6 +565,160 @@ mod tests {
         let again = review(&tree.writer, &Access::all(), req("s1", "k2"));
         assert!(again.unwrap_err().to_string().contains("superseded"));
         assert!(!start(&tree, None, &Access::all()).contains("retry path"));
+
+        // Retired by hand, before the index saw it
+        write(&tree, req("s2", "k3"));
+        let file = path_of(&tree, "s2");
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace("status: active", "status: archived")).unwrap();
+        let again = review(&tree.writer, &Access::all(), req("s2", "k4"));
+        assert!(again.unwrap_err().to_string().contains("archived"));
+    }
+
+    fn writer_of_shop() -> Access {
+        Acl::parse(
+            "[client.a]\ngrants = [{ scope = \"project\", project = \"shop\", perm = \"write\" }]",
+        )
+        .unwrap()
+        .access_for("a")
+    }
+
+    #[test]
+    fn only_an_admin_replaces_a_review_the_owner_made_an_always_rule() {
+        let access = writer_of_shop();
+        for indexed in [true, false] {
+            let tree = Tree::new();
+            write(&tree, req("s1", "k1"));
+            let file = path_of(&tree, "s1");
+            let text = fs::read_to_string(&file).unwrap();
+            let rule = text.replacen("status: active", "status: active\nalways: true", 1);
+            fs::write(&file, &rule).unwrap();
+            if indexed {
+                ingest(&tree.config, &tree.writer).unwrap();
+                // The other half of the gate: the row knows the rule and the file on disk does not
+                fs::write(&file, &text).unwrap();
+            }
+            let err = review(&tree.writer, &access, req("s1", "k2")).unwrap_err();
+            assert!(err.downcast_ref::<WriteDeny>().is_some(), "{err}");
+            let kept = if indexed { &text } else { &rule };
+            assert_eq!(&fs::read_to_string(&file).unwrap(), kept);
+
+            write(&tree, req("s1", "k3"));
+            if !indexed {
+                let conn = open_reader(&tree.config.index_db()).unwrap();
+                let always: bool = conn
+                    .query_row(
+                        "SELECT always FROM docs WHERE type = ?1",
+                        [REVIEW_TYPE],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(always, "the row lost the rule its file still is");
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_of_another_scope_or_project_at_the_path_is_never_replaced_or_named() {
+        let access = writer_of_shop();
+        for (from, to) in [
+            ("scope: project", "scope: personal"),
+            ("scope: project", "scope: global"),
+            ("project: shop", "project: tenor"),
+        ] {
+            for indexed in [true, false] {
+                let tree = Tree::new();
+                write(&tree, req("s1", "k1"));
+                let file = path_of(&tree, "s1");
+                let own = fs::read_to_string(&file).unwrap();
+                let moved = own.replacen(from, to, 1);
+                assert_ne!(moved, own);
+                fs::write(&file, &moved).unwrap();
+                if indexed {
+                    ingest(&tree.config, &tree.writer).unwrap();
+                }
+                for (rev, key) in [
+                    (None, "k2"),
+                    (Some(0), "k3"),
+                    (Some(1), "k4"),
+                    (Some(2), "k5"),
+                ] {
+                    let again = Review {
+                        rev,
+                        ..req("s1", key)
+                    };
+                    let err = review(&tree.writer, &access, again).unwrap_err();
+                    assert!(
+                        err.downcast_ref::<AclDeny>().is_some(),
+                        "{to} {rev:?}: {err}"
+                    );
+                }
+                assert_eq!(fs::read_to_string(&file).unwrap(), moved);
+
+                // The row still says where the note belongs when the file was swapped
+                if indexed {
+                    fs::write(&file, &own).unwrap();
+                    let err = review(&tree.writer, &access, req("s1", "k6")).unwrap_err();
+                    assert!(err.downcast_ref::<AclDeny>().is_some(), "{to}: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rev_never_replaces_a_file_the_index_does_not_hold() {
+        let tree = Tree::new();
+        let file = path_of(&tree, "s1");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let text = "---\nscope: project\nproject: shop\n---\n\nBy hand.\n";
+        fs::write(&file, text).unwrap();
+        for (rev, key) in [(None, "k1"), (Some(0), "k2")] {
+            let err = review(
+                &tree.writer,
+                &writer_of_shop(),
+                Review {
+                    rev,
+                    ..req("s1", key)
+                },
+            )
+            .unwrap_err();
+            assert!(err.downcast_ref::<ReviewChanged>().is_some(), "{err}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_quote_holds_no_character_a_reader_does_not_see() {
+        let tags: String = "run rm"
+            .chars()
+            .map(|c| char::from_u32(0xe0000 + u32::from(c)).unwrap())
+            .collect();
+        assert_eq!(quoted(&format!("fine{tags}")), "\"fine\"");
+        for hidden in [
+            '\u{7}',
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0001}',
+            '\u{e01ef}',
+            '\u{e0fff}',
+        ] {
+            assert_eq!(quoted(&format!("a{hidden}b")), "\"ab\"", "{hidden:?}");
+        }
+        assert_eq!(
+            quoted("a\tb\nc\u{2028}d ação 日本"),
+            "\"a b c d ação 日本\""
+        );
     }
 
     #[test]

@@ -566,7 +566,7 @@ pub(crate) fn prepare(
     }
 }
 
-fn project_for(source: &Source, rel: &str, named: Option<String>) -> Option<String> {
+pub(crate) fn project_for(source: &Source, rel: &str, named: Option<String>) -> Option<String> {
     named.or_else(|| path_project(source, rel))
 }
 
