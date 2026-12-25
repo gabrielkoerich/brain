@@ -40,8 +40,8 @@ fn tree(root: &Path) -> Config {
         "---\nname: old\nscope: global\nstatus: superseded\n---\n\nOLD-RULE\n",
     );
     write(
-        &vault.join("projects/shop/reviews/claude-a.md"),
-        "---\nname: review-claude-a\ntype: session-review\nscope: project\nproject: shop\n---\n\nAN-OPINION\n",
+        &vault.join("projects/shop/reviews/claude.a.md"),
+        "---\nname: review-claude.a\ntype: session-review\nscope: project\nproject: shop\n---\n\nAN-OPINION\n",
     );
     write(
         &vault.join("journal/2026-10-03.md"),

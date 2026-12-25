@@ -173,7 +173,7 @@ fn assert_reviews(base: &str, agent: &str, owner: &[(&str, &str)]) {
     assert!(body.contains("No session reviews."), "{body}");
     let (_, body) = request_with(base, None, "/ui?q=shopreview&type=session-review", owner);
     assert!(
-        ui_paths(&body)[0].ends_with("reviews/claude-sess-ui.md"),
+        ui_paths(&body)[0].ends_with("reviews/claude.sess-ui.md"),
         "{body}"
     );
 }

@@ -70,11 +70,11 @@ With `brain setup claude`, Claude Code saves its session when it stops or compac
 
 A handoff says what was done and what is pending, and the next one replaces it. A session review says what the agent thinks of the session, and brain keeps every one. It has up to four short answers: how it went, what worries the agent, what matters most next and why, and what the next session should know about working with you.
 
-The agent writes it with `session_review` before it stops, on its own and only when something happened. It never asks you first. A session has one review, at `projects/<project>/reviews/<agent>-<session>.md` in the vault, and a second call from the same session replaces it. This is one:
+The agent writes it with `session_review` before it stops, on its own and only when something happened. It never asks you first. A session has one review, at `projects/<project>/reviews/<agent>.<session>.md` in the vault, and a second call from the same session replaces it. This is one:
 
 ```markdown
 ---
-name: review-claude-3f2a
+name: review-claude.3f2a
 title: "Session review 2026-12-20, shop"
 type: session-review
 scope: project

@@ -36,6 +36,8 @@ const TITLES: [&str; 4] = [WENT, WORRIES, NEXT, TOGETHER];
 /// Two long lines. An answer past it is refused, since a cut would drop its end without a word
 const ANSWER_CHARS: usize = 400;
 const MODEL_CHARS: usize = 80;
+/// With a session id of 120, the file name and its temp name stay under the 255 bytes of a file system
+const AGENT_CHARS: usize = 60;
 /// The frontmatter key with the hash of the text the agent wrote, which tells a hand edit of it
 const HASH_KEY: &str = "review_hash";
 
@@ -74,6 +76,10 @@ impl Review {
         check_slug(&self.project, "project")?;
         check_slug(&self.session, "session")?;
         check_slug(&self.agent, "agent")?;
+        if self.agent.len() > AGENT_CHARS {
+            return Err(BadQuery("agent is invalid".into()).into());
+        }
+
         check_token(&self.model, "model")?;
         // The note shows the model as code, so a backtick would end it
         if self.model.chars().count() > MODEL_CHARS || self.model.contains('`') {
@@ -124,7 +130,7 @@ impl Display for ReviewChanged {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "someone changed the review {} of this session, and it is at rev {}. Get it, keep that change and send the review again with its rev",
+            "the review {} holds text this session did not write, and it is at rev {}. Get it, keep that text and send the review again with its rev",
             self.id, self.rev
         )
     }
@@ -237,9 +243,10 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
 
     let config = config(cx)?;
     let source = vault_source(config)?;
-    let name = format!("review-{}-{}", req.agent, req.session);
+    // Neither id can hold a dot, so two sessions never share a file
+    let name = format!("review-{}.{}", req.agent, req.session);
     let path = format!(
-        "{}/projects/{}/reviews/{}-{}.md",
+        "{}/projects/{}/reviews/{}.{}.md",
         source.name, req.project, req.agent, req.session
     );
     ensure_writable(config, &path)?;
@@ -301,6 +308,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
             .map_or_else(|| path.clone(), |row| doc_id(Db::Index, row.id)),
         rev,
     };
+    let source_ref = provenance(&req.agent, &req.session);
     let (own, added) = split(&body_of(old.as_deref().unwrap_or_default()));
     let allowed = match (&old, req.rev) {
         // A rev vouches for the file only while the index holds that same file
@@ -309,7 +317,10 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
         }
         (None, given) => row.is_none() && given.is_none(),
         (Some(_), None) => {
-            kept.mapping.get(HASH_KEY).and_then(|value| value.as_str()) == Some(&hash_of(&own))
+            // Where case does not tell two names apart, the file can be another session's
+            (row.is_some() || kept.source.as_ref() == Some(&source_ref))
+                && kept.mapping.get(HASH_KEY).and_then(|value| value.as_str())
+                    == Some(&hash_of(&own))
         }
     };
     if !allowed {
@@ -317,7 +328,6 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     }
 
     let now = clock::now_utc();
-    let source_ref = provenance(&req.agent, &req.session);
     let body = [req.text(), added]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -409,7 +419,7 @@ mod tests {
     fn path_of(tree: &Tree, session: &str) -> PathBuf {
         tree.config
             .vault
-            .join(format!("projects/shop/reviews/claude-{session}.md"))
+            .join(format!("projects/shop/reviews/claude.{session}.md"))
     }
 
     fn write(tree: &Tree, req: Review) -> Written {
@@ -426,7 +436,7 @@ mod tests {
     fn a_review_is_one_note_per_session_with_its_agent_model_and_session_link() {
         let tree = Tree::new();
         let first = write(&tree, req("s1", "k1"));
-        assert_eq!(first.path, "vault/projects/shop/reviews/claude-s1.md");
+        assert_eq!(first.path, "vault/projects/shop/reviews/claude.s1.md");
         let text = fs::read_to_string(path_of(&tree, "s1")).unwrap();
         for want in [
             "type: session-review",
@@ -1061,5 +1071,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(title, "The cart fix");
+    }
+
+    #[test]
+    fn two_sessions_never_share_or_replace_one_review() {
+        let tree = Tree::new();
+        let first = write(&tree, req("a-b", "k1"));
+        let other = Review {
+            agent: "claude-a".into(),
+            ..req("b", "k2")
+        };
+        assert_ne!(write(&tree, other).path, first.path);
+
+        // A file system that ignores case opens the file of `A-B` for `a-b`
+        let file = path_of(&tree, "a-b");
+        let text = fs::read_to_string(&file)
+            .unwrap()
+            .replace("session/a-b", "session/A-B");
+        fs::write(path_of(&tree, "c"), &text).unwrap();
+        let err = review(&tree.writer, &Access::all(), req("c", "k3")).unwrap_err();
+        assert!(err.downcast_ref::<ReviewChanged>().is_some(), "{err}");
+        assert_eq!(fs::read_to_string(path_of(&tree, "c")).unwrap(), text);
+
+        // The same session's file with no row yet is no other session's
+        fs::write(
+            path_of(&tree, "d"),
+            text.replace("session/A-B", "session/d"),
+        )
+        .unwrap();
+        write(&tree, req("d", "k4"));
+    }
+
+    #[test]
+    fn the_longest_ids_fit_a_file_name() {
+        let tree = Tree::new();
+        let long = |agent: usize| Review {
+            agent: "a".repeat(agent),
+            ..req(&"s".repeat(120), "k1")
+        };
+        assert!(long(AGENT_CHARS + 1).check().is_err());
+        write(&tree, long(AGENT_CHARS));
     }
 }
