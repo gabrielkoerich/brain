@@ -1130,4 +1130,17 @@ mod tests {
             assert!(found.hits.is_empty(), "{query}: {:?}", found.hits);
         }
     }
+
+    #[test]
+    fn a_remember_never_retires_or_poses_as_a_review() {
+        let tree = Tree::new();
+        write(&tree, req("s1", "k1"));
+        let file = path_of(&tree, "s1");
+        let before = fs::read_to_string(&file).unwrap();
+        let mut alike = remember_req("other", &body_of(&before), "r1");
+        alike.doc_type = Some(REVIEW_TYPE.into());
+        let err = remember(&tree.writer, &Access::all(), alike).unwrap_err();
+        assert!(err.to_string().contains("session_review"), "{err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    }
 }
