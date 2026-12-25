@@ -23,6 +23,7 @@ use crate::store::db::{ApplyCx, ApplyOut};
 use crate::store::errors::{BadQuery, check_slug};
 use crate::store::index::{project_for, row_scope};
 use crate::store::sqlite::Db;
+use crate::store::tasks::checkbox;
 use crate::text::frontmatter::{split_and_parse, upsert_fields};
 use crate::text::marks::{REVIEW_TYPE, one_line};
 use crate::text::scan::headings;
@@ -158,6 +159,9 @@ fn escaped(text: &str) -> String {
         || text.starts_with("```");
     if block {
         format!("\\{text}")
+    } else if checkbox(text).is_some() {
+        // A numbered checkbox would join the owner's open tasks
+        text.replacen('[', "\\[", 1)
     } else {
         text.to_string()
     }
@@ -771,6 +775,28 @@ mod tests {
             quoted("a\tb\nc\u{2028}d ação 日本"),
             "\"a b c d ação 日本\""
         );
+    }
+
+    #[test]
+    fn an_answer_never_becomes_an_open_task_of_the_owner() {
+        let tree = Tree::new();
+        for (at, next) in ["- [ ] push", "1. [ ] push", "2) [ ] push"]
+            .into_iter()
+            .enumerate()
+        {
+            write(
+                &tree,
+                Review {
+                    next: Some(next.into()),
+                    ..req(&format!("s{at}"), &format!("k{at}"))
+                },
+            );
+        }
+        let conn = open_reader(&tree.config.index_db()).unwrap();
+        let tasks: i64 = conn
+            .query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tasks, 0);
     }
 
     #[test]
