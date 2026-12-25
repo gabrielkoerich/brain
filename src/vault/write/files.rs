@@ -8,11 +8,12 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
+use super::keys::store_key;
 use super::{Active, Planned, Row, Saved, WriteDeny};
 use crate::config::{Config, Source};
-use crate::store::db::{ApplyCx, INSERT_LINK, Written};
+use crate::store::db::{ApplyCx, ApplyOut, INSERT_LINK, Written};
 use crate::store::errors::BadQuery;
-use crate::store::index::db_chunks;
+use crate::store::index::{db_chunks, index_paths};
 use crate::store::sqlite::Db;
 use crate::store::tasks::Tasks;
 use crate::text::frontmatter::split_raw;
@@ -130,6 +131,44 @@ pub(crate) fn restore(saved: &[Saved]) {
             None => {
                 let _ = fs::remove_file(&item.path);
             }
+        }
+    }
+}
+
+/// Writes one note and indexes its file as an ingest does, so its row is the one a reindex gives.
+/// `call` is the idempotency key and the kind of the write
+pub(super) fn commit_indexed(
+    cx: &ApplyCx<'_>,
+    tx: Transaction<'_>,
+    source: &Source,
+    path: &str,
+    redacted: &Redacted,
+    (key, kind): (&str, &str),
+) -> Result<ApplyOut> {
+    let config = config(cx)?;
+    let file = file_of(config, path)?;
+    let saved = write_files(&[Planned {
+        path: file.clone(),
+        bytes: Some(redacted.text.as_bytes().to_vec()),
+    }])?;
+    let indexed = index_paths(&tx, cx.personal, config, source, &[file]).and_then(|embeds| {
+        let row = load_by_path(&tx, path)?.context("the note has no row")?;
+        let written = written_from(&row, Db::Index, row.rev, Vec::new());
+        store_key(&tx, key, kind, &written)?;
+        log_redactions(&tx, path, redacted)?;
+        log_event(&tx, kind, &serde_json::to_string(&written)?)?;
+        tx.commit()?;
+        Ok((embeds, written))
+    });
+    match indexed {
+        Ok((embeds, written)) => Ok(ApplyOut {
+            result: Ok(written),
+            embeds,
+            changed: true,
+        }),
+        Err(err) => {
+            restore(&saved);
+            Err(err)
         }
     }
 }

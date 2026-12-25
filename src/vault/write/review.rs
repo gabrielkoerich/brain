@@ -8,18 +8,18 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use regex::Regex;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction};
 use serde::Deserialize;
 
+use super::WriteDeny;
 use super::files::{
-    NewRow, NoteText, body_of, check_token, commit_files, config, doc_id, ensure_trailing_nl,
-    ensure_writable, file_of, insert_doc, load_by_path, log_event, log_redactions, path_taken,
-    provenance, render_note, replace_body, rewrite, sha256_hex, vault_source,
+    NoteText, body_of, check_token, commit_indexed, config, doc_id, ensure_trailing_nl,
+    ensure_writable, file_of, load_by_path, path_taken, provenance, render_note, rewrite,
+    sha256_hex, vault_source,
 };
-use super::keys::{Grant, cached, replay_out, store_key};
-use super::{Planned, WriteDeny};
+use super::keys::{Grant, cached, replay_out};
 use crate::store::acl::{Access, AclDeny};
-use crate::store::db::{ApplyCx, ApplyOut, Written};
+use crate::store::db::{ApplyCx, ApplyOut};
 use crate::store::errors::{BadQuery, check_slug};
 use crate::store::index::{project_for, row_scope};
 use crate::store::sqlite::Db;
@@ -295,9 +295,10 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     }
 
     let rev = row.as_ref().map_or(0, |row| row.rev);
-    let id = |row: i64| doc_id(Db::Index, row);
     let changed = || ReviewChanged {
-        id: row.as_ref().map_or_else(|| path.clone(), |row| id(row.id)),
+        id: row
+            .as_ref()
+            .map_or_else(|| path.clone(), |row| doc_id(Db::Index, row.id)),
         rev,
     };
     let (own, added) = split(&body_of(old.as_deref().unwrap_or_default()));
@@ -327,10 +328,10 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
         Some(old) => rewrite(
             old,
             &[
-                ("updated", now.clone()),
+                ("updated", now),
                 ("agent", req.agent.clone()),
                 ("model", flat(&req.model)),
-                ("source", source_ref.clone()),
+                ("source", source_ref),
             ],
             Some(&ensure_trailing_nl(&body)),
         ),
@@ -357,61 +358,14 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     // The hash is of the text the file holds, so it comes after the redaction
     let hash = hash_of(&split(&body_of(&redacted.text)).0);
     redacted.text = upsert_fields(&redacted.text, &[(HASH_KEY, &hash)]);
-    let bytes = redacted.text.as_bytes().to_vec();
-    let file_hash = sha256_hex(&bytes);
-    let doc = if let Some(row) = &row {
-        tx.execute(
-            "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3, agent = ?4, source = ?5, always = ?6 WHERE id = ?7",
-            params![file_hash, rev + 1, now, req.agent, source_ref, always, row.id],
-        )?;
-        row.id
-    } else {
-        insert_doc(
-            &tx,
-            &NewRow {
-                path: &path,
-                hash: &file_hash,
-                rev: 1,
-                title: &title,
-                doc_type: REVIEW_TYPE,
-                scope: "project",
-                project: Some(&req.project),
-                status: "active",
-                created: Some(&now),
-                updated: Some(&now),
-                agent: Some(&req.agent),
-                source: Some(&source_ref),
-                name: Some(&name),
-                always,
-            },
-        )?
-    };
-    replace_body(&tx, cx.personal, Db::Index, doc, &bytes)?;
-    let written = Written {
-        id: id(doc),
-        path,
-        rev: rev + 1,
-        status: "active".into(),
-        scope: "project".into(),
-        project: Some(req.project.clone()),
-        superseded: Vec::new(),
-    };
-    store_key(&tx, &req.idempotency_key, REVIEW_TYPE, &written)?;
-    log_redactions(&tx, &written.path, &redacted)?;
-    log_event(&tx, REVIEW_TYPE, &serde_json::to_string(&written)?)?;
-    commit_files(
+    commit_indexed(
+        cx,
         tx,
-        None,
-        &[Planned {
-            path: file,
-            bytes: Some(bytes),
-        }],
-    )?;
-    Ok(ApplyOut {
-        result: Ok(written),
-        embeds: vec![(Db::Index, doc)],
-        changed: true,
-    })
+        source,
+        &path,
+        &redacted,
+        (&req.idempotency_key, REVIEW_TYPE),
+    )
 }
 
 #[cfg(test)]
@@ -426,7 +380,7 @@ mod tests {
     use crate::read::search::{get_with, search_with};
     use crate::serve::browse;
     use crate::store::acl::Acl;
-    use crate::store::db::Writer;
+    use crate::store::db::{Writer, Written};
     use crate::store::filters::Filters;
     use crate::store::sqlite::open_reader;
     use crate::text::redact::{aws_key, github_token};
@@ -1081,5 +1035,31 @@ mod tests {
             user.contains("Done.") && user.contains("factword"),
             "{user}"
         );
+    }
+
+    #[test]
+    fn an_update_leaves_the_row_a_reindex_would_give() {
+        let tree = Tree::new();
+        write(&tree, req("s1", "k1"));
+        let file = path_of(&tree, "s1");
+        let text = fs::read_to_string(&file).unwrap();
+        let start = text.find("title:").unwrap();
+        let end = start + text[start..].find('\n').unwrap();
+        fs::write(
+            &file,
+            text.replace(&text[start..end], "title: The cart fix"),
+        )
+        .unwrap();
+        write(&tree, req("s1", "k2"));
+        ingest(&tree.config, &tree.writer).unwrap();
+        let conn = open_reader(&tree.config.index_db()).unwrap();
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM docs WHERE type = ?1",
+                [REVIEW_TYPE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "The cart fix");
     }
 }
