@@ -186,13 +186,14 @@ pub(crate) fn reviews(
     let (grant, grant_args) = access.sql();
     let mut args: Vec<String> = project.map(str::to_string).into_iter().collect();
     args.extend(grant_args);
+    // SQLite refuses a limit past `i64::MAX`, and `skip` comes from the URL
+    let limit = i64::try_from(skip.saturating_add(REVIEWS_PAGE + 1)).unwrap_or(i64::MAX);
     let sql =
         format!(
         "SELECT d.id, d.path, d.title, d.name, d.type, coalesce(d.created, d.updated) FROM docs d
          WHERE d.type = '{REVIEW_TYPE}' AND d.status IN ('active', 'stale'){}{grant}
-         ORDER BY coalesce(d.created, d.updated) DESC, d.id DESC LIMIT {}",
-        if project.is_some() { " AND d.project = ?" } else { "" },
-        skip.saturating_add(REVIEWS_PAGE + 1)
+         ORDER BY coalesce(d.created, d.updated) DESC, d.id DESC LIMIT {limit}",
+        if project.is_some() { " AND d.project = ?" } else { "" }
     );
     let mut rows = Vec::new();
     for (db, conn) in open_granted(config, access)? {

@@ -1172,4 +1172,13 @@ mod tests {
         let text = start(&tree, Some("s2"), &Access::all());
         assert!(text.contains("with session `s2`"), "{text}");
     }
+
+    #[test]
+    fn a_page_far_past_the_last_review_is_empty() {
+        let tree = Tree::new();
+        write(&tree, req("s1", "k1"));
+        let page = |skip| browse::reviews(&tree.config, &Access::all(), None, skip).unwrap();
+        assert_eq!(page(0).0.len(), 1);
+        assert_eq!(page(usize::MAX).0.len(), 0);
+    }
 }
