@@ -1,15 +1,15 @@
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
+use std::{fs, slice};
 
 use anyhow::{Context, Result};
 use rusqlite::{Transaction, params};
 
 use super::files::{
-    body_of, check_token, commit_files, commit_indexed, config, doc_id, ensure_trailing_nl,
-    ensure_writable, file_of, ledger_body, load_by_path, load_row, log_event, log_ledger,
-    log_redactions, other, parse_doc_id, pick, provenance, replace_body, replace_section, rewrite,
-    sha256_hex, vault_source, written_from,
+    Disk, body_of, caught_up, check_token, commit_files, commit_indexed, config, doc_id,
+    ensure_trailing_nl, ensure_writable, file_of, ledger_body, load_by_path, load_row, log_event,
+    log_ledger, log_redactions, other, parse_doc_id, pick, provenance, read_note, refuse_elsewhere,
+    replace_body, replace_section, rewrite, sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{Conflict, Edit, Forget, MemoryFile, Planned, Row, WriteDeny};
@@ -135,6 +135,28 @@ fn park(
     row: &Row,
     parked: &Parked<'_>,
 ) -> Result<ApplyOut> {
+    let (path, note) = conflict_note(config, row, parked);
+    let written = Written {
+        id: doc_id(db, row.id),
+        path,
+        rev: row.rev,
+        status: "conflict".into(),
+        scope: row.scope.clone(),
+        project: row.project.clone(),
+        superseded: Vec::new(),
+    };
+    store_key(&tx, parked.key, parked.kind, &written)?;
+    log_event(&tx, "conflict", &serde_json::to_string(&written)?)?;
+    commit_files(tx, None, &[note])?;
+    Ok(ApplyOut {
+        result: Ok(written),
+        embeds: Vec::new(),
+        changed: true,
+    })
+}
+
+/// The inbox note that holds a text the note at `row` did not take, with its path in the vault
+pub(super) fn conflict_note(config: &Config, row: &Row, parked: &Parked<'_>) -> (String, Planned) {
     let name = format!("conflict-{}.md", &sha256_hex(parked.key.as_bytes())[..16]);
     let yaml = frontmatter::yaml_scalar;
     let mut text = format!(
@@ -155,41 +177,21 @@ fn park(
         parked.why,
         ensure_trailing_nl(parked.body)
     );
-    let redacted = redact::redact(&text);
-    let written = Written {
-        id: doc_id(db, row.id),
-        path: format!("inbox/{name}"),
-        rev: row.rev,
-        status: "conflict".into(),
-        scope: row.scope.clone(),
-        project: row.project.clone(),
-        superseded: Vec::new(),
+    let planned = Planned {
+        path: config.vault.join("inbox").join(&name),
+        bytes: Some(redact::redact(&text).text.into_bytes()),
     };
-    store_key(&tx, parked.key, parked.kind, &written)?;
-    log_event(&tx, "conflict", &serde_json::to_string(&written)?)?;
-    commit_files(
-        tx,
-        None,
-        &[Planned {
-            path: config.vault.join("inbox").join(&name),
-            bytes: Some(redacted.text.into_bytes()),
-        }],
-    )?;
-    Ok(ApplyOut {
-        result: Ok(written),
-        embeds: Vec::new(),
-        changed: true,
-    })
+    (format!("inbox/{name}"), planned)
 }
 
 /// A write `park` keeps in the inbox, and why it could not land
-struct Parked<'a> {
-    key: &'a str,
-    kind: &'a str,
-    agent: &'a str,
-    session: &'a str,
-    why: String,
-    body: &'a str,
+pub(super) struct Parked<'a> {
+    pub(super) key: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) agent: &'a str,
+    pub(super) session: &'a str,
+    pub(super) why: String,
+    pub(super) body: &'a str,
 }
 
 /// The note `brain import claude-memory` and `brain save` make of one memory file
@@ -242,6 +244,21 @@ pub(super) fn memory_in(cx: &ApplyCx<'_>, req: &MemoryFile, access: &Access) -> 
     let source = vault_source(config)?;
     let path = format!("{}/{}", source.name, note.rel);
     ensure_writable(config, &path)?;
+    caught_up(cx, slice::from_ref(&path), |disk| {
+        land_memory(cx, req, access, &note, &path, disk)
+    })
+}
+
+fn land_memory(
+    cx: &ApplyCx<'_>,
+    req: &MemoryFile,
+    access: &Access,
+    note: &MemoryNote,
+    path: &str,
+    disk: Disk,
+) -> Result<ApplyOut> {
+    let config = config(cx)?;
+    let source = vault_source(config)?;
     let tx = cx.index.unchecked_transaction()?;
     if let Some(written) = cached(&tx, &req.idempotency_key, access, Grant::Write)? {
         return Ok(replay_out(written));
@@ -249,8 +266,10 @@ pub(super) fn memory_in(cx: &ApplyCx<'_>, req: &MemoryFile, access: &Access) -> 
 
     let redacted = redact::redact(&note.text);
     let bytes = redacted.text.as_bytes().to_vec();
-    let file = file_of(config, &path)?;
-    if let Some(row) = load_by_path(&tx, &path)? {
+    let file = file_of(config, path)?;
+    let existing = load_by_path(&tx, path)?;
+    refuse_elsewhere(existing.as_ref(), &file)?;
+    if let Some(row) = existing {
         if fs::read(&file).is_ok_and(|old| old == bytes) {
             let mut written = written_from(&row, Db::Index, row.rev, Vec::new());
             written.status = "unchanged".into();
@@ -262,7 +281,10 @@ pub(super) fn memory_in(cx: &ApplyCx<'_>, req: &MemoryFile, access: &Access) -> 
         // Without a rev, only a note whose source is still the import's was written by nobody else
         let stale = match req.rev {
             Some(rev) => rev != row.rev,
-            None => doc_source(&tx, row.id)?.as_deref() != Some(note.source.as_str()),
+            None => {
+                disk == Disk::Edited
+                    || doc_source(&tx, row.id)?.as_deref() != Some(note.source.as_str())
+            }
         };
         if stale {
             let why = match req.rev {
@@ -291,7 +313,7 @@ pub(super) fn memory_in(cx: &ApplyCx<'_>, req: &MemoryFile, access: &Access) -> 
         cx,
         tx,
         source,
-        &path,
+        path,
         &redacted,
         (&req.idempotency_key, "memory"),
     )
@@ -347,7 +369,7 @@ pub(super) fn forget_in(cx: &ApplyCx<'_>, req: &Forget, access: &Access) -> Resu
         return Err(Conflict { rev: row.rev }.into());
     }
     let file = file_of(config, &row.path)?;
-    let old = fs::read_to_string(&file).unwrap_or_default();
+    let old = read_note(&file)?.unwrap_or_default();
     let now = clock::now_utc();
     let source_ref = provenance(&req.agent, &req.session);
     let content = rewrite(

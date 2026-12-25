@@ -647,6 +647,34 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_weighs_and_keeps_a_hand_edit_the_index_has_not_seen() {
+        let tree = Tree::new();
+        tree.push(&archived(
+            CLAUDE,
+            "s1",
+            vec![summary("2026-11-10T10:00:00Z", "Run just sync under bash.")],
+        ));
+        let newer = "\n## summary at 2026-11-10T11:00:00Z\n\nSummary:\n1. Primary Request and Intent: A later state.\n";
+        let edited = format!("{}The owner added this.\n", tree.handoff().unwrap());
+        let moved = edited.replace("T10:00:00Z", "T12:00:00Z");
+        fs::write(tree.handoff_file(), &moved).unwrap();
+        tree.append(CLAUDE, "s1", newer);
+        assert_eq!(tree.handoff().unwrap(), moved);
+
+        // An edit that left `updated` alone loses to the summary, and the inbox keeps its text
+        fs::write(tree.handoff_file(), &edited).unwrap();
+        tree.append(CLAUDE, "s1", &newer.replace("T11:", "T13:"));
+        let text = tree.handoff().unwrap();
+        assert!(text.contains("A later state."), "{text}");
+        let copies: Vec<String> = fs::read_dir(tree.config.vault.join("inbox"))
+            .unwrap()
+            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert!(copies[0].contains("The owner added this."), "{copies:?}");
+    }
+
+    #[test]
     fn a_summary_from_the_future_or_from_before_its_session_writes_nothing() {
         let tree = Tree::new();
         tree.push(&archived(

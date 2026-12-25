@@ -426,17 +426,24 @@ impl Apply for VaultJob {
             return failed(anyhow::anyhow!("task job ran twice"));
         };
         let target = (self.path.as_str(), self.todo.as_deref());
-        match vault_change(cx, target, &self.access, self.key.as_ref(), change) {
-            Ok((written, content, embeds)) => {
-                let _ = reply.send(content);
-                ApplyOut {
-                    changed: !embeds.is_empty(),
-                    result: Ok(written),
-                    embeds,
-                }
-            }
-            Err(err) => failed(err),
-        }
+        // A file with no row stays out, since `create_todo` refuses it until the watcher indexed it
+        let mut known = vec![self.path.clone()];
+        known.retain(|path| {
+            [cx.index, cx.personal]
+                .iter()
+                .any(|conn| write::path_taken(conn, path).unwrap_or(false))
+        });
+        let out = write::caught_up(cx, &known, |_| {
+            let (written, content, embeds) =
+                vault_change(cx, target, &self.access, self.key.as_ref(), change)?;
+            let _ = reply.send(content);
+            Ok(ApplyOut {
+                changed: !embeds.is_empty(),
+                result: Ok(written),
+                embeds,
+            })
+        });
+        write::finish(out)
     }
 }
 

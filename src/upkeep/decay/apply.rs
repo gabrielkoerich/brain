@@ -110,14 +110,18 @@ pub(super) fn apply_moves(
     Ok(applied)
 }
 
-/// The row and the file are the ones the plan read
+/// The row and the file are the ones the plan read, and the row was made from that file. A prune would
+/// delete a hand edit the index has not seen, and any other move would hide it from the next ingest
 fn as_planned(conn: &Connection, fact: &Fact, file: &Path) -> Result<bool> {
-    let rev: Option<i64> = conn
-        .query_row("SELECT rev FROM docs WHERE id = ?1", [fact.doc_id], |row| {
-            row.get(0)
-        })
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT rev, hash FROM docs WHERE id = ?1",
+            [fact.doc_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()?;
-    Ok(rev == Some(fact.rev) && fs::read_to_string(file).is_ok_and(|raw| raw == fact.raw))
+    Ok(row == Some((fact.rev, sha256_hex(fact.raw.as_bytes())))
+        && fs::read_to_string(file).is_ok_and(|raw| raw == fact.raw))
 }
 
 fn retarget(tx: &Transaction<'_>, from: &str, to: &str) -> Result<()> {
@@ -272,6 +276,10 @@ fn restore_git(cx: &ApplyCx<'_>, config: &Config, id: &str, path: &str) -> Resul
     let bytes = content.into_bytes();
     let hash = sha256_hex(&bytes);
     let file = vault_file(config, path).with_context(|| format!("{path} is not in the vault"))?;
+    if file.try_exists()? {
+        bail!("{path} holds another note now, move it first");
+    }
+
     let scope = parsed.scope.clone().unwrap_or_else(|| "global".into());
     let db = match scope.as_str() {
         "personal" | "finance" => Db::Personal,

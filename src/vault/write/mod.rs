@@ -1,6 +1,8 @@
 mod edit;
 mod entries;
 mod files;
+#[cfg(test)]
+mod hand_edits;
 mod handoff;
 mod keys;
 mod remember;
@@ -21,9 +23,10 @@ use self::entries::{approve_in, entries_in};
 #[cfg(test)]
 pub(crate) use self::files::{CRASH_AFTER_RENAME, CRASH_BEFORE_RENAME};
 pub(crate) use self::files::{
-    NewRow, NoteText, body_of, commit_files, doc_id, ensure_trailing_nl, ensure_writable, file_of,
-    insert_doc, join_doc, log_event, log_ledger, parse_doc_id, render_note, replace_body, restore,
-    rewrite, sha256_hex, vault_source, write_files, yaml_quote,
+    NewRow, NoteText, body_of, caught_up, caught_up_doc, commit_files, doc_id, ensure_trailing_nl,
+    ensure_writable, file_of, insert_doc, join_doc, log_event, log_ledger, parse_doc_id,
+    path_taken, render_note, replace_body, restore, rewrite, sha256_hex, vault_source, write_files,
+    yaml_quote,
 };
 use self::handoff::handoff_in;
 pub(crate) use self::handoff::{nothing_written, summary_handoff};
@@ -311,13 +314,17 @@ impl Apply for EntriesJob {
 
 impl Apply for EditJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
-        finish(edit_in(cx, &self.req, &self.access))
+        finish(caught_up_doc(cx, &self.req.id, || {
+            edit_in(cx, &self.req, &self.access)
+        }))
     }
 }
 
 impl Apply for ForgetJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
-        finish(forget_in(cx, &self.req, &self.access))
+        finish(caught_up_doc(cx, &self.req.id, || {
+            forget_in(cx, &self.req, &self.access)
+        }))
     }
 }
 
@@ -335,7 +342,9 @@ impl Apply for ReviewJob {
 
 impl Apply for ApproveJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
-        finish(approve_in(cx, &self.req, &self.access))
+        finish(caught_up_doc(cx, &self.req.id, || {
+            approve_in(cx, &self.req, &self.access)
+        }))
     }
 }
 

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::result;
 
 use anyhow::{Result, bail};
@@ -5,10 +6,11 @@ use rusqlite::{Transaction, params};
 
 use super::entries::upsert_proposal;
 use super::files::{
-    NewRow, NoteText, archive_row, check_token, commit_files, config, db_for, doc_id,
-    ensure_writable, file_of, insert_doc, ledger_body, log_event, log_ledger, log_redactions,
-    note_rel, other, parse_scope, path_taken, pick, provenance, push_archive_and_delete,
-    render_note, replace_body, sha256_hex, vacant_path, vault_source,
+    NewRow, NoteText, ahead, archive_row, body_of, caught_up, check_token, commit_files, config,
+    db_for, doc_id, ensure_writable, file_of, insert_doc, ledger_body, log_event, log_ledger,
+    log_redactions, note_rel, other, parse_scope, path_taken, pick, provenance,
+    push_archive_and_delete, read_note, render_note, replace_body, sha256_hex, vacant_path,
+    vault_source,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{Active, AppendEntries, Planned, Remember, WriteDeny, append_entries, finish};
@@ -132,11 +134,22 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
         .into_iter()
         .filter(|row| ensure_writable(config, &row.path).is_ok())
         .collect();
+    let changed: Vec<String> = matches.iter().map(|row| row.path.clone()).collect();
+    for path in &changed {
+        if ahead(cx, config, path)? {
+            // A hand edit can make a match an always-rule or another note, so match again on what the files say
+            drop(tx);
+            return caught_up(cx, &changed, |_| remember_in(cx, job));
+        }
+    }
+
     let blocked = matches.iter().any(|row| row.always);
     let propose = req.propose_always || blocked;
     let mut planned = Vec::new();
     let mut superseded = Vec::new();
     let mut supersede_names = Vec::new();
+    let leaves = !blocked && matches.iter().any(|row| row.path == canonical);
+    let held = !leaves && holds_other_text(&file_of(config, &canonical)?, &req.body)?;
     let path = if !matches.is_empty() && !blocked {
         for row in &matches {
             let archived = archive_row(&tx, config, row, &now)?;
@@ -151,13 +164,13 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
             )?;
         }
         // A note superseded by similarity keeps its own name, so the new path may still be taken
-        if path_taken(&tx, &canonical)? {
-            vacant_path(&tx, &canonical)?
+        if held || path_taken(&tx, &canonical)? {
+            vacant_path(&tx, config, &canonical)?
         } else {
             canonical
         }
-    } else if path_taken(&tx, &canonical)? {
-        vacant_path(&tx, &canonical)?
+    } else if held || path_taken(&tx, &canonical)? {
+        vacant_path(&tx, config, &canonical)?
     } else {
         canonical
     };
@@ -241,6 +254,12 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
         embeds,
         changed: true,
     })
+}
+
+/// A file with another body than `body`. A replay after a crash finds its own file, which is not another
+fn holds_other_text(file: &Path, body: &str) -> Result<bool> {
+    let body = redact::redact(body).text;
+    Ok(read_note(file)?.is_some_and(|old| body_of(&old).trim() != body.trim()))
 }
 
 fn find_active(

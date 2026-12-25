@@ -1,13 +1,13 @@
-use std::fs;
+use std::{fs, slice};
 
 use anyhow::{Context, Result};
 use rusqlite::{Transaction, params};
 
 use super::files::{
-    NewRow, NoteText, body_of, check_token, commit_files, config, db_for, doc_id,
+    NewRow, NoteText, body_of, caught_up, check_token, commit_files, config, db_for, doc_id,
     ensure_trailing_nl, ensure_writable, file_of, insert_doc, load_by_path, load_row, log_event,
-    log_redactions, other, parse_doc_id, parse_scope, pick, provenance, render_note, replace_body,
-    rewrite, sha256_hex, vault_source, written_from,
+    log_redactions, other, parse_doc_id, parse_scope, pick, provenance, read_note,
+    refuse_elsewhere, render_note, replace_body, rewrite, sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{AppendEntries, Approve, Planned, WriteDeny};
@@ -50,6 +50,19 @@ pub(super) fn entries_in(
     let source = vault_source(config)?;
     let path = format!("{}/{rel}", source.name);
     ensure_writable(config, &path)?;
+    caught_up(cx, slice::from_ref(&path), |_| {
+        append_to(cx, req, access, scope, &path)
+    })
+}
+
+fn append_to(
+    cx: &ApplyCx<'_>,
+    req: &AppendEntries,
+    access: &Access,
+    scope: &str,
+    path: &str,
+) -> Result<ApplyOut> {
+    let config = config(cx)?;
     let db = db_for(scope);
     let tx = pick(cx, db).unchecked_transaction()?;
     if let Some(written) = cached(&tx, &req.idempotency_key, access, Grant::Write)? {
@@ -58,8 +71,9 @@ pub(super) fn entries_in(
 
     let now = clock::now_utc();
     let date = now.get(..10).unwrap_or(&now).to_string();
-    let existing = load_by_path(&tx, &path)?;
-    let file = file_of(config, &path)?;
+    let existing = load_by_path(&tx, path)?;
+    let file = file_of(config, path)?;
+    refuse_elsewhere(existing.as_ref(), &file)?;
     let mut body = match &existing {
         Some(_) => {
             body_of(&fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?)
@@ -161,7 +175,7 @@ pub(super) fn entries_in(
         insert_doc(
             &tx,
             &NewRow {
-                path: &path,
+                path,
                 hash: &hash,
                 rev,
                 title: &title,
@@ -181,7 +195,7 @@ pub(super) fn entries_in(
     replace_body(&tx, other(cx, db), db, id, &bytes)?;
     let written = Written {
         id: doc_id(db, id),
-        path,
+        path: path.to_string(),
         rev,
         status: "active".into(),
         scope: scope.to_string(),
@@ -271,7 +285,7 @@ pub(super) fn approve_in(cx: &ApplyCx<'_>, req: &Approve, access: &Access) -> Re
         return Err(WriteDeny("always-rule").into());
     }
     let file = file_of(config, &row.path)?;
-    let old = fs::read_to_string(&file).unwrap_or_default();
+    let old = read_note(&file)?.unwrap_or_default();
     let now = clock::now_utc();
     let source_ref = provenance(&req.agent, &req.session);
     let content = rewrite(

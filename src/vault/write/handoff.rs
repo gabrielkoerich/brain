@@ -1,18 +1,25 @@
+use std::fmt::Write as _;
+use std::slice;
+
 use anyhow::Result;
 use rusqlite::{Transaction, params};
 
+use super::edit::{Parked, conflict_note};
 use super::files::{
-    NewRow, NoteText, check_token, commit_files, config, doc_id, ensure_writable, file_of,
-    insert_doc, load_by_path, log_event, log_redactions, provenance, render_note, replace_body,
-    sha256_hex, vault_source, written_from,
+    Disk, NewRow, NoteText, body_of, caught_up, check_token, commit_files, config, doc_id,
+    ensure_trailing_nl, ensure_writable, file_of, insert_doc, load_by_path, log_event,
+    log_redactions, provenance, read_note, refuse_elsewhere, render_note, replace_body, sha256_hex,
+    vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{Handoff, HandoffBy, Planned, Row};
 use crate::clock::stamp_secs;
+use crate::config::Config;
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, Written};
 use crate::store::errors::{BadQuery, check_slug};
 use crate::store::sqlite::Db;
+use crate::text::frontmatter::split_raw;
 use crate::{clock, text::redact};
 
 pub(super) fn handoff_in(
@@ -35,6 +42,20 @@ pub(super) fn handoff_in(
     let source = vault_source(config)?;
     let path = format!("{}/projects/{}/handoff.md", source.name, req.project);
     ensure_writable(config, &path)?;
+    caught_up(cx, slice::from_ref(&path), |disk| {
+        replace_handoff(cx, req, access, by, &path, disk)
+    })
+}
+
+fn replace_handoff(
+    cx: &ApplyCx<'_>,
+    req: &Handoff,
+    access: &Access,
+    by: &HandoffBy,
+    path: &str,
+    disk: Disk,
+) -> Result<ApplyOut> {
+    let config = config(cx)?;
     let tx = cx.index.unchecked_transaction()?;
     if let Some(written) = cached(&tx, &req.idempotency_key, access, Grant::Write)? {
         return Ok(replay_out(written));
@@ -46,7 +67,9 @@ pub(super) fn handoff_in(
             (clock::now_utc(), provenance(&req.agent, &req.session))
         }
     };
-    let existing = load_by_path(&tx, &path)?;
+    let existing = load_by_path(&tx, path)?;
+    let file = file_of(config, path)?;
+    refuse_elsewhere(existing.as_ref(), &file)?;
     let kept = match (by, &existing) {
         (HandoffBy::Distiller { started }, Some(row)) => {
             agent_handoff_wins(&tx, row.id, &req.agent, &req.session, started.as_deref())?
@@ -64,7 +87,7 @@ pub(super) fn handoff_in(
         });
     }
     if let (HandoffBy::Summary { at, .. }, None) = (by, &existing)
-        && !after_removal(&tx, &path, *at)?
+        && !after_removal(&tx, path, *at)?
     {
         return Ok(nothing_written());
     }
@@ -106,7 +129,7 @@ pub(super) fn handoff_in(
         let id = insert_doc(
             &tx,
             &NewRow {
-                path: &path,
+                path,
                 hash: &hash,
                 rev,
                 title: "Handoff",
@@ -127,7 +150,7 @@ pub(super) fn handoff_in(
     };
     let written = Written {
         id: doc_id(Db::Index, id),
-        path,
+        path: path.to_string(),
         rev,
         status: "active".into(),
         scope: "project".into(),
@@ -137,20 +160,58 @@ pub(super) fn handoff_in(
     store_key(&tx, &req.idempotency_key, "handoff", &written)?;
     log_redactions(&tx, &written.path, &redacted)?;
     log_event(&tx, "handoff", &serde_json::to_string(&written)?)?;
-    let file = file_of(config, &written.path)?;
-    commit_files(
-        tx,
-        None,
-        &[Planned {
-            path: file,
-            bytes: Some(bytes),
-        }],
-    )?;
+    let mut planned = Vec::new();
+    if disk == Disk::Edited
+        && let Some(row) = &existing
+    {
+        let old = read_note(&file)?.unwrap_or_default();
+        // A replay after a crash finds the handoff it wrote itself, which loses nothing
+        if body_of(&old) != body_of(&redacted.text) {
+            let (path, copy) = kept_copy(config, row, req, &old);
+            let payload = serde_json::json!({ "path": path, "target": row.path });
+            log_event(&tx, "conflict", &payload.to_string())?;
+            planned.push(copy);
+        }
+    }
+    planned.push(Planned {
+        path: file,
+        bytes: Some(bytes),
+    });
+    commit_files(tx, None, &planned)?;
     Ok(ApplyOut {
         result: Ok(written),
         embeds: vec![(Db::Index, id)],
         changed: true,
     })
+}
+
+/// The inbox note that keeps a handoff edited by hand which `req` replaces. Its name holds the hash of
+/// the old text, so a retry writes the same note and another edit never replaces it
+fn kept_copy(config: &Config, row: &Row, req: &Handoff, old: &str) -> (String, Planned) {
+    let (yaml, body) = split_raw(old).unwrap_or(("", old));
+    let mut text = ensure_trailing_nl(body);
+    if !yaml.is_empty() {
+        let _ = write!(
+            text,
+            "\nIts frontmatter was:\n\n```yaml\n{}```\n",
+            ensure_trailing_nl(yaml)
+        );
+    }
+    conflict_note(
+        config,
+        row,
+        &Parked {
+            key: &format!("{}:{}", req.idempotency_key, sha256_hex(old.as_bytes())),
+            kind: "handoff",
+            agent: &req.agent,
+            session: &req.session,
+            why: format!(
+                "[[{}]] was edited by hand, and a new handoff replaced it before the index saw the edit. This is the text it held.",
+                row.path
+            ),
+            body: &text,
+        },
+    )
 }
 
 /// An agent wrote this handoff in the session, or after it started. An MCP call often names no

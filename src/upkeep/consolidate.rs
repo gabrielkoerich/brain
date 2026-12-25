@@ -1272,17 +1272,20 @@ fn commit(cx: &ApplyCx<'_>, config: &Config, groups: &[Vec<Note>]) -> Result<Com
     Ok((embeds, skipped))
 }
 
-/// A note with a row still has the plan's rev and file, and a new note's path is still free
+/// A note with a row still has the plan's rev and file, and the row was made from that file. A new
+/// note's path is still free
 fn as_planned(conn: &Connection, config: &Config, note: &Note) -> Result<bool> {
     let file = file_of(config, &note.path)?;
     let Some(id) = note.doc_id else {
         return Ok(!file.exists());
     };
-    let rev: Option<i64> = conn
-        .query_row("SELECT rev FROM docs WHERE id = ?1", [id], |row| row.get(0))
+    let row: Option<(i64, String)> = conn
+        .query_row("SELECT rev, hash FROM docs WHERE id = ?1", [id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()?;
     let seen = fs::read(&file).is_ok_and(|bytes| sha256_hex(&bytes) == note.seen);
-    Ok(rev == Some(note.rev) && seen)
+    Ok(row.is_some_and(|(rev, hash)| rev == note.rev && hash == note.seen) && seen)
 }
 
 fn pick_tx<'a>(
@@ -1783,6 +1786,26 @@ mod tests {
         put(&tree, "inbox/consolidate-2026-10-29.md", earlier);
         run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
         assert_eq!(read(&tree, "inbox/consolidate-2026-10-29.md"), earlier);
+    }
+
+    #[test]
+    fn a_note_with_an_unindexed_hand_edit_waits_for_the_next_run() {
+        let tree = tree();
+        let body = "Use trash and never rm to delete files.";
+        for project in ["shop", "webapp"] {
+            let rel = format!("projects/{project}/memory/use-trash.md");
+            put(&tree, &rel, &rule("use-trash", project, "2026-09-01", body));
+        }
+        ingest(&tree.config, &tree.writer).unwrap();
+        let edited = rule("use-trash", "shop", "2026-09-01", body)
+            .replace("scope: project", "scope: personal");
+        put(&tree, "projects/shop/memory/use-trash.md", &edited);
+
+        let report = run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
+        let skipped = report.changes.iter().filter(|c| c.kind == "skip").count();
+        assert_eq!(skipped, 3, "{report:?}");
+        assert_eq!(read(&tree, "projects/shop/memory/use-trash.md"), edited);
+        assert!(!tree.vault.join("global/use-trash.md").exists());
     }
 
     #[test]

@@ -1,0 +1,658 @@
+//! Every vault writer against a file that changed on disk before the index saw it
+
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+use std::{fs, thread};
+
+use anyhow::Result;
+use rusqlite::Connection;
+
+use super::files::file_of;
+use super::tests::{Tree, VECTOR_MODEL, edit_req, remember_req, statuses};
+use super::{
+    AppendEntries, Approve, Conflict, Edit, Forget, Handoff, HandoffBy, HandoffJob, MemoryFile,
+    Written, append_entries, approve, edit, forget, handoff, memory, remember, sha256_hex,
+};
+use crate::store::acl::{Access, AclDeny};
+use crate::store::db::{Apply, ApplyCx, ApplyOut};
+use crate::store::index::tests::prepared;
+use crate::store::sqlite::open_reader;
+use crate::text::entries::Candidate;
+use crate::upkeep::ingest::ingest;
+use crate::vault::task;
+
+const HANDOFF: &str = "vault/projects/shop/handoff.md";
+
+impl Tree {
+    fn file(&self, path: &str) -> PathBuf {
+        file_of(&self.config, path).unwrap()
+    }
+
+    fn text(&self, path: &str) -> String {
+        fs::read_to_string(self.file(path)).unwrap()
+    }
+
+    /// Writes a file as the owner's editor does, with no ingest after it
+    fn put(&self, path: &str, text: impl AsRef<[u8]>) {
+        let file = self.file(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    fn replace(&self, path: &str, from: &str, to: &str) -> String {
+        let text = self.text(path);
+        assert!(text.contains(from), "{text}");
+        let text = text.replace(from, to);
+        self.put(path, &text);
+        text
+    }
+
+    /// The rev, hash and scope of a path in each database that holds it
+    fn rows(&self, path: &str) -> Vec<(i64, String, String)> {
+        [self.config.index_db(), self.config.personal_db()]
+            .iter()
+            .filter_map(|db| {
+                open_reader(db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT rev, hash, scope FROM docs WHERE path = ?1",
+                        [path],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .ok()
+            })
+            .collect()
+    }
+
+    /// The one row of the path was made from the file as it is on disk
+    fn assert_indexed(&self, path: &str) {
+        let hash = sha256_hex(&fs::read(self.file(path)).unwrap());
+        let rows = self.rows(path);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1, hash, "{rows:?}");
+    }
+
+    fn finds(&self, word: &str) -> bool {
+        open_reader(&self.config.index_db())
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM chunks WHERE instr(text, ?1) > 0",
+                [word],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn inbox(&self) -> Vec<String> {
+        let Ok(files) = fs::read_dir(self.config.vault.join("inbox")) else {
+            return Vec::new();
+        };
+        files
+            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect()
+    }
+
+    fn note(&self, name: &str) -> Written {
+        remember(
+            &self.writer,
+            &Access::all(),
+            remember_req(name, "## Note\n\nold\n\n## Rest\n\nstays\n", name),
+        )
+        .unwrap()
+    }
+
+    fn hand_off(&self, body: &str, key: &str) -> Result<Written> {
+        handoff(&self.writer, &Access::all(), handoff_req(body, key))
+    }
+}
+
+fn handoff_req(body: &str, key: &str) -> Handoff {
+    Handoff {
+        project: "shop".into(),
+        body: body.into(),
+        agent: "claude".into(),
+        session: "sess-1".into(),
+        idempotency_key: key.into(),
+    }
+}
+
+fn forget_req(id: &str, rev: i64, key: &str) -> Forget {
+    Forget {
+        id: id.into(),
+        rev,
+        reason: "gone".into(),
+        agent: "claude".into(),
+        session: "sess-1".into(),
+        idempotency_key: key.into(),
+    }
+}
+
+fn conflict_rev(result: Result<Written>) -> i64 {
+    let err = result.unwrap_err();
+    err.downcast_ref::<Conflict>()
+        .unwrap_or_else(|| panic!("{err:#}"))
+        .rev
+}
+
+#[test]
+fn an_edit_over_an_unindexed_hand_edit_conflicts_and_lands_on_the_new_rev() {
+    let tree = Tree::new();
+    for force in [false, true] {
+        let name = if force { "whole" } else { "section" };
+        let note = tree.note(name);
+        let edited = tree.replace(&note.path, "old", "old\n\nThe owner wrote kiwiword");
+        let req = |rev, key: &str| Edit {
+            force,
+            ..edit_req(
+                &note.id,
+                rev,
+                "Note",
+                "the agent's text",
+                &format!("{name}-{key}"),
+            )
+        };
+
+        let rev = conflict_rev(edit(&tree.writer, &Access::all(), req(note.rev, "a")));
+        assert_eq!(rev, note.rev + 1);
+        assert_eq!(tree.text(&note.path), edited);
+        tree.assert_indexed(&note.path);
+        assert!(tree.finds("kiwiword"));
+
+        // The conflict committed the rev it names, so the retry an agent makes with it lands
+        let landed = edit(&tree.writer, &Access::all(), req(rev, "b")).unwrap();
+        assert_eq!(landed.rev, rev + 1);
+        assert!(tree.text(&note.path).contains("the agent's text"));
+    }
+}
+
+#[test]
+fn a_spooled_edit_over_an_unindexed_hand_edit_waits_in_the_inbox_and_replays_once() {
+    let tree = Tree::new();
+    let note = tree.note("spooled");
+    let edited = tree.replace(&note.path, "old", "The owner wrote this");
+    let req = Edit {
+        spooled: true,
+        ..edit_req(&note.id, note.rev, "Note", "late words", "late")
+    };
+    let parked = edit(&tree.writer, &Access::all(), req.clone()).unwrap();
+    assert_eq!((parked.status.as_str(), parked.rev), ("conflict", 2));
+    assert_eq!(tree.text(&note.path), edited);
+
+    tree.replace(&note.path, "The owner wrote this", "And once more");
+    assert_eq!(edit(&tree.writer, &Access::all(), req).unwrap(), parked);
+    assert_eq!(tree.inbox().len(), 1);
+    assert!(tree.text(&note.path).contains("And once more"));
+}
+
+#[test]
+fn a_conflict_still_embeds_the_hand_edit_it_indexed() {
+    let tree = Tree::with_embedder();
+    let note = tree.note("embedded");
+    let missing = || -> i64 {
+        open_reader(&tree.config.index_db())
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE id NOT IN (SELECT chunk_id FROM vectors WHERE model = ?1)",
+                [VECTOR_MODEL],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let wait = || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while missing() > 0 {
+            assert!(Instant::now() < deadline, "a chunk has no vector");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait();
+    tree.replace(&note.path, "old", "The owner wrote this");
+    conflict_rev(edit(
+        &tree.writer,
+        &Access::all(),
+        edit_req(&note.id, note.rev, "Note", "new", "e1"),
+    ));
+    wait();
+}
+
+#[test]
+fn a_forget_over_an_unindexed_hand_edit_conflicts() {
+    let tree = Tree::new();
+    let note = tree.note("forgotten");
+    let edited = tree.replace(&note.path, "old", "The owner still needs this");
+    let rev = conflict_rev(forget(
+        &tree.writer,
+        &Access::all(),
+        forget_req(&note.id, note.rev, "f1"),
+    ));
+    assert_eq!(tree.text(&note.path), edited);
+    let gone = forget(
+        &tree.writer,
+        &Access::all(),
+        forget_req(&note.id, rev, "f2"),
+    )
+    .unwrap();
+    assert_eq!(gone.status, "superseded");
+}
+
+#[test]
+fn a_file_that_is_not_text_is_never_replaced_by_an_empty_note() {
+    let tree = Tree::new();
+    let bytes = b"---\nname: raw\n---\n\nThe owner wrote caf\xe9\n";
+    let note = tree.note("raw");
+    tree.put(&note.path, bytes);
+    forget(
+        &tree.writer,
+        &Access::all(),
+        forget_req(&note.id, note.rev, "f1"),
+    )
+    .unwrap_err();
+    let other = tree.note("raw-rule");
+    tree.put(&other.path, bytes);
+    approve(
+        &tree.writer,
+        &Access::all(),
+        Approve {
+            id: other.id,
+            agent: "owner".into(),
+            session: "o".into(),
+            idempotency_key: String::new(),
+        },
+    )
+    .unwrap_err();
+    tree.put(HANDOFF, bytes);
+    tree.hand_off("new state\n", "h1").unwrap_err();
+    for path in [&note.path, &other.path, HANDOFF] {
+        assert_eq!(fs::read(tree.file(path)).unwrap(), bytes, "{path}");
+    }
+}
+
+#[test]
+fn a_handoff_keeps_an_unindexed_hand_edit_in_the_inbox() {
+    let tree = Tree::new();
+    tree.hand_off("first state\n", "h1").unwrap();
+    tree.replace(HANDOFF, "status: active", "status: active\npinned: true");
+    tree.replace(HANDOFF, "first state", "first state\n\nCall the kiwi shop");
+
+    let second = tree.hand_off("second state\n", "h2").unwrap();
+    assert_eq!((second.status.as_str(), second.rev), ("active", 3));
+    tree.assert_indexed(HANDOFF);
+    let text = tree.text(HANDOFF);
+    assert!(
+        text.contains("second state") && !text.contains("kiwi"),
+        "{text}"
+    );
+    let [copy] = tree.inbox().try_into().unwrap();
+    for want in [
+        "first state\n\nCall the kiwi shop\n",
+        "pinned: true\n",
+        "scope: project\nproject: shop\n",
+        "conflict_target: vault/projects/shop/handoff.md\n",
+    ] {
+        assert!(copy.contains(want), "{want}: {copy}");
+    }
+
+    // A replay from the spool writes nothing, and a second edit gets its own copy
+    assert_eq!(tree.hand_off("second state\n", "h2").unwrap(), second);
+    assert_eq!(tree.inbox().len(), 1);
+    tree.replace(HANDOFF, "second state", "Another line");
+    tree.hand_off("third state\n", "h3").unwrap();
+    assert_eq!(tree.inbox().len(), 2);
+}
+
+#[test]
+fn a_handoff_keeps_a_file_the_owner_made_before_the_first_one() {
+    let tree = Tree::new();
+    tree.put(HANDOFF, "The owner planned the kiwi release\n");
+    tree.hand_off("first state\n", "h1").unwrap();
+    assert!(tree.text(HANDOFF).contains("first state"));
+    tree.assert_indexed(HANDOFF);
+    let [copy] = tree.inbox().try_into().unwrap();
+    assert!(
+        copy.contains("The owner planned the kiwi release"),
+        "{copy}"
+    );
+}
+
+#[test]
+fn a_write_never_replaces_a_note_the_owner_moved_to_another_scope() {
+    let tree = Tree::new();
+    let entries = "vault/projects/shop/learnings/deploy/entries.md";
+    let memory_path = "vault/projects/shop/memory/fact.md";
+    for indexed in [false, true] {
+        let text = format!("---\nscope: personal\n---\n\nprivate {indexed}\n");
+        for path in [HANDOFF, entries, memory_path] {
+            tree.put(path, &text);
+        }
+        if indexed {
+            ingest(&tree.config, &tree.writer).unwrap();
+        }
+        let key = |kind: &str| format!("{kind}-{indexed}");
+        for result in [
+            tree.hand_off("state\n", &key("h")),
+            append(&tree, "a learning", &key("e")),
+            land(&tree, "a fact\n", None, &key("m")),
+        ] {
+            assert!(result.unwrap_err().is::<AclDeny>());
+        }
+        for path in [HANDOFF, entries, memory_path] {
+            assert_eq!(tree.text(path), text, "{path}");
+            tree.assert_indexed(path);
+        }
+    }
+}
+
+#[test]
+fn brains_own_writes_and_an_indexed_file_never_look_like_a_hand_edit() {
+    let tree = Tree::new();
+    for n in 1..=3 {
+        let written = tree
+            .hand_off(&format!("state {n}\n"), &format!("h{n}"))
+            .unwrap();
+        assert_eq!(written.rev, n);
+    }
+    let note = tree.note("own");
+    let mut rev = note.rev;
+    for n in 0..3 {
+        let req = edit_req(
+            &note.id,
+            rev,
+            "Note",
+            &format!("text {n}"),
+            &format!("e{n}"),
+        );
+        rev = edit(&tree.writer, &Access::all(), req).unwrap().rev;
+    }
+    assert_eq!(rev, note.rev + 3);
+
+    // Windows line endings and a missing last line break are bytes like any other
+    let path = "vault/global/windows.md";
+    tree.put(
+        path,
+        "---\r\nname: windows\r\n---\r\n\r\n## Note\r\n\r\nold",
+    );
+    ingest(&tree.config, &tree.writer).unwrap();
+    let id: i64 = open_reader(&tree.config.index_db())
+        .unwrap()
+        .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let req = edit_req(&format!("index:{id}"), 1, "Note", "new", "win");
+    assert_eq!(edit(&tree.writer, &Access::all(), req).unwrap().rev, 2);
+
+    // With its file gone a handoff has nothing to keep
+    fs::remove_file(tree.file(HANDOFF)).unwrap();
+    assert_eq!(tree.hand_off("state 4\n", "h4").unwrap().rev, 4);
+    assert_eq!(tree.inbox(), Vec::<String>::new());
+}
+
+#[test]
+fn a_replay_after_a_crash_between_the_file_and_the_index_keeps_no_copy() {
+    let tree = Tree::new();
+    tree.hand_off("first state\n", "h1").unwrap();
+    remember(
+        &tree.writer,
+        &Access::all(),
+        remember_req("fact", "a fact\n", "r1"),
+    )
+    .unwrap();
+    // The files are renamed and the transaction that held the rows and the keys is lost
+    Connection::open(tree.config.index_db())
+        .unwrap()
+        .execute_batch(
+            "UPDATE docs SET hash = 'before' WHERE name = 'handoff';
+             DELETE FROM docs WHERE name = 'fact';
+             DELETE FROM idempotency;",
+        )
+        .unwrap();
+    tree.hand_off("first state\n", "h1").unwrap();
+    assert_eq!(tree.inbox(), Vec::<String>::new());
+    let again = remember(
+        &tree.writer,
+        &Access::all(),
+        remember_req("fact", "a fact\n", "r1"),
+    )
+    .unwrap();
+    assert_eq!(again.path, "vault/projects/shop/memory/fact.md");
+
+    // A replay with a lost key keeps each text the owner wrote since, never one copy over another
+    for (n, text) in ["one edit", "another edit"].into_iter().enumerate() {
+        tree.replace(HANDOFF, "first state", text);
+        Connection::open(tree.config.index_db())
+            .unwrap()
+            .execute("DELETE FROM idempotency", [])
+            .unwrap();
+        tree.hand_off("first state\n", "h1").unwrap();
+        assert_eq!(tree.inbox().len(), n + 1);
+    }
+}
+
+fn append(tree: &Tree, text: &str, key: &str) -> Result<Written> {
+    append_entries(
+        &tree.writer,
+        &Access::all(),
+        AppendEntries {
+            scope: "project".into(),
+            project: Some("shop".into()),
+            topic: "deploy".into(),
+            candidates: vec![Candidate {
+                scope: "project".into(),
+                project: Some("shop".into()),
+                topic: "deploy".into(),
+                text: text.into(),
+                sessions: vec!["sess-1".into()],
+            }],
+            agent: "claude".into(),
+            session: "sess-1".into(),
+            idempotency_key: key.into(),
+        },
+    )
+}
+
+#[test]
+fn a_learning_is_added_to_entries_the_owner_started_by_hand() {
+    let tree = Tree::new();
+    let path = "vault/projects/shop/learnings/deploy/entries.md";
+    tree.put(path, "# deploy entries\n\nThe owner wrote kiwiword\n");
+    append(&tree, "Deploys fail when the vault is locked", "a1").unwrap();
+    let text = tree.text(path);
+    assert!(text.contains("The owner wrote kiwiword"), "{text}");
+    assert!(text.contains("Deploys fail when"), "{text}");
+    tree.assert_indexed(path);
+}
+
+fn land(tree: &Tree, text: &str, rev: Option<i64>, key: &str) -> Result<Written> {
+    memory(
+        &tree.writer,
+        &Access::all(),
+        MemoryFile {
+            project: "shop".into(),
+            dir: "-src-shop".into(),
+            name: "fact.md".into(),
+            text: text.into(),
+            rev,
+            idempotency_key: key.into(),
+        },
+    )
+}
+
+#[test]
+fn a_changed_memory_file_waits_in_the_inbox_beside_an_unindexed_hand_edit() {
+    for known in [true, false] {
+        let tree = Tree::new();
+        let first = land(&tree, "a fact\n", None, "m1").unwrap();
+        let edited = tree.replace(&first.path, "a fact", "The owner's fact");
+        let parked = land(&tree, "a newer fact\n", known.then_some(first.rev), "m2").unwrap();
+        assert_eq!(parked.status, "conflict", "{known}");
+        assert_eq!(tree.text(&first.path), edited);
+    }
+}
+
+#[test]
+fn remember_never_replaces_a_file_the_index_has_not_seen() {
+    let tree = Tree::new();
+    let path = "vault/projects/shop/memory/fact.md";
+    let own = "---\nname: other\n---\n\nThe owner wrote this\n";
+    tree.put(path, own);
+    tree.put(
+        "vault/projects/shop/memory/fact--proposal.md",
+        "The owner's second\n",
+    );
+    let written = remember(
+        &tree.writer,
+        &Access::all(),
+        remember_req("fact", "the agent's fact\n", "r1"),
+    )
+    .unwrap();
+    assert_eq!(
+        written.path,
+        "vault/projects/shop/memory/fact--proposal-2.md"
+    );
+    assert_eq!(tree.text(path), own);
+}
+
+#[test]
+fn remember_sees_an_always_flag_set_by_hand_before_the_index_does() {
+    let tree = Tree::new();
+    let rule = tree.note("rule");
+    tree.replace(&rule.path, "status: active", "status: active\nalways: true");
+    let written = remember(
+        &tree.writer,
+        &Access::all(),
+        remember_req("rule", "another rule\n", "r2"),
+    )
+    .unwrap();
+    assert_eq!(written.superseded, Vec::<String>::new());
+    assert!(written.path.ends_with("rule--proposal.md"), "{written:?}");
+    assert!(statuses(&tree.config, "rule").contains(&(rule.path, "active".into(), 1)));
+}
+
+#[test]
+fn an_approved_rule_is_indexed_with_the_hand_edit_it_holds() {
+    let tree = Tree::new();
+    let rule = tree.note("approved");
+    tree.replace(&rule.path, "old", "The owner wrote kiwiword");
+    approve(
+        &tree.writer,
+        &Access::all(),
+        Approve {
+            id: rule.id,
+            agent: "owner".into(),
+            session: "o".into(),
+            idempotency_key: String::new(),
+        },
+    )
+    .unwrap();
+    assert!(tree.text(&rule.path).contains("always: true"));
+    assert!(tree.finds("kiwiword"));
+    tree.assert_indexed(&rule.path);
+}
+
+#[test]
+fn a_task_write_takes_the_scope_the_owner_just_set() {
+    let tree = Tree::new();
+    let path = "vault/projects/shop/todo.md";
+    let add = |text: &str| {
+        task::add(
+            &tree.config,
+            &tree.writer,
+            &Access::all(),
+            path,
+            text,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    add("first");
+    tree.replace(path, "scope: project", "scope: personal");
+    add("second");
+    let rows = tree.rows(path);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, "personal");
+    tree.assert_indexed(path);
+}
+
+/// Holds the writer until the test lets go of the sender, or for 20 s
+struct Gate(Mutex<mpsc::Receiver<()>>);
+
+impl Apply for Gate {
+    fn apply(self: Box<Self>, _cx: &ApplyCx<'_>) -> ApplyOut {
+        let gate = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = gate.recv_timeout(Duration::from_secs(20));
+        ApplyOut {
+            result: Err(anyhow::anyhow!("gate")),
+            embeds: Vec::new(),
+            changed: false,
+        }
+    }
+}
+
+/// Saves a file as the owner does, at its turn in the writer's queue
+struct OwnerSaves(PathBuf, &'static str);
+
+impl Apply for OwnerSaves {
+    fn apply(self: Box<Self>, _cx: &ApplyCx<'_>) -> ApplyOut {
+        ApplyOut {
+            result: fs::write(self.0, self.1)
+                .map_err(Into::into)
+                .and_then(|()| Err(anyhow::anyhow!("no note"))),
+            embeds: Vec::new(),
+            changed: false,
+        }
+    }
+}
+
+#[test]
+fn an_ingest_that_read_a_file_before_a_write_indexes_what_the_file_holds() {
+    race(None);
+    race(Some("The owner saved again\n"));
+}
+
+fn race(saved_after: Option<&'static str>) {
+    let tree = Tree::new();
+    tree.hand_off("first state\n", "h1").unwrap();
+    let edited = tree.replace(HANDOFF, "first state", "The owner wrote this");
+    let (release, gate) = mpsc::channel();
+    tree.writer
+        .apply_nowait(Box::new(Gate(Mutex::new(gate))))
+        .unwrap();
+    // The handoff waits for the writer ahead of the ingest, which reads the edit it replaces
+    tree.writer
+        .apply_nowait(Box::new(HandoffJob {
+            req: handoff_req("second state\n", "h2"),
+            access: Access::all(),
+            by: HandoffBy::Agent,
+        }))
+        .unwrap();
+    if let Some(text) = saved_after {
+        let job = OwnerSaves(tree.file(HANDOFF), text);
+        tree.writer.apply_nowait(Box::new(job)).unwrap();
+    }
+    let before = prepared(&tree.config.vault);
+    thread::scope(|scope| {
+        let pass = scope.spawn(|| ingest(&tree.config, &tree.writer).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while prepared(&tree.config.vault) == before {
+            assert!(Instant::now() < deadline, "the ingest read no file");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tree.text(HANDOFF), edited);
+        drop(release);
+        pass.join().unwrap();
+    });
+    tree.assert_indexed(HANDOFF);
+    if let Some(text) = saved_after {
+        assert_eq!(tree.text(HANDOFF), text);
+        return;
+    }
+
+    assert!(tree.text(HANDOFF).contains("second state"));
+    assert_eq!(tree.rows(HANDOFF)[0].0, 3);
+
+    // So the next write meets no edit, and only the owner's text was kept
+    tree.hand_off("third state\n", "h3").unwrap();
+    assert_eq!(tree.inbox().len(), 1);
+}

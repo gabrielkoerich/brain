@@ -21,6 +21,9 @@ Each row is one decision, the alternative it replaced and what it costs. Every c
 | Decision | Rejected | Cost |
 |---|---|---|
 | A write with a stale `rev` fails with a conflict. Agents append or patch a section, and only the consolidator rewrites a note | Last write wins, which drops a change without a trace | A client must read again and retry |
+| A write compares the file with the hash in its row first, and indexes the file when they differ, so a hand edit raises the `rev` | Trusting the row until the watcher indexes the edit, which lets a write with a current `rev` replace it. A conflict with no indexing, which gives the client a `rev` it cannot retry with | One more file read and hash on each write |
+| A handoff over a hand edit the index has not seen lands, and the inbox keeps the old text | A conflict, which fails the last call of a session with nobody left to read it | A copy to merge by hand |
+| An ingest pass drops a text it read before a write changed the row, and the writer reads that file again | Storing what the pass read, which puts old text back in the index and makes the next write see a hand edit that is not there | One more query on each indexed file |
 | Every write carries an idempotency key, and a retry returns the first result | Trusting the network to deliver once, which a timeout and a retry break | A table of recent keys, pruned after 30 days |
 | Clients save writes to a local spool and send them in the background | Sending first and spooling on failure, which made every write as slow as the server | A read can miss a write still in the spool |
 | Upkeep archives, it never deletes | Deleting stale notes, which loses a fact that is rarely read but still true | The vault only grows |
