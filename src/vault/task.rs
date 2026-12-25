@@ -522,9 +522,13 @@ fn vault_change(
         project: project.clone(),
         superseded: Vec::new(),
     };
-    let Some(new) = change(&old)? else {
+    let Some(mut new) = change(&old)? else {
         return Ok((written(rev), old, Vec::new()));
     };
+    // A task the owner adds or ticks is a hand edit, so the next handoff keeps it
+    if !access.is_owner() {
+        new = write::restamp(&old, new);
+    }
 
     land(cx, db, file, &old, &new, key, |tx, hash| {
         tx.execute(

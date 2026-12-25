@@ -1255,3 +1255,28 @@ fn a_caller_without_a_grant_never_makes_brain_read_or_index_a_note() {
     added.unwrap_err();
     assert_eq!(tree.rows(&note.path), before);
 }
+
+#[test]
+fn an_agents_task_write_is_brains_text_and_the_owners_is_not() {
+    let tree = Tree::new();
+    tree.hand_off("## Next\n\n- [ ] ship\n", "h1").unwrap();
+    let add = |access: &Access, text: &str| {
+        task::add(
+            &tree.config,
+            &tree.writer,
+            access,
+            HANDOFF,
+            text,
+            None,
+            None,
+        )
+        .unwrap();
+        tree.assert_indexed(HANDOFF);
+    };
+    add(&agent_of_shop(), "an agent's task");
+    tree.hand_off("second state\n", "h2").unwrap();
+    assert_eq!(tree.copies(), 0);
+    add(&Access::all(), "the owner's task");
+    tree.hand_off("third state\n", "h3").unwrap();
+    assert_eq!(tree.copies(), 1);
+}
