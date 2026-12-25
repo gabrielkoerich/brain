@@ -483,6 +483,18 @@ pub fn rename(
     to: &str,
     base: Option<&str>,
 ) -> Result<Renamed> {
+    rename_with(config, writer, access, (from, to), base, &|| {})
+}
+
+/// `after_read` runs once the linking notes are read and before the writer changes a file
+fn rename_with(
+    config: &Config,
+    writer: &Writer,
+    access: &Access,
+    (from, to): (&str, &str),
+    base: Option<&str>,
+    after_read: &dyn Fn(),
+) -> Result<Renamed> {
     let old = target(config, access, from)?;
     let new = target(config, access, to)?;
     if old.source.name != new.source.name {
@@ -499,17 +511,20 @@ pub fn rename(
     }
 
     let edits = relink(config, &old, &new, &String::from_utf8_lossy(&current))?;
-    let relinked: Vec<String> = edits.iter().map(|edit| edit.0.clone()).collect();
-    let planned: Vec<Planned> = edits
-        .into_iter()
-        .map(|(_, file, text)| Planned {
-            path: file,
-            bytes: Some(text.into_bytes()),
-        })
-        .collect();
+    let relinked: Vec<String> = edits.iter().map(|edit| edit.path.clone()).collect();
+    let mut planned = Vec::new();
+    let mut linkers = Vec::new();
+    for edit in edits {
+        linkers.push((edit.file.clone(), edit.before));
+        planned.push(Planned {
+            path: edit.file,
+            bytes: Some(edit.after.into_bytes()),
+        });
+    }
     let (from_file, to_file) = (old.file.clone(), new.file.clone());
     let mut files = vec![from_file.clone(), to_file.clone()];
     files.extend(planned.iter().map(|plan| plan.path.clone()));
+    after_read();
     on_writer(writer, config, &old, files, None, move |_| {
         if to_file.exists() {
             return Err(Exists.into());
@@ -517,6 +532,13 @@ pub fn rename(
 
         if read(&from_file)?.is_none_or(|now| now != current) {
             return Err(stale(&from_file)?.into());
+        }
+
+        // The linking notes were read before this job waited for the writer
+        for (file, before) in &linkers {
+            if read(file)?.as_ref() != Some(before) {
+                return Err(stale(file)?.into());
+            }
         }
 
         let saved = write_files(&planned)?;
@@ -582,13 +604,16 @@ fn free_trash_rel(root: &Path, rel: &str) -> String {
         .unwrap_or(first)
 }
 
-/// Each note in the source that links to `old`, with its file and its text pointing at `new`
-fn relink(
-    config: &Config,
-    old: &Target,
-    new: &Target,
-    old_text: &str,
-) -> Result<Vec<(String, PathBuf, String)>> {
+/// A note whose links a rename rewrites
+struct Relink {
+    path: String,
+    file: PathBuf,
+    before: Vec<u8>,
+    after: String,
+}
+
+/// Each note in the source that links to `old`, with its text pointing at `new`
+fn relink(config: &Config, old: &Target, new: &Target, old_text: &str) -> Result<Vec<Relink>> {
     let Some((db, id)) = doc_id(config, &old.path())? else {
         return Ok(Vec::new());
     };
@@ -619,7 +644,12 @@ fn relink(
             name.as_deref(),
         );
         if rewritten != text {
-            out.push((linker, file, rewritten));
+            out.push(Relink {
+                path: linker,
+                file,
+                before: bytes,
+                after: rewritten,
+            });
         }
     }
     Ok(out)
@@ -880,7 +910,7 @@ impl FileJob {
             return Err(err);
         }
 
-        match self.index(cx) {
+        match index::index_now(cx, &self.source, &self.files) {
             Ok(embeds) => Ok(embeds),
             // The file is written, so the next ingest brings the index up to date
             Err(err) => {
@@ -888,16 +918,6 @@ impl FileJob {
                 Ok(Vec::new())
             }
         }
-    }
-
-    fn index(&self, cx: &ApplyCx<'_>) -> Result<Vec<(Db, i64)>> {
-        let config = cx.config.context("writer has no config")?;
-        let index = cx.index.unchecked_transaction()?;
-        let personal = cx.personal.unchecked_transaction()?;
-        let embeds = index::index_paths(&index, &personal, config, &self.source, &self.files)?;
-        personal.commit()?;
-        index.commit()?;
-        Ok(embeds)
     }
 }
 
@@ -1222,5 +1242,28 @@ mod tests {
         assert_eq!(create_once(&writer).unwrap(), LOST);
         assert_eq!(create_once(&writer).unwrap(), LOST);
         assert!(fs::read_to_string(&file).unwrap().contains("changed"));
+    }
+
+    #[test]
+    fn a_rename_never_writes_over_a_linking_note_that_changed_since_it_was_read() {
+        let (_dir, config, notes) = notes_tree(1);
+        let linker = notes.join("linker.md");
+        fs::write(&linker, "# Linker\n\nSee [[n/0000]]\n").unwrap();
+        ingest::run(&config).unwrap();
+        let writer = Writer::open(&config).unwrap();
+        let edited = "# Linker\n\nSee [[n/0000]]\n\nThe owner added this\n";
+        let run = |after_read: &dyn Fn()| {
+            let names = ("notes/n/0000.md", "notes/n/moved.md");
+            rename_with(&config, &writer, &Access::all(), names, None, after_read)
+        };
+
+        let err = run(&|| fs::write(&linker, edited).unwrap()).unwrap_err();
+        assert_eq!(err.downcast_ref::<Stale>().unwrap().text, edited);
+        assert_eq!(fs::read_to_string(&linker).unwrap(), edited);
+        assert!(notes.join("n/0000.md").exists());
+
+        assert_eq!(run(&|| {}).unwrap().relinked, ["notes/linker.md"]);
+        let text = fs::read_to_string(&linker).unwrap();
+        assert_eq!(text, edited.replace("n/0000", "n/moved"));
     }
 }
