@@ -18,7 +18,7 @@ use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, Written};
 use crate::store::errors::{BadQuery, check_slug};
 use crate::store::sqlite::Db;
-use crate::text::frontmatter::split_raw;
+use crate::text::frontmatter::{split_and_parse, split_raw};
 use crate::{clock, text::redact};
 
 pub(super) fn handoff_in(
@@ -200,9 +200,15 @@ fn kept_copy(config: &Config, row: &Row, req: &Handoff, old: &str) -> (String, P
             ensure_trailing_nl(yaml)
         );
     }
+    // Frontmatter that does not parse hides the scope, and the row then holds the wider default
+    let mut row = row.clone();
+    if split_and_parse(old).0.warning.is_some() {
+        row.scope = "personal".into();
+        row.project = None;
+    }
     conflict_note(
         config,
-        row,
+        &row,
         &Parked {
             key: &format!("{}:{}", req.idempotency_key, sha256_hex(old.as_bytes())),
             kind: "handoff",

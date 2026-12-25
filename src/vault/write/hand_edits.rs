@@ -928,3 +928,16 @@ fn a_memory_file_with_the_rev_a_reindex_gave_back_never_replaces_a_hand_edit() {
     assert_eq!(parked.status, "conflict");
     assert_eq!(tree.text(&first.path), edited);
 }
+
+#[test]
+fn a_copy_of_a_handoff_whose_frontmatter_does_not_parse_is_private() {
+    let tree = Tree::new();
+    tree.hand_off("first state\n", "h1").unwrap();
+    tree.replace(HANDOFF, "scope: project", "scope: personal\ntags: [open");
+    tree.hand_off("second state\n", "h2").unwrap();
+    let [copy] = tree.inbox().try_into().unwrap();
+    assert!(
+        copy.contains("\nscope: personal\nconflict_target"),
+        "{copy}"
+    );
+}

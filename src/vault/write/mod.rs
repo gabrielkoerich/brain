@@ -361,6 +361,7 @@ pub(crate) fn finish(result: Result<ApplyOut>) -> ApplyOut {
     }
 }
 
+#[derive(Clone)]
 struct Row {
     id: i64,
     path: String,
