@@ -1440,6 +1440,13 @@ mod tests {
             let rel = format!("global/learnings/{topic}/entries.md");
             put(&tree, &rel, &entries("global"));
         }
+        // A shared note that is compiled from one the owner makes private below
+        let compiled = "global/learnings/plum-topic/README.md";
+        put(
+            &tree,
+            compiled,
+            "---\ntype: learning\nscope: global\n---\n\nOld.\n",
+        );
         ingest(&tree.config, &tree.writer).unwrap();
         // The owner made these private, or wrote one that is not text, and the index has not seen it
         put(&tree, "global/plum-late.md", &rule("personal"));
