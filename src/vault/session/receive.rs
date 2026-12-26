@@ -101,7 +101,7 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
 }
 
 /// Refuses a caller that may not write the session `text` is, in the place the index gives it
-fn check(config: &Config, access: &Access, file: &Path, text: &str) -> Result<()> {
+pub(super) fn check(config: &Config, access: &Access, file: &Path, text: &str) -> Result<()> {
     // The owner may write every place, so an owner's push never waits for this parse
     if access.is_owner() {
         return Ok(());
@@ -118,35 +118,18 @@ fn check(config: &Config, access: &Access, file: &Path, text: &str) -> Result<()
     }
 }
 
-/// Refuses a caller that may not write a session the server already holds, as it is or with
-/// `more` at its end. A file that is not text has no place, so only the owner may touch it
-fn check_grown(
-    config: &Config,
-    access: &Access,
-    (agent, id): (&str, &str),
-    more: &str,
-) -> Result<()> {
-    if access.is_owner() {
+/// Refuses a caller that may not write the stored session. A session the server never got passes. A
+/// file that is not text has no place, so only the owner may touch it
+pub fn check_stored(config: &Config, access: &Access, agent: &str, id: &str) -> Result<()> {
+    if access.is_owner() || !known_agent(config, agent) || !valid_id(id) {
         return Ok(());
     }
 
     for file in all_in_raw(config, agent, id) {
         let text = fs::read_to_string(&file).map_err(|_| AclDeny)?;
         check(config, access, &file, &text)?;
-        if !more.is_empty() {
-            check(config, access, &file, &format!("{text}{more}"))?;
-        }
     }
     Ok(())
-}
-
-/// Refuses a caller that may not write the stored session. A session the server never got passes
-pub fn check_stored(config: &Config, access: &Access, agent: &str, id: &str) -> Result<()> {
-    if !known_agent(config, agent) || !valid_id(id) {
-        return Ok(());
-    }
-
-    check_grown(config, access, (agent, id), "")
 }
 
 /// Held from the check of the stored session to its replacement, so no other push lands between
@@ -328,13 +311,14 @@ fn receive_append(
     };
 
     let scanned = redact::redact(text);
-    check_grown(config, access, (&req.agent, &req.id), &scanned.text)?;
+    // The writer job checks the text it appends to, and this one the copies in other months
+    check_stored(config, access, &req.agent, &req.id)?;
     let written = !scanned.text.is_empty();
     writer.apply(Box::new(TailJob {
         source,
         file: path.clone(),
         from: prev.len,
-        append: Some((prev, scanned.text)),
+        append: Some((prev, scanned.text, access.clone())),
         handoff: true,
     }))?;
     let rules = if scanned.rules.is_empty() {
@@ -365,19 +349,22 @@ fn receive_append(
 mod tests {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::Mutex;
-    use std::{fs, slice};
+    use std::path::PathBuf;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    use std::{fs, slice, thread};
 
     use anyhow::Result;
 
-    use super::{BadPush, list_one, list_state, receive};
+    use super::{BadPush, list_one, list_state, receive, receive_as};
     use crate::config::{Config, SESSIONS, Scope, SessionAgent};
     use crate::read::search::search_with;
-    use crate::store::acl::Access;
-    use crate::store::db::Writer;
+    use crate::store::acl::{Access, AclDeny};
+    use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer};
     use crate::store::filters::Filters;
     use crate::store::index::Tail;
     use crate::store::sqlite::open_reader;
+    use crate::testing::NO_WAIT;
     use crate::text::marks::CLAUDE;
     use crate::upkeep::ingest::Missing;
     use crate::vault::session::render::month_of;
@@ -393,6 +380,71 @@ mod tests {
         store::index,
         upkeep::ingest,
     };
+
+    /// Replaces a session at its turn in the writer's queue, as a push that lands before an append
+    struct Lands(Mutex<mpsc::Receiver<()>>, PathBuf, String);
+
+    impl Apply for Lands {
+        fn apply(self: Box<Self>, _cx: &ApplyCx<'_>) -> ApplyOut {
+            let _ = self.0.lock().unwrap().recv_timeout(NO_WAIT);
+            fs::write(&self.1, &self.2).unwrap();
+            ApplyOut {
+                result: Err(anyhow::anyhow!("no note")),
+                embeds: Vec::new(),
+                changed: false,
+            }
+        }
+    }
+
+    #[test]
+    fn an_append_is_checked_on_the_text_it_lands_on() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let session = |project: &str| {
+            let front = format!("---\ntype: session\nscope: project\nproject: {project}\n---\n");
+            format!("{front}\n# s1\n\n## user\n\n{}\n", "word ".repeat(2000))
+        };
+        let mut req = Push {
+            agent: CLAUDE.to_string(),
+            id: "s1".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some(session("shop1")),
+            started: Some("2026-10-29T00:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        receive(&tree.config, &writer, req.clone()).unwrap();
+        let file = find_in_raw(&tree.config, CLAUDE, "s1").unwrap();
+        // The same length and the same end, so `prev_hash` holds for both
+        let other = session("tenor");
+        let prev = Tail::of(session("shop1").as_bytes());
+        assert_eq!(prev, Tail::of(other.as_bytes()));
+
+        let (go, wait) = mpsc::channel();
+        writer
+            .apply_nowait(Box::new(Lands(
+                Mutex::new(wait),
+                file.clone(),
+                other.clone(),
+            )))
+            .unwrap();
+        req.append = true;
+        req.prev_hash = Some(prev.to_string());
+        req.text = Some("\n## user\n\nmore\n".into());
+        let result = thread::scope(|scope| {
+            let push =
+                scope.spawn(|| receive_as(&tree.config, &writer, &Access::project("shop1"), req));
+            // Time for the push to read the old text and wait for the writer
+            thread::sleep(Duration::from_millis(500));
+            go.send(()).unwrap();
+            push.join().unwrap()
+        });
+        assert!(result.unwrap_err().is::<AclDeny>());
+        assert_eq!(fs::read_to_string(&file).unwrap(), other);
+    }
 
     #[test]
     fn a_configured_agent_is_received_in_the_scope_the_server_sets_and_an_unknown_one_is_refused() {
