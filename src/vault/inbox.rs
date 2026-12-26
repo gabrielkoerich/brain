@@ -1227,7 +1227,7 @@ read_only = false
             ),
             (
                 "short.md",
-                format!("---\ntitle: \"{begin}\"\n---\n{short}").into_bytes(),
+                format!("---\nscope: global\ntopic: t\ntags: [a]\ntype: note\nsource: http://a.b\ncreated: x\nupdated: x\nzz: \"{begin}\"\n---\n{short}").into_bytes(),
             ),
             (named.as_str(), tail.clone().into_bytes()),
             (
@@ -1245,7 +1245,7 @@ read_only = false
         let stats = drain(&tree.config, None).unwrap();
         assert_eq!((stats.left, stats.moved, stats.extracted), (0, 5, 1));
 
-        for file in below(&tree.vault.join("docs/unsorted")) {
+        for file in below(&tree.vault.join("docs")) {
             let note = fs::read_to_string(&file).unwrap();
             // Decay writes a status later, and the longer block must not cut the fence either
             let stale = upsert_fields(&note, &[("status", "stale"), ("stale_since", "2030-01-01")]);
