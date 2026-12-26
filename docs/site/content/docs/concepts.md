@@ -55,7 +55,11 @@ To tell your text from an agent's, brain writes a hash of the note into the fron
 - You gave the note to a project or scope the caller may not write.
 - You set `always: true` and the caller is no admin of the note. Nobody adds a learning to an always-rule, and a handoff brain takes from a session or a compaction summary leaves the rule as it is.
 
-A learning is also refused when its `entries.md` does not name the scope it belongs to. `remember` never replaces a file it does not know, and writes `<name>--proposal.md` beside it. `inbox/proposed-always.md` is a generated list that brain rewrites, so do not write in it.
+A learning is also refused when its `entries.md` does not name the scope it belongs to. `remember` never replaces a file it does not know, and writes `<name>--proposal.md` beside it.
+
+`inbox/proposed-always.md` lists the notes an agent proposed as always-rules. brain adds one line for each, `- <id> <name>`, and takes the line out when you approve the rule. It keeps the rest of the file, and a line you added words to stays. A private note is listed by its id alone.
+
+Any client that may write the note may add its line to the default list, which is global. When you change the `scope` or `project` of the list, or make it an always-rule, brain keeps that. A caller with no `write` there, or no `admin` for a rule, then leaves the list as it is, and its line waits in a private `inbox/conflict-*.md` note. The same happens for every caller when the frontmatter of the list is broken or names a scope brain does not know.
 
 Some notes have a special role.
 

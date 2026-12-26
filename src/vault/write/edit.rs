@@ -111,7 +111,6 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
     log_event(&tx, "edit", &serde_json::to_string(&written)?)?;
     commit_files(
         tx,
-        None,
         &[Planned {
             path: file,
             bytes: Some(bytes),
@@ -148,7 +147,7 @@ fn park(
     };
     store_key(&tx, parked.key, parked.kind, &written)?;
     log_event(&tx, "conflict", &serde_json::to_string(&written)?)?;
-    commit_files(tx, None, &[note])?;
+    commit_files(tx, &[note])?;
     Ok(ApplyOut {
         result: Ok(written),
         embeds: Vec::new(),
@@ -424,7 +423,6 @@ pub(super) fn forget_in(cx: &ApplyCx<'_>, req: &Forget, access: &Access) -> Resu
     log_event(&tx, "forget", &serde_json::to_string(&written)?)?;
     commit_files(
         tx,
-        None,
         &[Planned {
             path: file,
             bytes: Some(bytes),
