@@ -19,7 +19,7 @@ use crate::store::sqlite::Db;
 use crate::text::entries::{MERGE_SIMILARITY, parse_entries, similarity};
 use crate::text::frontmatter::{split_raw, upsert_fields};
 use crate::text::marks::REVIEW_TYPE;
-use crate::upkeep::report::{deserialize_path, mode_line, serialize_path};
+use crate::upkeep::report::{Line, deserialize_path, is_private, serialize_path, write_report};
 use crate::vault::write::{
     NewRow, NoteText, Planned, body_of, doc_id, ensure_trailing_nl, ensure_writable, file_of,
     insert_doc, join_doc, log_event, log_ledger, render_note, replace_body, restamp, restore,
@@ -49,6 +49,12 @@ pub struct Change {
     pub detail: String,
 }
 
+impl Change {
+    fn line(&self) -> String {
+        format!("{} `{}`: {}", self.kind, self.path, self.detail)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub date: String,
@@ -74,6 +80,7 @@ struct ReportJob {
     date: String,
     run: Run,
     changes: Vec<Change>,
+    lines: Vec<Line>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +169,11 @@ fn run_batched(
     let closing = writer.closing_flag();
     let (notes, mut changes) = plan(&Readers::open(config)?.cx(config), &date, &closing)?;
     writer.check_open()?;
+    let private: HashSet<String> = notes
+        .iter()
+        .filter(|note| note.db == Db::Personal)
+        .map(|note| note.path.clone())
+        .collect();
     let report = report_path(config, &date);
     if !options.dry_run {
         for groups in batches(notes, batch) {
@@ -193,6 +205,10 @@ fn run_batched(
         } else {
             Run::Apply
         },
+        lines: changes
+            .iter()
+            .map(|change| (private.contains(&change.path), change.line()))
+            .collect(),
         changes: changes.clone(),
     }))?;
     Ok(Report {
@@ -304,7 +320,7 @@ impl Apply for ReportJob {
                 log_event(&tx, "consolidate", &serde_json::to_string(&self.changes)?)?;
                 tx.commit()?;
             }
-            let path = write_report(config, &self.date, self.run, &self.changes)?;
+            let path = write_report(config, ("Consolidate", &self.date), self.run, &self.lines)?;
             Ok(job_written(path, self.run))
         })();
         ApplyOut {
@@ -378,6 +394,11 @@ fn load_db(conn: &Connection, db: Db, config: &Config, notes: &mut Vec<Note>) ->
             continue;
         };
         let parsed = crate::parse(Path::new(&path), &raw);
+        // The owner made it private and the index has not seen it, so it waits for the next run
+        if db == Db::Index && is_private(config, db, &path, parsed.scope.as_deref()) {
+            continue;
+        }
+
         let name = parsed.name.clone().or(name).unwrap_or_else(|| {
             Path::new(&path)
                 .file_stem()
@@ -1302,34 +1323,6 @@ fn pick_tx<'a>(
     }
 }
 
-/// Returns the report's path, empty when there is nothing to report
-fn write_report(config: &Config, date: &str, run: Run, changes: &[Change]) -> Result<String> {
-    let path = config
-        .vault
-        .join("inbox")
-        .join(format!("consolidate-{date}.md"));
-    if changes.is_empty() {
-        return Ok(String::new());
-    }
-
-    let mut body = format!("# Consolidate {date}\n\n{}\n\n", mode_line(run));
-    for change in changes {
-        let _ = writeln!(
-            body,
-            "- {} `{}`: {}",
-            change.kind, change.path, change.detail
-        );
-    }
-    let text = format!(
-        "---\nname: consolidate-{date}\ntitle: Consolidate {date}\ntype: doc\nscope: global\nstatus: active\n---\n\n{body}"
-    );
-    write_files(&[Planned {
-        path: path.clone(),
-        bytes: Some(text.into_bytes()),
-    }])?;
-    Ok(path.display().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -1398,6 +1391,42 @@ mod tests {
             dry_run: run == Run::DryRun,
             today: parse_day("2026-10-29").unwrap(),
         }
+    }
+
+    #[test]
+    fn the_report_counts_a_private_note_and_a_private_one_names_it() {
+        let tree = tree();
+        let same = |scope: &str| {
+            format!("---\ntype: doc\nscope: {scope}\nupdated: 2026-10-01\n---\n\nDone yesterday.\n")
+        };
+        let rule = |scope: &str| {
+            format!("---\ntype: feedback\nscope: {scope}\n---\n\nUse trash and never rm.\n")
+        };
+        put(&tree, "global/open.md", &same("global"));
+        put(&tree, "personal/plum-day.md", &same("personal"));
+        put(&tree, "personal/plum-one.md", &rule("personal"));
+        put(&tree, "personal/plum-two.md", &rule("Personal"));
+        put(&tree, "global/use-trash.md", &rule("global"));
+        put(&tree, "global/plum-late.md", &rule("global"));
+        ingest(&tree.config, &tree.writer).unwrap();
+        // The owner made this one private, and the index has not seen it
+        put(&tree, "global/plum-late.md", &rule("personal"));
+
+        for run_as in [Run::DryRun, Run::Apply] {
+            let report = run(&tree.writer, &tree.config, options(run_as)).unwrap();
+            let paths: Vec<&str> = report.changes.iter().map(|c| c.path.as_str()).collect();
+            assert_eq!(paths.len(), 3, "{paths:?}");
+            let text = fs::read_to_string(report.path.unwrap()).unwrap();
+            assert!(text.contains("vault/global/open.md"), "{text}");
+            assert!(!text.contains("plum"), "{text}");
+            assert!(text.contains("- 2 about private notes"), "{text}");
+            let text = read(&tree, "inbox/consolidate-2026-10-29-private.md");
+            assert!(text.contains("scope: personal\n"), "{text}");
+            assert!(text.contains("personal/plum-day.md"), "{text}");
+            assert!(text.contains("duplicate of plum-"), "{text}");
+            assert!(!text.contains("open.md"), "{text}");
+        }
+        assert_eq!(read(&tree, "global/plum-late.md"), rule("personal"));
     }
 
     #[test]
@@ -1801,7 +1830,7 @@ mod tests {
         }
         ingest(&tree.config, &tree.writer).unwrap();
         let edited = rule("use-trash", "shop", "2026-09-01", body)
-            .replace("scope: project", "scope: personal");
+            .replace("updated: 2026-09-01", "updated: 2026-09-02");
         put(&tree, "projects/shop/memory/use-trash.md", &edited);
 
         let report = run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();

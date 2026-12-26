@@ -1,11 +1,68 @@
 //! The dated reports decay, consolidate and lint leave in `inbox/`
 
+use std::fmt::Write as _;
+
+use anyhow::Result;
 use serde::{Deserialize, Deserializer, Serializer};
 
+use crate::config::Config;
+use crate::store::index::{db_for, row_scope};
 use crate::store::jobs::Run;
+use crate::store::sqlite::Db;
+use crate::text::fsio::atomic_write;
+
+/// In the personal database, or private in its file when the index has not seen a change yet.
+/// `named` is the scope the file names now
+pub(crate) fn is_private(config: &Config, db: Db, path: &str, named: Option<&str>) -> bool {
+    let on_disk = path.split_once('/').and_then(|(name, rel)| {
+        let source = config.source_named(name)?;
+        Some(row_scope(&source, &source.path.join(rel), named))
+    });
+    db == Db::Personal || on_disk.is_none_or(|scope| db_for(scope) == Db::Personal)
+}
+
+/// One line of a report, and whether it is about a private note
+pub(crate) type Line = (bool, String);
+
+/// Writes the report of a run and returns its path, empty when there is nothing to report. The report
+/// is global, so the lines about private notes go to a private one beside it, which the owner reads
+pub(crate) fn write_report(
+    config: &Config,
+    (title, date): (&str, &str),
+    run: Run,
+    lines: &[Line],
+) -> Result<String> {
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+
+    let name = format!("{}-{date}", title.to_lowercase());
+    let inbox = config.vault.join("inbox");
+    let write = |name: &str, scope: &str, body: &str| -> Result<String> {
+        let path = inbox.join(format!("{name}.md"));
+        let text = format!(
+            "---\nname: {name}\ntitle: {title} {date}\ntype: doc\nscope: {scope}\nstatus: active\n---\n\n# {title} {date}\n\n{}\n\n{body}",
+            mode_line(run)
+        );
+        atomic_write(&path, text.as_bytes())?;
+        Ok(path.display().to_string())
+    };
+    let body = |wanted: bool| -> String {
+        let lines = lines.iter().filter(|(private, _)| *private == wanted);
+        lines.flat_map(|(_, line)| ["- ", line, "\n"]).collect()
+    };
+    let hidden = lines.iter().filter(|(private, _)| *private).count();
+    let mut shown = body(false);
+    if hidden > 0 {
+        let private = format!("{name}-private");
+        write(&private, "personal", &body(true))?;
+        let _ = writeln!(shown, "- {hidden} about private notes, in `{private}.md`");
+    }
+    write(&name, "global", &shown)
+}
 
 /// The line under a report's heading that says whether the run changed notes
-pub(crate) fn mode_line(run: Run) -> &'static str {
+fn mode_line(run: Run) -> &'static str {
     match run {
         Run::DryRun => "Dry run. No note was changed.",
         Run::Apply => "Applied.",

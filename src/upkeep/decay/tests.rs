@@ -49,6 +49,7 @@ fn sample(doc_type: &str, status: &str, updated_age: i64) -> Fact {
         file: Some(PathBuf::from("note.md")),
         raw: String::new(),
         text: String::new(),
+        private: false,
     }
 }
 
@@ -987,6 +988,48 @@ fn a_note_git_restores_gets_the_scope_an_ingest_gives_it() {
         let written = restore(&tree.writer, &ids[at]).unwrap();
         assert_eq!(&written.scope, scope, "{rel}");
         assert_eq!(row(rel), before[at], "{rel}");
+    }
+}
+
+#[test]
+fn the_report_counts_a_private_note_and_a_private_one_names_it() {
+    let tree = Tree::new();
+    let today = parse_day("2026-10-29").unwrap();
+    let old = |scope: &str| {
+        note("n", "doc", "archived", "2020-01-01", "", "Old.")
+            .replace("scope: global", &format!("scope: {scope}"))
+    };
+    for (rel, scope) in [
+        ("global/open.md", "global"),
+        ("global/plum-late.md", "global"),
+        ("personal/plum-day.md", "personal"),
+        ("personal/plum-money.md", "Finance"),
+    ] {
+        write_note(&tree.vault, rel, &old(scope));
+    }
+    ingest(&tree.config, &tree.writer).unwrap();
+    // The owner made this one private, and the index has not seen it
+    write_note(&tree.vault, "global/plum-late.md", &old("personal"));
+
+    for (run_as, hidden) in [(Run::DryRun, 3), (Run::Apply, 2)] {
+        let report = run_decay(&tree, run_as, today);
+        assert_eq!(report.moves.len(), hidden + 1, "{report:?}");
+        let text = fs::read_to_string(report.path.unwrap()).unwrap();
+        assert!(text.contains("vault/global/open.md"), "{text}");
+        assert!(!text.contains("plum"), "{text}");
+        assert!(
+            text.contains(&format!("- {hidden} about private")),
+            "{text}"
+        );
+        let private = "inbox/decay-2026-10-29-private.md";
+        let text = fs::read_to_string(tree.vault.join(private)).unwrap();
+        assert_eq!(text.matches("plum").count(), hidden, "{text}");
+        assert!(!text.contains("global/open.md"), "{text}");
+        ingest(&tree.config, &tree.writer).unwrap();
+        assert!(doc_id(&tree.config, private).starts_with("personal:"));
+        write_note(&tree.vault, "global/plum-late.md", &old("global"));
+        ingest(&tree.config, &tree.writer).unwrap();
+        write_note(&tree.vault, "global/plum-late.md", &old("personal"));
     }
 }
 

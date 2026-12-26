@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,10 +13,8 @@ use crate::config::Config;
 use crate::store::db::{ApplyCx, Written};
 use crate::store::errors::BadQuery;
 use crate::store::index::{index_paths, sha256_hex};
-use crate::store::jobs::Run;
 use crate::store::sqlite::Db;
 use crate::text::frontmatter::{split_raw, upsert_fields};
-use crate::upkeep::report::mode_line;
 use crate::vault::purge;
 
 #[derive(Serialize, Deserialize)]
@@ -348,37 +345,6 @@ fn ledger_path(conn: &Connection, id: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
-}
-
-/// Returns the report's path, empty when there is nothing to report
-pub(super) fn write_report(
-    config: &Config,
-    date: &str,
-    run: Run,
-    moves: &[Move],
-) -> Result<String> {
-    let path = config.vault.join("inbox").join(format!("decay-{date}.md"));
-    if moves.is_empty() {
-        return Ok(String::new());
-    }
-
-    let bytes = report_markdown(date, run, moves).into_bytes();
-    atomic_write(&path, &bytes)?;
-    Ok(path.display().to_string())
-}
-
-fn report_markdown(date: &str, run: Run, moves: &[Move]) -> String {
-    let mut body = format!("# Decay {date}\n\n{}\n\n", mode_line(run));
-    for next in moves {
-        let _ = writeln!(
-            body,
-            "- `{}` `{}` {} -> {}: {}",
-            next.id, next.path, next.from, next.to, next.reason
-        );
-    }
-    format!(
-        "---\nname: decay-{date}\ntitle: Decay {date}\ntype: doc\nscope: global\nstatus: active\n---\n\n{body}"
-    )
 }
 
 pub(super) fn rewrite_note(content: &str, to: &str, day: &str) -> String {

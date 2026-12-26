@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::clock::{format_day, parse_day};
 use crate::config::{Config, SESSIONS, Source};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
-use crate::store::index::{db_for, row_scope, wrong_scope};
+use crate::store::index::wrong_scope;
 use crate::store::sqlite::Db;
 use crate::text::chunk::count_tokens;
 use crate::text::entries::similarity;
@@ -20,7 +20,7 @@ use crate::text::marks::REVIEW_TYPE;
 use crate::text::props::Schema;
 use crate::text::{meta, props};
 use crate::upkeep::ingest::walk_files;
-use crate::upkeep::report::{deserialize_path, serialize_path};
+use crate::upkeep::report::{deserialize_path, is_private, serialize_path};
 use crate::vault::write::{Planned, body_of, file_of, write_files};
 
 /// Global always-rules stay under this many tokens
@@ -255,14 +255,8 @@ fn load_db(conn: &Connection, db: Db, config: &Config, notes: &mut Vec<Note>) ->
             continue;
         };
         let parsed = crate::parse(Path::new(&path), &raw);
-        let named = parsed.scope.as_deref();
-        let on_disk = path.split_once('/').and_then(|(name, rel)| {
-            let source = config.source_named(name)?;
-            Some(row_scope(&source, &source.path.join(rel), named))
-        });
         notes.push(Note {
-            private: db == Db::Personal
-                || on_disk.is_none_or(|scope| db_for(scope) == Db::Personal),
+            private: is_private(config, db, &path, parsed.scope.as_deref()),
             db,
             id,
             path,
