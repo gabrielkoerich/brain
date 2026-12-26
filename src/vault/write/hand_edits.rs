@@ -1657,7 +1657,7 @@ fn remember_never_takes_a_path_the_other_database_holds() {
 }
 
 /// Files with a scope brain does not take as it is, and the scope each gets in a `global` folder
-const WRONG: [(&str, &str); 22] = [
+const WRONG: [(&str, &str); 25] = [
     ("---\nscope: Personal\n---\n\n", "personal"),
     ("---\nScope: finance\n---\n\n", "finance"),
     ("---\nscope: PROJECT\nproject: shop\n---\n\n", "project"),
@@ -1675,11 +1675,20 @@ const WRONG: [(&str, &str); 22] = [
     ("\n---\nscope: personal\n---\n\n", "personal"),
     ("tags:\n- one\nscope: personal\n---\n\n", "personal"),
     ("---\ntitle: [\nscope: global\n---\n\n", "global"),
-    ("---\ntitle: [\nscope:\n  personal\n---\n\n", "personal"),
-    ("---\nscope:\n- personal\ntitle: [\n---\n\n", "personal"),
-    ("---\nscope: >\n  personal\n\n", "personal"),
-    ("---\nscope: [\n  personal\n---\n\n", "personal"),
-    ("---\nscope: # mine\n  finance\n\n", "personal"),
+    ("---\ntitle: [\nscope:\n  finance\n---\n\n", "finance"),
+    ("---\nscope:\n- personal\ntitle: [\n---\n\n", "finance"),
+    ("---\nscope: >\n  personal\n\n", "finance"),
+    (
+        "---\nscope: [personal,\n  finance]\ntitle: [\n---\n\n",
+        "finance",
+    ),
+    (
+        "---\nscope: \"personal\n  finance\"\ntitle: [\n---\n\n",
+        "finance",
+    ),
+    ("---\nscope: # mine\n  finance\n\n", "finance"),
+    ("---\ntitle: [\nscope: \"personal\"\n---\n\n", "personal"),
+    ("---\ntitle: [\nscope: Privat\n---\n\n", "personal"),
 ];
 
 #[test]
@@ -1750,6 +1759,17 @@ fn a_word_of_a_repository_is_no_scope_and_a_private_one_still_narrows() {
         .unwrap();
         tree.index();
         assert_eq!(tree.rows("repo/a.md")[0].2, scope, "{word}");
+    }
+    // A list of packages in broken YAML looks like a scope on the next lines, so it keeps the folder's
+    for (front, scope) in [
+        ("scope:\n- api\n- web\ntitle: [", "project"),
+        ("scope:\n  finance\ntitle: [", "project"),
+        ("scope: [api,\n  web]\ntitle: [", "project"),
+        ("scope: personal\ntitle: [", "personal"),
+    ] {
+        fs::write(repo.join("a.md"), format!("---\n{front}\n---\n\nword\n")).unwrap();
+        tree.index();
+        assert_eq!(tree.rows("repo/a.md")[0].2, scope, "{front}");
     }
     // In a source the UI edits, or one that is no repository, a word is the owner's mistake
     for ui_writable in [true, false] {

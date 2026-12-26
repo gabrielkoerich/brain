@@ -1,6 +1,8 @@
+use std::fmt::Write as _;
+
 use serde_yaml::Value;
 
-use crate::config::Scope;
+use crate::config::{Scope, UNREAD};
 use crate::text::props;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -230,6 +232,20 @@ fn damaged_block(content: &str) -> Option<&str> {
     fenced.then_some(block)
 }
 
+/// Whether a value holds plain words alone. Anything else, such as `[` or nothing, can go on below it
+fn one_line(value: &str) -> bool {
+    let quoted = ['"', '\''].into_iter().find_map(|quote| {
+        value
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+    });
+    let value = quoted.unwrap_or(value);
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+}
+
 /**
  * What a block that is no YAML still says of who may read the note and of the always-rule. The
  * scope is each line that names one, as it stands. That is never an exact name, so it can narrow
@@ -248,9 +264,8 @@ fn damaged(block: &str) -> Frontmatter {
         if bare || key == "scope" {
             let scope = fm.scope.get_or_insert_default();
             scope.push_str(line.trim());
-            // The value can be on the next lines, so a line with none counts as an unknown word
-            if !bare && Scope::words(value).next().is_none() {
-                scope.push_str(" unread");
+            if !bare && !one_line(value.trim()) {
+                let _ = write!(scope, " {UNREAD}");
             }
             scope.push('\n');
         }

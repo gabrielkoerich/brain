@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
-use crate::config::{self, Config, Scope, Source};
+use crate::config::{self, Config, Scope, Source, Word};
 use crate::store::catalog::{
     broken_dst, catalog_for, lookup_target, percent_decode, resolve_links, resolved_dst, stem,
 };
@@ -491,7 +491,8 @@ fn drop_doc(
 /**
  * A scope the server forces for the file wins. Then the file's own frontmatter, then the source's
  * rules. A name brain does not take as it is can only narrow the scope of the folder: a word that
- * is no scope makes the note personal, since the owner meant some limit and nobody can tell which
+ * is no scope makes the note personal, and a scope that cannot be read gets the narrowest one. In a
+ * repository both can be a word or a list of its own, so there they leave the scope of the folder
  **/
 pub(crate) fn row_scope(source: &Source, file: &Path, named: Option<&str>) -> Scope {
     if let Some(forced) = source.forced_scope(file) {
@@ -502,9 +503,10 @@ pub(crate) fn row_scope(source: &Source, file: &Path, named: Option<&str>) -> Sc
     Scope::parse_name(named).unwrap_or_else(|| {
         let folder = source.scope_for(file);
         Scope::words(named).fold(folder, |scope, word| match word {
-            Some(word) => scope.narrower(word),
-            None if source.is_repo() => scope,
-            None => scope.narrower(Scope::Personal),
+            Word::Scope(word) => scope.narrower(word),
+            Word::Unknown | Word::Unread if source.is_repo() => scope,
+            Word::Unknown => scope.narrower(Scope::Personal),
+            Word::Unread => scope.narrower(Scope::Finance),
         })
     })
 }

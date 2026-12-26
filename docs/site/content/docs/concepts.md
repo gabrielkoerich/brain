@@ -36,8 +36,9 @@ A source has one scope, and `scope_rules` give a folder inside it another one. `
 A note can name its own scope in its frontmatter, as `scope: personal`. A note that names none has the scope of its folder. Write the name as the table has it. brain reads any other spelling with care:
 
 - A known name in another case, such as `scope: Personal`, a list of names, or a name in broken frontmatter, can only narrow the scope of the folder. `scope: Global` in a private folder stays private.
-- A word that is no scope, such as `scope: Privat`, makes the note `personal`. So does a `scope` key in broken frontmatter with no name on its line.
-- In the docs of a repository, a read-only source with a `project`, such a word belongs to the repository. The note keeps the scope of its folder.
+- A word that is no scope, such as `scope: Privat`, makes the note `personal`.
+- A `scope` key in broken frontmatter whose value brain cannot read from that line, such as a list below it, makes the note `finance`, the narrowest scope.
+- In the docs of a repository, a read-only source with a `project`, a word or a list like these belongs to the repository. brain cannot tell it from a private scope, so the note keeps the scope of its folder.
 
 `always: true` in broken frontmatter still makes the note an always-rule, so nobody but an admin can edit it. `brain lint` prints every note with such a scope for the owner, and its report in the inbox holds only their number, since agents can read it. `brain lint --scopes` prints them alone, and `wrong_scopes` in [`/health`](@/docs/operating.md#health) counts them.
 

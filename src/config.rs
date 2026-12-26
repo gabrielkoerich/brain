@@ -770,6 +770,17 @@ impl Audio {
     }
 }
 
+/// Stands on a `scope` line of broken frontmatter whose value cannot be read from that line
+pub const UNREAD: &str = "unread";
+
+/// One word of a scope that is no exact name
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Word {
+    Scope(Scope),
+    Unknown,
+    Unread,
+}
+
 impl Scope {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -807,15 +818,19 @@ impl Scope {
     }
 
     /**
-     * Reads a scope that is no exact name: each word in it, in any case, with `None` for one that
-     * is no scope. Broken frontmatter gives the line as it stands, so the key itself is no word of it
+     * Reads a scope that is no exact name: each word in it, in any case. Broken frontmatter gives the
+     * line as it stands, so the key itself is no word of it
      **/
-    pub fn words(named: &str) -> impl Iterator<Item = Option<Self>> {
+    pub fn words(named: &str) -> impl Iterator<Item = Word> {
         named
             .split(|c: char| !c.is_alphanumeric())
             .map(str::to_lowercase)
             .filter(|word| !word.is_empty() && word != "scope")
-            .map(|word| Self::parse_name(&word))
+            .map(|word| match Self::parse_name(&word) {
+                Some(scope) => Word::Scope(scope),
+                None if word == UNREAD => Word::Unread,
+                None => Word::Unknown,
+            })
     }
 }
 
