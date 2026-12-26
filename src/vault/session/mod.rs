@@ -27,7 +27,7 @@ pub use self::job::{INTERVAL_SECS, LABEL, Launchd, agent_path, install, plist, u
 pub use self::push::{
     flush, flush_writes, push, push_transcript, push_with, remote_distill, send_now, write_through,
 };
-pub use self::receive::{check_stored, is_stored, list_one, list_state, receive, receive_as};
+pub use self::receive::{check_stored, list_one, list_state, receive, receive_as};
 use self::render::month_of;
 pub use self::render::render;
 pub(crate) use self::spool::messages;

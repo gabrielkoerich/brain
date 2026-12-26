@@ -308,6 +308,8 @@ fn a_pushed_session_becomes_learnings_and_a_handoff_once() {
     });
     assert_eq!(tree.queued(), json!(0));
     assert_eq!(tree.calls(), 1);
+    // The session is new since the start, so its notes take every grant of the client
+    assert!(tree.vault.join("personal").exists());
 
     // The same content again, by push or by `brain save`, queues nothing
     assert_eq!(tree.push("h1", "first")["written"], json!(false));
@@ -362,9 +364,9 @@ fn text_whose_pusher_a_restart_forgot_is_distilled_for_its_project_alone() {
     let gotchas = "projects/alpha/learnings/gotchas/entries.md";
     assert!(tree.vault.join(gotchas).exists());
     assert!(!tree.vault.join("personal").exists());
-    // The rest is all from a client the server knows
+    // The server never learns who pushed the start of it
     covered("h2");
-    assert!(tree.vault.join("personal").exists());
+    assert!(!tree.vault.join("personal").exists());
 }
 
 #[test]

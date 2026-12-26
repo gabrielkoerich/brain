@@ -2,7 +2,7 @@
 //! and one worker turns the part no distill covered yet into learnings and the project's handoff,
 //! under the load budget
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::ops::Range;
@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::config::Config;
+use crate::config::{Config, Scope};
 use crate::ml::gpu::{Mode, Probe};
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::Writer;
 use crate::text::entries::Learnings;
 use crate::text::marks::without_summaries;
 use crate::upkeep::distill::Client;
-use crate::vault::session::{CHECKPOINT_SOURCE, external_id, find_in_raw};
+use crate::vault::session::{CHECKPOINT_SOURCE, SKIPPED_HASH, external_id, find_in_raw};
 use crate::vault::write::{Handoff, WriteDeny};
 use crate::{
     text::frontmatter,
@@ -36,6 +36,8 @@ pub const DISTILLED_UPTO: &str = "distilled-upto";
 const RETRY: Duration = Duration::from_secs(60);
 /// A job that fails this many times is dropped. The session stays archived in `raw/`
 const ATTEMPTS: u32 = 3;
+/// Sessions whose pushers the queue remembers
+const GRANTS_KEPT: usize = 10_000;
 const AGENT: &str = "brain";
 
 /// What runs the map step. A stub in tests, the load budget around `distill::Client` in the server
@@ -92,41 +94,21 @@ impl Distiller for Budget {
     }
 }
 
-/// Whether the server knows every client that pushed the text a job covers. It keeps them in memory, so
-/// it forgets them on a restart
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pushers {
-    Known,
-    /// The notes stay in the session's own project
-    Forgotten,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Job {
     agent: String,
     id: String,
     attempts: u32,
-    /// What every caller that pushed text of this job may write, which bounds the notes made from it
-    access: Access,
-    pushers: Pushers,
     /// The job runs once this passes. Each push of the session moves it to the end of the idle window
     due: Instant,
-}
-
-impl Job {
-    fn key(&self) -> (String, String) {
-        (self.agent.clone(), self.id.clone())
-    }
 }
 
 #[derive(Default)]
 struct Inner {
     jobs: Mutex<VecDeque<Job>>,
-    /// The job the worker took last, whose text can still be undistilled
-    running: Mutex<Option<Job>>,
-    /// The sessions a distill of this process covered to their end. The checkpoints cannot tell, since
-    /// their hashes come from the client
-    settled: Mutex<HashSet<(String, String)>>,
+    /// What everyone who pushed a session since the server started may write, by `external_id`. `None`
+    /// for a session the server held before, whose earlier pushers it does not know
+    grants: Mutex<HashMap<String, Option<Access>>>,
     wake: Condvar,
     stop: AtomicBool,
     idle: Duration,
@@ -148,28 +130,42 @@ impl Queue {
         }))
     }
 
-    fn running(&self) -> MutexGuard<'_, Option<Job>> {
-        self.0
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn settled(&self) -> MutexGuard<'_, HashSet<(String, String)>> {
-        self.0
-            .settled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn jobs(&self) -> MutexGuard<'_, VecDeque<Job>> {
         self.0.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// False when the session already waits. Its job then waits a full idle window again.
-    /// `before` is who pushed the text the session held. It counts only when no job has that text and
-    /// no distill of this process covered it
-    pub fn push(&self, agent: &str, id: &str, access: Access, before: Pushers) -> bool {
+    /// Takes the grants of a client into account before its text lands, so no distill reads the text
+    /// first. They only narrow. At `GRANTS_KEPT` sessions all are dropped, and a dropped one is unknown
+    pub fn note_pusher(&self, config: &Config, agent: &str, id: &str, access: &Access) {
+        let key = external_id(agent, id);
+        let mut grants = self.grants();
+        if !grants.contains_key(&key) && grants.len() >= GRANTS_KEPT {
+            grants.clear();
+        }
+
+        let known = find_in_raw(config, agent, id).is_none();
+        let grant = grants
+            .entry(key)
+            .or_insert_with(|| known.then(|| access.clone()));
+        if let Some(all) = grant {
+            *all = all.meet(access);
+        }
+    }
+
+    /// `None` when the server does not know everyone who pushed the session
+    fn grant(&self, agent: &str, id: &str) -> Option<Access> {
+        self.grants()
+            .get(&external_id(agent, id))
+            .cloned()
+            .flatten()
+    }
+
+    fn grants(&self) -> MutexGuard<'_, HashMap<String, Option<Access>>> {
+        self.0.grants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// False when the session already waits. Its job then waits a full idle window again
+    pub fn push(&self, agent: &str, id: &str) -> bool {
         let due = Instant::now() + self.0.idle;
         let mut jobs = self.jobs();
         if let Some(job) = jobs
@@ -177,27 +173,15 @@ impl Queue {
             .find(|job| job.agent == agent && job.id == id)
         {
             job.due = job.due.max(due);
-            job.access = job.access.meet(&access);
             return false;
         }
 
-        let mut job = Job {
+        jobs.push_back(Job {
             agent: agent.to_string(),
             id: id.to_string(),
             attempts: 0,
-            access,
-            pushers: before,
             due,
-        };
-        if let Some(running) = self.running().as_ref()
-            && (&running.agent, &running.id) == (&job.agent, &job.id)
-        {
-            job.access = job.access.meet(&running.access);
-            job.pushers = running.pushers;
-        } else if self.settled().contains(&job.key()) {
-            job.pushers = Pushers::Known;
-        }
-        jobs.push_back(job);
+        });
         self.0.wake.notify_all();
         true
     }
@@ -205,14 +189,10 @@ impl Queue {
     /// Puts back a job that did not run. A newer push of the same session already covers it
     fn requeue(&self, job: Job) {
         let mut jobs = self.jobs();
-        if let Some(queued) = jobs
-            .iter_mut()
-            .find(|queued| queued.agent == job.agent && queued.id == job.id)
+        if jobs
+            .iter()
+            .any(|queued| queued.agent == job.agent && queued.id == job.id)
         {
-            queued.access = queued.access.meet(&job.access);
-            if job.pushers == Pushers::Forgotten {
-                queued.pushers = Pushers::Forgotten;
-            }
             return;
         }
 
@@ -223,7 +203,6 @@ impl Queue {
     fn take(&self) -> Option<Job> {
         let inner = &self.0;
         let mut jobs = self.jobs();
-        *self.running() = None;
         loop {
             if inner.stop.load(Ordering::SeqCst) {
                 return None;
@@ -231,12 +210,7 @@ impl Queue {
 
             let now = Instant::now();
             if let Some(at) = jobs.iter().position(|job| job.due <= now) {
-                let job = jobs.remove(at);
-                self.running().clone_from(&job);
-                if let Some(job) = &job {
-                    self.settled().remove(&job.key());
-                }
-                return job;
+                return jobs.remove(at);
             }
 
             jobs = match jobs.iter().map(|job| job.due).min() {
@@ -266,26 +240,24 @@ impl Queue {
 
     /**
      * Queues a session whose archive changed since its last distill. The collector already pushed
-     * it, so a session the server never got, or one it distilled at this hash, queues nothing
+     * it, so a session the server never got, one the owner ignores or purged, or one it distilled at
+     * this hash, queues nothing
      **/
-    pub fn push_if_new(
-        &self,
-        writer: &Writer,
-        agent: &str,
-        id: &str,
-        access: Access,
-    ) -> Result<bool> {
+    pub fn push_if_new(&self, writer: &Writer, agent: &str, id: &str) -> Result<bool> {
         let key = external_id(agent, id);
-        let pushed = writer.get_checkpoint(CHECKPOINT_SOURCE, &key)?;
-        let Some(pushed) = pushed else {
+        let Some(pushed) = writer.get_checkpoint(CHECKPOINT_SOURCE, &key)? else {
             return Ok(false);
         };
+        if pushed.hash == SKIPPED_HASH {
+            return Ok(false);
+        }
+
         let distilled = writer.get_checkpoint(DISTILLED, &key)?;
         if distilled.is_some_and(|done| done.hash == pushed.hash) {
             return Ok(false);
         }
 
-        Ok(self.push(agent, id, access, Pushers::Forgotten))
+        Ok(self.push(agent, id))
     }
 }
 
@@ -350,13 +322,10 @@ fn work(config: &Config, writer: &Writer, queue: &Queue, distiller: &dyn Distill
             config,
             writer,
             distiller,
-            (&job.access, job.pushers),
+            &|| queue.grant(&job.agent, &job.id),
             (&job.agent, &job.id),
         );
         writer.record("distill", None, &result);
-        if result.is_ok() {
-            queue.settled().insert(job.key());
-        }
         if let Err(err) = result {
             eprintln!("distill {}/{}: {err:#}", job.agent, job.id);
             job.attempts += 1;
@@ -382,14 +351,15 @@ fn pause(queue: &Queue) {
  * Maps the part of one archived session that no distill covered yet, and writes what it found
  * through the writer: each learning appended to its topic's `entries.md`, and the project's
  * handoff replaced when the session named a state. A body whose covered part changed is mapped
- * whole. A note `access` may not write is left out and logged, and with a pusher the server
- * forgot so is every note outside the session's project
+ * whole. `grant` is what everyone who pushed the session may write, asked once its text is read. A
+ * note outside it is left out and logged. Without one, only the notes of the session's own project
+ * are written
  **/
 pub fn distill_one(
     config: &Config,
     writer: &Writer,
     distiller: &dyn Distiller,
-    (access, pushers): (&Access, Pushers),
+    grant: &dyn Fn() -> Option<Access>,
     (agent, id): (&str, &str),
 ) -> Result<()> {
     // The queue's gate: a configured agent's stream is no coding session. The batch walk has its own
@@ -401,8 +371,20 @@ pub fn distill_one(
     let pushed = writer
         .get_checkpoint(CHECKPOINT_SOURCE, &key)?
         .context("the session was never pushed")?;
+    // Ignored or purged while its job waited
+    if pushed.hash == SKIPPED_HASH {
+        return Ok(());
+    }
+
     let path = find_in_raw(config, agent, id).context("the session archive is missing")?;
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let doc = crate::parse(&path, &text);
+    // Every client that may push a `project` session may write its project
+    let access = &grant().unwrap_or_else(|| {
+        let own = doc.project.as_deref();
+        let own = own.filter(|_| doc.scope.as_deref() == Some(Scope::Project.as_str()));
+        Access::project(own.unwrap_or_default())
+    });
     let body = frontmatter::split_raw(&text).map_or(text.as_str(), |(_, body)| body);
     let front = &text[..text.len() - body.len()];
     let covered = writer.get_checkpoint(DISTILLED_UPTO, &key)?;
@@ -424,14 +406,8 @@ pub fn distill_one(
     }
 
     let learnings = distiller.map(&format!("{front}{header}{fresh}"))?;
-    let doc = crate::parse(&path, &text);
     let session = reduce::session_ref(&path)?;
     let project = session.project.clone();
-    let access = &if pushers == Pushers::Forgotten {
-        access.meet(&Access::project(project.as_deref().unwrap_or_default()))
-    } else {
-        access.clone()
-    };
     let run = format!(
         "save-{agent}-{id}-{}",
         &pushed.hash[..pushed.hash.len().min(12)]
@@ -583,7 +559,7 @@ mod tests {
             &config,
             &writer,
             &NoModel,
-            (&Access::all(), Pushers::Known),
+            &|| Some(Access::all()),
             ("claude", "s1"),
         )
         .unwrap();
@@ -642,7 +618,7 @@ mod tests {
                 &config,
                 &writer,
                 &Finds,
-                (&access, Pushers::Known),
+                &|| Some(access.clone()),
                 ("claude", "s1"),
             )
             .unwrap();
@@ -662,52 +638,69 @@ mod tests {
     }
 
     #[test]
-    fn a_job_of_two_pushers_writes_only_what_both_may() {
+    fn the_grant_of_a_session_is_what_every_pusher_may_and_never_widens() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config::parse(&format!(
+            "vault = \"{0}\"\ndata_dir = \"{0}\"\nsources = []\n",
+            dir.path().display()
+        ))
+        .unwrap();
         let queue = Queue::default();
-        queue.push("claude", "s1", Access::all(), Pushers::Known);
-        queue.push("claude", "s1", Access::project("shop"), Pushers::Known);
-        queue.push("claude", "s1", Access::all(), Pushers::Known);
-        let job = queue.take().unwrap();
-        assert_eq!(job.access, Access::project("shop"));
-        queue.push("claude", "s1", Access::all(), Pushers::Known);
-        queue.requeue(job);
-        assert_eq!(queue.take().unwrap().access, Access::project("shop"));
+        let push = |id: &str, access: &Access| {
+            queue.note_pusher(&config, "claude", id, access);
+            let file = config.raw_dir().join(format!("claude/2026-11/{id}.md"));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "text").unwrap();
+            queue.grant("claude", id)
+        };
+        let shop = Access::project("shop");
+        assert_eq!(push("s1", &Access::all()), Some(Access::all()));
+        assert_eq!(push("s1", &shop), Some(shop.clone()));
+        assert_eq!(push("s1", &Access::all()), Some(shop));
+
+        // Held before the server started, so nobody widens it either
+        let restarted = Queue::default();
+        restarted.note_pusher(&config, "claude", "s1", &Access::all());
+        assert_eq!(restarted.grant("claude", "s1"), None);
+        assert_eq!(restarted.grant("claude", "never"), None);
+
+        // At the bound every session is unknown again
+        for n in 1..=GRANTS_KEPT {
+            queue.note_pusher(&config, "claude", &format!("n{n}"), &Access::all());
+        }
+        assert!(queue.grants().len() < GRANTS_KEPT);
+        assert_eq!(push("s1", &Access::all()), None);
     }
 
     #[test]
-    fn a_pusher_is_forgotten_only_when_no_job_has_the_text() {
+    fn a_session_ignored_or_purged_is_never_distilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config::parse(&format!(
+            "vault = \"{0}\"\ndata_dir = \"{0}\"\nsources = []\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let writer = Writer::open(&config).unwrap();
+        let file = config.raw_dir().join("claude/2026-11/s1.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "---\ntype: session\n---\n\n## user\n\nibex\n").unwrap();
+        let key = external_id("claude", "s1");
+        writer
+            .set_checkpoint(CHECKPOINT_SOURCE, &key, SKIPPED_HASH.into(), 1)
+            .unwrap();
         let queue = Queue::default();
-        queue.push("claude", "s1", Access::project("shop"), Pushers::Known);
-        let job = queue.take().unwrap();
-        // The text of the job that runs is not distilled yet, and its pusher is known
-        queue.push("claude", "s1", Access::all(), Pushers::Forgotten);
-        let next = queue.take().unwrap();
-        assert_eq!((next.access, next.pushers), (job.access, Pushers::Known));
-
-        queue.push("claude", "s2", Access::all(), Pushers::Forgotten);
-        let forgot = queue.take().unwrap();
-        assert_eq!(forgot.pushers, Pushers::Forgotten);
-        queue.push("claude", "s2", Access::all(), Pushers::Known);
-        queue.requeue(forgot);
-        let forgot = queue.take().unwrap();
-        assert_eq!(forgot.pushers, Pushers::Forgotten);
-
-        // A finished distill leaves no text behind, and the next one that fails for good does
-        queue.settled().insert(forgot.key());
-        queue.push("claude", "s1", Access::all(), Pushers::Known);
-        queue.take().unwrap();
-        for before in [Pushers::Known, Pushers::Forgotten] {
-            queue.push("claude", "s2", Access::all(), Pushers::Forgotten);
-            assert_eq!(queue.take().unwrap().pushers, before);
-            queue.push("claude", "s1", Access::all(), Pushers::Known);
-            queue.take().unwrap();
-        }
+        assert!(!queue.push_if_new(&writer, "claude", "s1").unwrap());
+        assert!(queue.is_empty());
+        // Its job waited when the owner did it. NoModel fails the test when the map step runs
+        let all = || Some(Access::all());
+        distill_one(&config, &writer, &NoModel, &all, ("claude", "s1")).unwrap();
+        assert!(writer.get_checkpoint(DISTILLED, &key).unwrap().is_none());
     }
 
     #[test]
     fn a_session_waits_in_the_queue_once() {
         let queue = Queue::default();
-        let push = |id: &str| queue.push("claude", id, Access::all(), Pushers::Known);
+        let push = |id: &str| queue.push("claude", id);
         assert!(push("s1"));
         assert!(!push("s1"));
         assert!(push("s2"));
@@ -814,7 +807,7 @@ mod tests {
             &config,
             &writer,
             &NoModel,
-            (&Access::all(), Pushers::Known),
+            &|| Some(Access::all()),
             ("screen", "hour-1"),
         )
         .unwrap();

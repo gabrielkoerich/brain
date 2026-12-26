@@ -132,24 +132,22 @@ pub fn check_stored(config: &Config, access: &Access, agent: &str, id: &str) -> 
     Ok(())
 }
 
-pub fn is_stored(config: &Config, agent: &str, id: &str) -> bool {
-    known_agent(config, agent) && valid_id(id) && find_in_raw(config, agent, id).is_some()
-}
-
 /// Held from the check of the stored session to its replacement, so no other push lands between
 static REPLACING: Mutex<()> = Mutex::new(());
 
 /// The push of a local collector, which has no server and so no grants in front of it
 pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
-    receive_as(config, writer, &Access::all(), req)
+    receive_as(config, writer, &Access::all(), req, &|| ())
 }
 
-/// A push needs write on the session it sends and on the one it replaces, grows or ignores
+/// A push needs write on the session it sends and on the one it replaces, grows or ignores. `landing` runs
+/// once the push may land and before its text does
 pub fn receive_as(
     config: &Config,
     writer: &Writer,
     access: &Access,
     req: Push,
+    landing: &dyn Fn(),
 ) -> Result<PushResult> {
     if !known_agent(config, &req.agent) || !valid_id(&req.id) {
         return Err(BadPush.into());
@@ -181,7 +179,7 @@ pub fn receive_as(
             return Err(BadPush.into());
         }
 
-        return receive_append(config, writer, access, req);
+        return receive_append(config, writer, access, req, landing);
     }
 
     let text = req.text.as_deref().ok_or(BadPush)?;
@@ -198,6 +196,7 @@ pub fn receive_as(
         check_stored(config, access, &req.agent, &req.id)?;
         let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
         if !same {
+            landing();
             atomic_write(&path, scanned.text.as_bytes())?;
         }
         same
@@ -305,6 +304,7 @@ fn receive_append(
     writer: &Writer,
     access: &Access,
     req: Push,
+    landing: &dyn Fn(),
 ) -> Result<PushResult> {
     let text = req.text.as_deref().ok_or(BadPush)?;
     let prev = req
@@ -323,6 +323,9 @@ fn receive_append(
     // The writer job checks the text it appends to, and this one the copies in other months
     check_stored(config, access, &req.agent, &req.id)?;
     let written = !scanned.text.is_empty();
+    if written {
+        landing();
+    }
     writer.apply(Box::new(TailJob {
         source,
         file: path.clone(),
@@ -444,8 +447,15 @@ mod tests {
         req.prev_hash = Some(prev.to_string());
         req.text = Some("\n## user\n\nmore\n".into());
         let result = thread::scope(|scope| {
-            let push =
-                scope.spawn(|| receive_as(&tree.config, &writer, &Access::project("shop1"), req));
+            let push = scope.spawn(|| {
+                receive_as(
+                    &tree.config,
+                    &writer,
+                    &Access::project("shop1"),
+                    req,
+                    &|| (),
+                )
+            });
             // Time for the push to read the old text and wait for the writer
             thread::sleep(Duration::from_millis(500));
             go.send(()).unwrap();
