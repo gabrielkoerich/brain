@@ -964,6 +964,26 @@ read_only = false
     }
 
     #[test]
+    fn a_filed_note_never_says_more_than_its_drop() {
+        // The redaction cuts the key with the fence in it, so the lines under it join the block
+        let key = redact::private_key();
+        let (begin, rest) = key.split_once('\n').unwrap();
+        for (tail, fits) in [
+            ("title: a", true),
+            ("scope: personal", true),
+            ("always: true", false),
+            ("project: tenor", false),
+            ("scope: global", false),
+        ] {
+            let note = format!("---\nx: |\n  {begin}\n---\n{rest}{tail}\n---\n");
+            let drop = split_and_parse(&note).0;
+            assert!(drop.warning.is_none(), "{note}");
+            let filed = check_filed(&drop, "personal", &note);
+            assert_eq!(filed.is_ok(), fits, "{tail}: {filed:?}");
+        }
+    }
+
+    #[test]
     fn a_scope_the_owner_misspelled_is_replaced_by_the_label_scope() {
         let tree = Tree::labeled();
         write(
