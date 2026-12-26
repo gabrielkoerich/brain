@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::{process, str};
 
 use anyhow::{Context, Result, bail};
@@ -309,6 +310,9 @@ fn store_in(
     bytes: &[u8],
     claim: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<String> {
+    // Uploads run at once, and two of one name would pick one path and mix in one temporary file
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let dest = unique_path(root, name, bytes)?;
     if !dest.exists() {
         claim(&dest)?;
@@ -709,12 +713,13 @@ fn rel_to(root: &Path, path: &Path) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeMap;
     use std::io::Cursor;
     #[cfg(unix)]
     use std::os::unix;
     use std::path::Path;
     use std::process::Command;
-    use std::str;
+    use std::{str, thread};
 
     use zip::ZipWriter;
     use zip::write::FileOptions;
@@ -1066,6 +1071,33 @@ read_only = false
         let fields = split_and_parse(&moved).0;
         assert_eq!(fields.always, None, "{moved}");
         assert_eq!(fields.scope.as_deref(), Some("personal"), "{moved}");
+    }
+
+    #[test]
+    fn uploads_of_one_name_at_once_each_keep_their_own_bytes() {
+        let tree = Tree::new();
+        let access = client("");
+        let bodies: Vec<Vec<u8>> = (0..8u8)
+            .map(|n| vec![b'a' + n; 1 << (12 + usize::from(n))])
+            .collect();
+        for round in 0..20 {
+            let name = format!("same{round}.html");
+            thread::scope(|scope| {
+                for body in &bodies {
+                    scope.spawn(|| store_upload(&tree.config, &access, &name, body).unwrap());
+                }
+            });
+        }
+        let mut sizes = BTreeMap::new();
+        for path in below(&tree.vault.join("inbox")) {
+            if path.extension().is_some_and(|ext| ext == "html") {
+                let bytes = fs::read(&path).unwrap();
+                assert!(bodies.contains(&bytes), "{} is mixed", path.display());
+                *sizes.entry(bytes.len()).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(sizes.len(), bodies.len());
+        assert!(sizes.values().all(|count| *count == 20), "{sizes:?}");
     }
 
     #[test]
