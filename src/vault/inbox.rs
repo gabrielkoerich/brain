@@ -1145,7 +1145,7 @@ read_only = false
             .recv_timeout(NO_WAIT)
             .expect("the upload never read the pipe");
         let (tx, stored) = mpsc::channel();
-        let config = tree.config.clone();
+        let config = tree.config;
         thread::spawn(move || tx.send(store_upload(&config, &Access::all(), "own.md", b"x")));
         let name = stored
             .recv_timeout(NO_WAIT)

@@ -714,9 +714,17 @@ pub(crate) fn skip_vault_path(vault: &Path, path: &Path) -> bool {
         return true;
     }
 
-    rel.strip_prefix("inbox/").is_some_and(|inside| {
-        path.is_file() && (inside.starts_with("labeled-") || !keep_in_inbox(inside))
-    })
+    rel.strip_prefix("inbox/")
+        .is_some_and(|inside| path.is_file() && (is_label_report(inside) || !keep_in_inbox(inside)))
+}
+
+/// `labeled-<date>.md`, which the filing writes. The owner may have a note with a name like it
+pub(crate) fn is_label_report(name: &str) -> bool {
+    name.strip_prefix("labeled-")
+        .and_then(|rest| rest.strip_suffix(".md"))
+        .is_some_and(|date| {
+            date.len() == 10 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// The title of a note. One nobody named and that holds no day gets the file's own

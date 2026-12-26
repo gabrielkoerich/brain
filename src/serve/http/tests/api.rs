@@ -1397,16 +1397,29 @@ fn a_report_name_belongs_to_brain_and_the_filing_report_is_not_indexed() {
         let filed = tree.config.vault.join("docs/unsorted").join(name);
         assert!(filed.is_file(), "{name}");
     }
+    // Only a dated file is the report, and a line of a file like it that names no scope is the owner's
+    let note = "labeled-photos.md";
+    write(&inbox.join(note), "# Photos\n\n- photoword\n");
+    ingest::ingest(&tree.config, &writer).unwrap();
     let conn = sqlite::open_reader(&tree.config.index_db()).unwrap();
+    let kept = "SELECT count(*) FROM docs WHERE path = 'vault/inbox/labeled-photos.md'";
+    let kept: i64 = conn.query_row(kept, [], |row| row.get(0)).unwrap();
+    assert_eq!(kept, 1, "a note of the owner left the index");
+    assert!(!page(&dropper).contains("photoword"));
     let indexed: i64 = conn
         .query_row(
-            "SELECT count(*) FROM docs WHERE path LIKE 'vault/inbox/labeled-%'",
+            "SELECT count(*) FROM docs WHERE path LIKE 'vault/inbox/labeled-2%'",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(indexed, 0);
     let all = page(&owner);
+    assert!(all.contains("Nothing waits in the inbox"), "{all}");
+    assert!(
+        !page(&dropper).contains("Nothing waits"),
+        "it cannot know that"
+    );
     assert!(
         all.contains("scope global, y.md") && all.contains("old.md"),
         "{all}"
