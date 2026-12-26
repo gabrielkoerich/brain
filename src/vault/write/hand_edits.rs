@@ -1657,7 +1657,7 @@ fn remember_never_takes_a_path_the_other_database_holds() {
 }
 
 /// The top of files with a scope brain does not take as it is, and the scope in a `global` folder
-const WRONG: [(&str, &str); 40] = [
+const WRONG: [(&str, &str); 44] = [
     // The frontmatter parses, and the name is a known one in another case or no scope at all
     ("---\nscope: Personal\n---\n", "personal"),
     ("---\nScope: finance\n---\n", "finance"),
@@ -1685,6 +1685,10 @@ const WRONG: [(&str, &str); 40] = [
     ("---\nscope: personal # mine\n\n", "personal"),
     ("---\nscope: # mine\n  finance\n\n", "finance"),
     ("---\nscope: personal\nscope: global\n---\n", "personal"),
+    ("---\nscope personal # mine\ntags: [\n---\n", "personal"),
+    ("---\nscope finance # mine\ntags: [\n---\n", "finance"),
+    ("---\nscope - personal\ntags: [\n---\n", "personal"),
+    ("---\ntags: [\nscope\n  personal\n---\n", "personal"),
     ("---\nscope: global\nscope: finance\n---\n", "finance"),
     ("---\ntitle: [\nscope: global\n  finance\n---\n", "finance"),
     (
@@ -1712,6 +1716,8 @@ const WRONG: [(&str, &str); 40] = [
     ("---\ntitle: [\nscope:\n---\n", "personal"),
 ];
 
+const EXACT: [&str; 4] = ["global", "project", "personal", "finance"];
+
 #[test]
 fn a_scope_brain_does_not_know_only_narrows_the_scope_of_the_folder() {
     let mut tree = Tree::new();
@@ -1734,6 +1740,10 @@ fn a_scope_brain_does_not_know_only_narrows_the_scope_of_the_folder() {
     for (at, front) in plain.iter().enumerate() {
         tree.put(&path(100 + at), format!("{front}word\n"));
     }
+    for scope in EXACT {
+        let text = format!("---\nscope: {scope}\n---\n\nword\n");
+        tree.put(&format!("notes/{scope}.md"), text);
+    }
     for reindex in [false, true] {
         if reindex {
             tree.reindex();
@@ -1746,6 +1756,10 @@ fn a_scope_brain_does_not_know_only_narrows_the_scope_of_the_folder() {
             assert_eq!(rows[0].2, *scope, "{front}");
             // `personal` and `finance` are separate grants, so a private folder keeps its own
             assert_eq!(tree.rows(&private(at))[0].2, "personal", "{front}");
+        }
+        // An exact name in frontmatter that parses moves a note out of a private folder too
+        for scope in EXACT {
+            assert_eq!(tree.rows(&format!("notes/{scope}.md"))[0].2, scope);
         }
         for (at, front) in plain.iter().enumerate() {
             assert_eq!(tree.rows(&path(100 + at))[0].2, "global", "{front}");

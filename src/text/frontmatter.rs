@@ -247,35 +247,37 @@ fn known_or_unread(named: String, block: &str) -> String {
     if finance { UNREAD_FINANCE } else { UNREAD }.to_string()
 }
 
+/// What follows the word `scope` when a line starts with it, however it is indented, quoted or opened
+fn after_scope(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let (word, rest) = line.split_at_checked("scope".len())?;
+    let ends = !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-');
+    (word.eq_ignore_ascii_case("scope") && ends)
+        .then(|| rest.trim().trim_start_matches([':', '=']).trim())
+}
+
 /**
  * What a block that is no YAML still says of who may read the note and of the always-rule. Its scope
  * is read only from one line that holds one known name, with a key or the end of the block after it.
- * Anything else can go on below the line, and is `UNREAD`. The key stays on a scope that is read, so
- * it is never an exact name and only narrows
+ * Any other line that starts with `scope` is `UNREAD`. The key stays on a scope that is read, so it
+ * is never an exact name and only narrows
  **/
 fn damaged(block: &str) -> Frontmatter {
     let mut fm = Frontmatter::default();
     let mut lines = block.lines().peekable();
     while let Some(line) = lines.next() {
-        // The colon itself can be what is missing
-        let (key, value) = key_value(line)
-            .or_else(|| {
-                let (key, value) = line.trim().split_once(' ')?;
-                Scope::parse_loose(value)?;
-                Some((key.to_lowercase(), value))
-            })
-            .unwrap_or_default();
-        if key == "scope" {
+        if let Some(value) = after_scope(line) {
             let ends = lines.peek().is_none_or(|next| {
                 next.starts_with(char::is_alphanumeric) && key_value(next).is_some()
             });
             let named = if ends && fm.scope.is_none() {
-                format!("scope: {}", value.trim())
+                format!("scope: {value}")
             } else {
                 UNREAD.to_string()
             };
             fm.scope = Some(known_or_unread(named, block));
         }
+        let (key, value) = key_value(line).unwrap_or_default();
         let flag = value.split('#').next().unwrap_or_default();
         if key == "always" && matches!(flag.trim(), "true" | "yes") {
             fm.always = Some(true);
