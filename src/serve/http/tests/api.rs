@@ -1270,15 +1270,8 @@ fn an_upload_is_filed_with_no_more_than_its_caller_may_write() {
             "ruler.md"
         ]
     );
-    let left: Vec<String> = fs::read_dir(tree.config.vault.join("inbox/.uploads"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert!(
-        left.iter()
-            .all(|name| name == "late.md" || name == "topic.md"),
-        "{left:?}"
-    );
+    let left = fs::read_dir(tree.config.vault.join("inbox/.uploads")).unwrap();
+    assert_eq!(left.count(), 0, "an upload waits for a fix nobody makes");
 }
 
 #[test]

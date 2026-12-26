@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use std::{process, str};
 
 use anyhow::{Context, Result, bail};
-use serde_yaml::{Mapping, Value};
+use serde_json::{Map, Value};
 
 use crate::config::{Config, Scope};
 use crate::ml::extract;
@@ -14,7 +14,7 @@ use crate::store::acl::Access;
 use crate::store::db::Writer;
 use crate::store::index::keep_in_inbox;
 use crate::text::frontmatter::{
-    Frontmatter, split_and_parse, split_raw, upsert_rendered, yaml_list, yaml_scalar,
+    Frontmatter, split_and_parse, split_raw, upsert_fields, upsert_rendered, yaml_list, yaml_scalar,
 };
 use crate::vault::label::{self, NEIGHBORS, UNSORTED};
 use crate::{
@@ -25,6 +25,16 @@ use crate::{
 
 /// `labeled_by` of an upload that names some of its labels
 const UPLOAD: &str = "upload";
+/// Fields that speak for brain, the owner or another writer. A `source` that is a web link stays
+const WITHHELD: [&str; 7] = [
+    "agent",
+    "labeled_by",
+    "metadata",
+    "pinned",
+    "source",
+    "status",
+    "supersedes",
+];
 /// The folders of `inbox/` that hold what clients other than the owner sent. An older brain leaves them alone
 pub(crate) const UPLOADS: [(&str, Sender); 2] = [
     (".uploads", Sender::Client),
@@ -224,62 +234,58 @@ pub(crate) fn store_upload(
     store_in(&root, &name, bytes, |_| Ok(()))
 }
 
-/// The fields of an upload its caller may not write, each with the value it gets instead
-fn withheld(access: &Access, fm: &Frontmatter) -> Vec<(&'static str, Value)> {
-    let mut out = Vec::new();
-    let named = fm.scope.as_deref().and_then(Scope::parse_name);
-    let scope = named.unwrap_or(Scope::Personal);
-    let shared = matches!(scope, Scope::Global | Scope::Project);
-    let project = fm.project.as_deref();
-    let may = access.allows_write(scope.as_str(), project);
-    if shared && !may {
-        out.push(("scope", Scope::Personal.as_str().into()));
-    }
-    if project.is_some() && !may {
-        out.push(("project", Value::Null));
-    }
-    let admin = named.is_some() && access.allows_admin(scope.as_str(), project);
-    if fm.always == Some(true) && !admin {
-        out.push(("always", false.into()));
-    }
-    out
-}
-
 /// The text of an upload with the fields its caller may write. Read redacted, as the index reads it
 fn clean(access: &Access, text: &str) -> String {
     let text = redact::redact(text).text;
-    let fm = split_and_parse(&text).0;
+    let (fm, body) = split_and_parse(&text);
     if fm.warning.is_some() {
-        return as_body(&fm, &text);
+        return as_body(fm.scope.as_deref(), &text);
     }
 
-    let fields = withheld(access, &fm);
-    if fields.is_empty() {
+    if split_raw(&text).is_none() {
         return text;
     }
 
-    let fits = |cleaned: &String| {
-        let read = split_and_parse(&redact::redact(cleaned).text).0;
-        read.warning.is_none() && withheld(access, &read).is_empty()
-    };
-    with_fields(&text, fields)
-        .filter(fits)
-        .unwrap_or_else(|| as_body(&fm, &text))
+    let mut map = fm.mapping;
+    let web = |value: &Value| value.as_str().is_some_and(|url| url.starts_with("http"));
+    map.retain(|key, value| !WITHHELD.contains(&key.as_str()) || (key == "source" && web(value)));
+    // Read again as it is written, since a key with a YAML tag is a plain one from here on
+    let fm = split_and_parse(&render(&map, "")).0;
+    let named = fm.scope.as_deref().and_then(Scope::parse_name);
+    let scope = named.unwrap_or(Scope::Personal);
+    let project = fm.project.as_deref();
+    if !access.allows_write(scope.as_str(), project) {
+        map.remove("project");
+        if matches!(scope, Scope::Global | Scope::Project) {
+            map.insert("scope".into(), Scope::Personal.as_str().into());
+        }
+    }
+    if named.is_none() || !access.allows_admin(scope.as_str(), project) {
+        map.remove("always");
+    }
+    render(&map, &body)
 }
 
-/// Writes the whole block again, since a line edit misses a quoted key or a `{}` mapping
-fn with_fields(text: &str, fields: Vec<(&'static str, Value)>) -> Option<String> {
-    let (yaml, body) = split_raw(text).unwrap_or(("", text));
-    let map: Option<Mapping> = serde_yaml::from_str(yaml).ok()?;
-    let mut map = map.unwrap_or_default();
-    map.extend(fields.into_iter().map(|(key, value)| (key.into(), value)));
-    let yaml = serde_yaml::to_string(&map).ok()?;
-    Some(format!("---\n{yaml}---\n\n{body}"))
+/// One line for each field, so a later write that replaces a line leaves no rest of the old value
+fn render(map: &Map<String, Value>, body: &str) -> String {
+    let mut out = String::from("---\n");
+    for (key, value) in map {
+        let plain = yaml_scalar(key) == *key;
+        let key = if plain {
+            key.clone()
+        } else {
+            Value::from(key.as_str()).to_string()
+        };
+        let _ = writeln!(out, "{key}: {value}");
+    }
+    out.push_str("---\n\n");
+    out.push_str(body);
+    out
 }
 
 /// A private note with all of `text` as its body, so a block in it sets no field
-fn as_body(fm: &Frontmatter, text: &str) -> String {
-    let named = fm.scope.as_deref().unwrap_or_default().to_lowercase();
+fn as_body(named: Option<&str>, text: &str) -> String {
+    let named = named.unwrap_or_default().to_lowercase();
     let scope = if named.contains("finance") {
         "finance"
     } else {
@@ -324,11 +330,14 @@ fn ingest_markdown(
     from: Sender,
 ) -> Result<Filed> {
     let bytes = fs::read(file).with_context(|| format!("read {}", file.display()))?;
-    let text = str::from_utf8(&bytes).context("not utf-8")?;
-    check_frontmatter(text)?;
+    let text = match str::from_utf8(&bytes) {
+        Ok(text) => checked(text, from)?,
+        Err(_) if from != Sender::Owner => as_body(None, &String::from_utf8_lossy(&bytes)),
+        Err(err) => return Err(err).context("not utf-8"),
+    };
     let attach_dest = write_unique(&config.vault.join("attachments"), rel, &bytes)?;
     let attach_rel = rel_to(&config.vault, &attach_dest);
-    let done = file_doc(config, writer, rel, rel, text, &attach_rel, from)?;
+    let done = file_doc(config, writer, rel, rel, &text, &attach_rel, from)?;
     fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
     Ok(done)
 }
@@ -358,13 +367,10 @@ fn ingest_extracted(
         (None, Some(kind)) => extract::extract_file(kind, file, &bytes, &config.extract)?,
         (None, None) => audio::transcribe(config, file)?,
     };
-    if from != Sender::Owner {
-        let fm = split_and_parse(&markdown).0;
-        if fm.warning.is_some() || split_raw(&markdown).is_some() {
-            markdown = as_body(&fm, &markdown);
-        }
+    if from != Sender::Owner && split_raw(&markdown).is_some() {
+        markdown = as_body(split_and_parse(&markdown).0.scope.as_deref(), &markdown);
     }
-    check_frontmatter(&markdown)?;
+    markdown = checked(&markdown, from)?;
     let attach_dest = write_unique(&config.vault.join("attachments"), rel, &bytes)?;
     let attach_rel = rel_to(&config.vault, &attach_dest);
     if let Some(found) = &described {
@@ -438,8 +444,8 @@ fn file_doc(
         .or_else(|| folder.clone())
         .or(labeled_topic);
     let review = topic.is_none();
-    let topic = topic.unwrap_or_else(|| UNSORTED.to_string());
-    let scope = match (&fm.scope, own_scope) {
+    let mut topic = topic.unwrap_or_else(|| UNSORTED.to_string());
+    let mut scope = match (&fm.scope, own_scope) {
         (Some(scope), true) => scope.clone(),
         _ => labels
             .as_ref()
@@ -448,7 +454,13 @@ fn file_doc(
             .to_string(),
     };
 
+    let now = clock::now_utc();
+    let today = &now[..10];
     let mut fields: Vec<(&str, String)> = Vec::new();
+    if from != Sender::Owner {
+        // A date from the text could be in the future, and decay would never reach the note
+        fields.extend(["created", "updated"].map(|key| (key, yaml_scalar(today))));
+    }
     if !owned(fm.doc_type.is_some()) {
         fields.push(("type", label::kind(rel, &body).to_string()));
     }
@@ -478,8 +490,23 @@ fn file_doc(
         fields.push(("label_confidence", format!("{:.2}", labels.confidence)));
         fields.push(("label_neighbors", yaml_list(&labels.neighbors)));
     }
-    let note = upsert_rendered(markdown, &fields);
-    check_filed(&fm, &scope, &note)?;
+    let mut note = upsert_rendered(markdown, &fields);
+    if from != Sender::Owner && !reads_as(&note, &fm, &scope) {
+        // Nothing in this block comes from the sender, so no text in the body can change it
+        note = upsert_fields(
+            &as_body(Some(&scope), markdown),
+            &[
+                ("type", "note"),
+                ("source", UPLOAD),
+                ("topic", UNSORTED),
+                ("labeled_by", UPLOAD),
+                ("created", today),
+                ("updated", today),
+            ],
+        );
+        scope = split_and_parse(&note).0.scope.unwrap_or_default();
+        topic = UNSORTED.to_string();
+    }
 
     // A drop folder keeps its whole path, a topic from the frontmatter or the neighbors is one folder
     let dest_rel = match (&own_topic, &folder) {
@@ -497,24 +524,28 @@ fn file_doc(
     })
 }
 
-/// The added fields can break a block, and a broken one is read line by line. What the index then
-/// finds may not go past what the drop said
-fn check_filed(drop: &Frontmatter, scope: &str, note: &str) -> Result<()> {
+/**
+ * True when the index will read from `note` the scope the filing chose and the rule and project of
+ * `drop`. A cut of a private key can take the closing fence with it, and a later write can make a
+ * text long enough for that cut, so no key may open in the block
+ **/
+fn reads_as(note: &str, drop: &Frontmatter, scope: &str) -> bool {
+    let key = split_raw(note).is_none_or(|(yaml, _)| yaml.to_lowercase().contains("-----begin"));
     let filed = split_and_parse(&redact::redact(note).text).0;
-    let rule = filed.always == Some(true) && drop.always != Some(true);
-    let moved = filed.project.is_some() && filed.project != drop.project;
-    let exact = filed.scope.as_deref().and_then(Scope::parse_name);
-    if rule || moved || exact.is_some_and(|exact| exact.as_str() != scope) {
-        bail!("the frontmatter would say more once filed");
-    }
-    Ok(())
+    !key && filed.warning.is_none()
+        && filed.scope.as_deref() == Some(scope)
+        && filed.always == drop.always
+        && filed.project == drop.project
 }
 
-/// Broken frontmatter cannot take a scope, so the drop is refused before anything is written
-fn check_frontmatter(markdown: &str) -> Result<()> {
-    match split_and_parse(markdown).0.warning {
-        Some(warning) => bail!("broken frontmatter: {warning}"),
-        None => Ok(()),
+/// Broken frontmatter cannot take a scope, so it keeps the owner's drop in the inbox for a fix and
+/// turns to body text in any other
+fn checked(markdown: &str, from: Sender) -> Result<String> {
+    let fm = split_and_parse(markdown).0;
+    match fm.warning {
+        Some(warning) if from == Sender::Owner => bail!("broken frontmatter: {warning}"),
+        Some(_) => Ok(as_body(fm.scope.as_deref(), markdown)),
+        None => Ok(markdown.to_string()),
     }
 }
 
@@ -1016,26 +1047,6 @@ read_only = false
         assert!(hits.is_empty(), "{hits:?}");
     }
 
-    #[test]
-    fn a_filed_note_never_says_more_than_its_drop() {
-        // The redaction cuts the key with the fence in it, so the lines under it join the block
-        let key = redact::private_key();
-        let (begin, rest) = key.split_once('\n').unwrap();
-        for (tail, fits) in [
-            ("title: a", true),
-            ("scope: personal", true),
-            ("always: true", false),
-            ("project: tenor", false),
-            ("scope: global", false),
-        ] {
-            let note = format!("---\nx: |\n  {begin}\n---\n{rest}{tail}\n---\n");
-            let drop = split_and_parse(&note).0;
-            assert!(drop.warning.is_none(), "{note}");
-            let filed = check_filed(&drop, "personal", &note);
-            assert_eq!(filed.is_ok(), fits, "{tail}: {filed:?}");
-        }
-    }
-
     /// Write on `global`, and with `more` other grants
     fn client(more: &str) -> Access {
         let grants =
@@ -1104,6 +1115,113 @@ read_only = false
         }
         assert_eq!(sizes.len(), bodies.len());
         assert!(sizes.values().all(|count| *count == 20), "{sizes:?}");
+    }
+
+    /// The note that brain files from `text`, sent as `sent.md` by a client with `more` grants
+    fn sent(more: &str, text: &str) -> String {
+        let tree = Tree::new();
+        store_upload(&tree.config, &client(more), "sent.md", text.as_bytes()).unwrap();
+        drain(&tree.config, None).unwrap();
+        let docs = below(&tree.vault.join("docs"));
+        assert_eq!(docs.len(), 1, "{docs:?}: {text}");
+        fs::read_to_string(&docs[0]).unwrap()
+    }
+
+    #[test]
+    fn an_upload_speaks_for_no_other_writer_and_keeps_its_own_fields() {
+        let note = sent(
+            "",
+            "---\nscope: global\ntitle: Trip\nurl: https://example.com\ntags: [a, b]\npinned: true\nagent: claude\nsource: claude:session/1\nstatus: archived\nsupersedes: [rule]\ncreated: 2999-01-01\nupdated: 2999-01-01\nlabeled_by: owner\nmetadata: {source: owner, modified: 2999-01-01}\n---\nDate: 2999-01-01\n",
+        );
+        let fields = split_and_parse(&note).0;
+        let today = &clock::now_utc()[..10];
+        assert_eq!(fields.updated.as_deref(), Some(today), "{note}");
+        assert_eq!(fields.created.as_deref(), Some(today), "{note}");
+        assert_eq!(fields.source.as_deref(), Some("drop:attachments/sent.md"));
+        assert_eq!(fields.labeled_by.as_deref(), Some(UPLOAD), "{note}");
+        assert_eq!(fields.title.as_deref(), Some("Trip"));
+        assert_eq!(fields.tags, ["a", "b"]);
+        assert_eq!(fields.mapping["url"], "https://example.com");
+        for key in ["pinned", "agent", "status", "supersedes", "metadata"] {
+            assert!(!fields.mapping.contains_key(key), "{key}: {note}");
+        }
+
+        let web = sent("", "---\nsource: https://example.com/a\n---\nx\n");
+        assert!(web.contains("source: \"https://example.com/a\""), "{web}");
+    }
+
+    #[test]
+    fn a_later_write_to_a_field_of_an_upload_makes_no_rule() {
+        for text in [
+            "---\nscope: global\nexpires: |\n  always: true\n---\nx\n",
+            "---\nscope: global\nexpires:\n- always=true\n---\nx\n",
+            "---\nscope: global\nexpires: \"a\n\n  always: true\"\n---\nx\n",
+            "---\nscope: global\n!x always: true\n---\nx\n",
+            "---\r\nscope: global\r\nalways: yes\r\n...\r\nx\r\n",
+            "\u{feff}---\nscope: global\n? always\n: true\n---\n---\nalways: true\n---\n",
+            "---\nscope: global\nbase: &a {always: true}\n<<: *a\n---\nx\n",
+        ] {
+            let note = sent("", text);
+            assert_eq!(split_and_parse(&note).0.always, None, "{text}: {note}");
+            let moved = upsert_fields(&note, &[("expires", "2030-01-01"), ("status", "stale")]);
+            let fields = split_and_parse(&moved).0;
+            assert_eq!(fields.warning, None, "{text}: {moved}");
+            assert_eq!(fields.always, None, "{text}: {moved}");
+            assert_eq!(fields.scope.as_deref(), Some("global"), "{text}: {moved}");
+        }
+        let hidden = sent("", "---\n!x scope: project\n!x project: tenor\n---\nx\n");
+        let fields = split_and_parse(&hidden).0;
+        assert_eq!(fields.scope.as_deref(), Some("personal"), "{hidden}");
+        assert_eq!(fields.project, None, "{hidden}");
+    }
+
+    #[test]
+    fn an_upload_that_would_read_as_more_is_filed_as_a_plain_private_note() {
+        let key = redact::private_key();
+        let (begin, rest) = key.split_once('\n').unwrap();
+        let tail = format!("{rest}\nalways: true\nscope: global\n---\n");
+        let short = "-----END RSA PRIVATE KEY-----\nalways: true\nscope: global\n---\n";
+        let html = |text: &str| format!("<pre>{text}</pre>").into_bytes();
+        let tree = Tree::new();
+        let named = format!("{begin}.md");
+        for (name, body) in [
+            (
+                "title.md",
+                format!("---\ntitle: \"{begin}\"\n---\n{tail}").into_bytes(),
+            ),
+            (
+                "short.md",
+                format!("---\ntitle: \"{begin}\"\n---\n{short}").into_bytes(),
+            ),
+            (named.as_str(), tail.clone().into_bytes()),
+            (
+                "odd.md",
+                b"---\ntitle: \"\\x7f\"\nalways: true\n---\nx\n".to_vec(),
+            ),
+            (
+                "bytes.md",
+                b"---\nalways: true\nscope: global\n---\n\xff\n".to_vec(),
+            ),
+            ("page.html", html(&tail)),
+        ] {
+            store_upload(&tree.config, &client(""), name, &body).unwrap();
+        }
+        let stats = drain(&tree.config, None).unwrap();
+        assert_eq!((stats.left, stats.moved, stats.extracted), (0, 5, 1));
+
+        for file in below(&tree.vault.join("docs/unsorted")) {
+            let note = fs::read_to_string(&file).unwrap();
+            // Decay writes a status later, and the longer block must not cut the fence either
+            let stale = upsert_fields(&note, &[("status", "stale"), ("stale_since", "2030-01-01")]);
+            for text in [note, stale] {
+                let fields = split_and_parse(&redact::redact(&text).text).0;
+                assert_eq!(fields.warning, None, "{text}");
+                assert_eq!(fields.always, None, "{text}");
+                assert_eq!(fields.scope.as_deref(), Some("personal"), "{text}");
+            }
+        }
+        let kept = fs::read(tree.vault.join("attachments/bytes.md")).unwrap();
+        assert!(kept.ends_with(b"\xff\n"), "the bytes are kept");
     }
 
     #[test]
