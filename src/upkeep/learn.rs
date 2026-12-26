@@ -2,7 +2,7 @@
 //! and one worker turns the part no distill covered yet into learnings and the project's handoff,
 //! under the load budget
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::ops::Range;
@@ -16,12 +16,11 @@ use anyhow::{Context, Result};
 use crate::config::Config;
 use crate::ml::gpu::{Mode, Probe};
 use crate::store::acl::{Access, AclDeny};
-use crate::store::db::{self, Checkpoint, Writer};
-use crate::store::sqlite::open_reader;
+use crate::store::db::Writer;
 use crate::text::entries::Learnings;
 use crate::text::marks::without_summaries;
 use crate::upkeep::distill::Client;
-use crate::vault::session::{CHECKPOINT_SOURCE, SKIPPED_HASH, external_id, find_in_raw};
+use crate::vault::session::{CHECKPOINT_SOURCE, external_id, find_in_raw};
 use crate::vault::write::{Handoff, WriteDeny};
 use crate::{
     text::frontmatter,
@@ -114,11 +113,20 @@ struct Job {
     due: Instant,
 }
 
+impl Job {
+    fn key(&self) -> (String, String) {
+        (self.agent.clone(), self.id.clone())
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     jobs: Mutex<VecDeque<Job>>,
     /// The job the worker took last, whose text can still be undistilled
     running: Mutex<Option<Job>>,
+    /// The sessions a distill of this process covered to their end. The checkpoints cannot tell, since
+    /// their hashes come from the client
+    settled: Mutex<HashSet<(String, String)>>,
     wake: Condvar,
     stop: AtomicBool,
     idle: Duration,
@@ -147,12 +155,20 @@ impl Queue {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn settled(&self) -> MutexGuard<'_, HashSet<(String, String)>> {
+        self.0
+            .settled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn jobs(&self) -> MutexGuard<'_, VecDeque<Job>> {
         self.0.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// False when the session already waits. Its job then waits a full idle window again.
-    /// `before` is who pushed the text the session held, which counts only when no job has it
+    /// `before` is who pushed the text the session held. It counts only when no job has that text and
+    /// no distill of this process covered it
     pub fn push(&self, agent: &str, id: &str, access: Access, before: Pushers) -> bool {
         let due = Instant::now() + self.0.idle;
         let mut jobs = self.jobs();
@@ -178,6 +194,8 @@ impl Queue {
         {
             job.access = job.access.meet(&running.access);
             job.pushers = running.pushers;
+        } else if self.settled().contains(&job.key()) {
+            job.pushers = Pushers::Known;
         }
         jobs.push_back(job);
         self.0.wake.notify_all();
@@ -215,6 +233,9 @@ impl Queue {
             if let Some(at) = jobs.iter().position(|job| job.due <= now) {
                 let job = jobs.remove(at);
                 self.running().clone_from(&job);
+                if let Some(job) = &job {
+                    self.settled().remove(&job.key());
+                }
                 return job;
             }
 
@@ -256,28 +277,16 @@ impl Queue {
     ) -> Result<bool> {
         let key = external_id(agent, id);
         let pushed = writer.get_checkpoint(CHECKPOINT_SOURCE, &key)?;
-        let before = pushers(pushed, writer.get_checkpoint(DISTILLED, &key)?);
-        Ok(before == Pushers::Forgotten && self.push(agent, id, access, before))
-    }
-}
+        let Some(pushed) = pushed else {
+            return Ok(false);
+        };
+        let distilled = writer.get_checkpoint(DISTILLED, &key)?;
+        if distilled.is_some_and(|done| done.hash == pushed.hash) {
+            return Ok(false);
+        }
 
-/// Text no distill covered has a pusher only a job can still name
-fn pushers(pushed: Option<Checkpoint>, distilled: Option<Checkpoint>) -> Pushers {
-    match (pushed, distilled) {
-        (None, _) => Pushers::Known,
-        (Some(pushed), _) if pushed.hash == SKIPPED_HASH => Pushers::Known,
-        (Some(pushed), Some(done)) if done.hash == pushed.hash => Pushers::Known,
-        _ => Pushers::Forgotten,
+        Ok(self.push(agent, id, access, Pushers::Forgotten))
     }
-}
-
-/// Who pushed what the session holds, read before a push adds to it. It reads the index itself, so a
-/// push never waits for the writer
-pub fn pushers_before(config: &Config, agent: &str, id: &str) -> Result<Pushers> {
-    let conn = open_reader(&config.index_db())?;
-    let key = external_id(agent, id);
-    let read = |source| db::read_checkpoint(&conn, source, &key);
-    Ok(pushers(read(CHECKPOINT_SOURCE)?, read(DISTILLED)?))
 }
 
 /// The queue and its worker. Dropping it stops the worker, so the writer can shut down after it
@@ -345,6 +354,9 @@ fn work(config: &Config, writer: &Writer, queue: &Queue, distiller: &dyn Distill
             (&job.agent, &job.id),
         );
         writer.record("distill", None, &result);
+        if result.is_ok() {
+            queue.settled().insert(job.key());
+        }
         if let Err(err) = result {
             eprintln!("distill {}/{}: {err:#}", job.agent, job.id);
             job.attempts += 1;
@@ -677,7 +689,19 @@ mod tests {
         assert_eq!(forgot.pushers, Pushers::Forgotten);
         queue.push("claude", "s2", Access::all(), Pushers::Known);
         queue.requeue(forgot);
-        assert_eq!(queue.take().unwrap().pushers, Pushers::Forgotten);
+        let forgot = queue.take().unwrap();
+        assert_eq!(forgot.pushers, Pushers::Forgotten);
+
+        // A finished distill leaves no text behind, and the next one that fails for good does
+        queue.settled().insert(forgot.key());
+        queue.push("claude", "s1", Access::all(), Pushers::Known);
+        queue.take().unwrap();
+        for before in [Pushers::Known, Pushers::Forgotten] {
+            queue.push("claude", "s2", Access::all(), Pushers::Forgotten);
+            assert_eq!(queue.take().unwrap().pushers, before);
+            queue.push("claude", "s1", Access::all(), Pushers::Known);
+            queue.take().unwrap();
+        }
     }
 
     #[test]

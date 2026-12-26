@@ -20,7 +20,7 @@ use crate::store::db::Written;
 use crate::store::filters::{Ask, Asker, Filters, QUERY_VECTOR_WAIT};
 use crate::store::jobs::HealthReport;
 use crate::text::operators::DocFilter;
-use crate::upkeep::learn;
+use crate::upkeep::learn::Pushers;
 use crate::vault::capture::{Capture, Captured};
 use crate::vault::session::{Push, PushResult, Seen};
 use crate::vault::write::{Approve, Edit, Forget, Handoff, LOST, MemoryFile, Remember};
@@ -451,8 +451,12 @@ pub(super) async fn put_session(
         let access = authed(&state, &token)?;
         collect_access(&access)?;
         let (agent, id) = (req.agent.clone(), req.id.clone());
-        // Read before the push lands, since its own text is not distilled either
-        let before = learn::pushers_before(&state.config, &agent, &id).map_err(classify)?;
+        // Read before the push lands, since the queue knows who pushes now
+        let before = if session::is_stored(&state.config, &agent, &id) {
+            Pushers::Forgotten
+        } else {
+            Pushers::Known
+        };
         let result =
             session::receive_as(&state.config, &state.writer, &access, req).map_err(classify)?;
         // A configured agent pushes a stream of its own, such as screen text, and no coding session.

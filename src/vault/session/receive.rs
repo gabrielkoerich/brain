@@ -132,6 +132,10 @@ pub fn check_stored(config: &Config, access: &Access, agent: &str, id: &str) -> 
     Ok(())
 }
 
+pub fn is_stored(config: &Config, agent: &str, id: &str) -> bool {
+    known_agent(config, agent) && valid_id(id) && find_in_raw(config, agent, id).is_some()
+}
+
 /// Held from the check of the stored session to its replacement, so no other push lands between
 static REPLACING: Mutex<()> = Mutex::new(());
 
@@ -163,6 +167,11 @@ pub fn receive_as(
             written: false,
             ignored: true,
         });
+    }
+
+    // A client that claims it would have its text counted as never sent
+    if req.hash == SKIPPED_HASH {
+        return Err(BadPush.into());
     }
 
     if req.append {
@@ -356,7 +365,7 @@ mod tests {
 
     use anyhow::Result;
 
-    use super::{BadPush, list_one, list_state, receive, receive_as};
+    use super::{BadPush, SKIPPED_HASH, list_one, list_state, receive, receive_as};
     use crate::config::{Config, SESSIONS, Scope, SessionAgent};
     use crate::read::search::search_with;
     use crate::store::acl::{Access, AclDeny};
@@ -444,6 +453,29 @@ mod tests {
         });
         assert!(result.unwrap_err().is::<AclDeny>());
         assert_eq!(fs::read_to_string(&file).unwrap(), other);
+    }
+
+    #[test]
+    fn a_push_with_text_never_takes_the_hash_of_an_ignored_session() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let mut req = Push {
+            agent: CLAUDE.to_string(),
+            id: "s1".to_string(),
+            hash: SKIPPED_HASH.to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some("---\ntype: session\n---\n\nword\n".into()),
+            started: None,
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        let err = receive(&tree.config, &writer, req.clone()).unwrap_err();
+        assert!(err.is::<BadPush>(), "{err:#}");
+        assert!(find_in_raw(&tree.config, CLAUDE, "s1").is_none());
+        req.ignore = true;
+        assert!(receive(&tree.config, &writer, req).unwrap().ignored);
     }
 
     #[test]

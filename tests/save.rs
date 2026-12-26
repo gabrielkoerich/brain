@@ -339,14 +339,19 @@ fn a_pushed_session_becomes_learnings_and_a_handoff_once() {
 #[test]
 fn text_whose_pusher_a_restart_forgot_is_distilled_for_its_project_alone() {
     let tree = tree();
-    // A push that landed before the server started, and that no distill covered
-    rusqlite::Connection::open(&tree.index)
-        .unwrap()
-        .execute(
-            "INSERT INTO checkpoints (source, external_id, hash, mtime) VALUES ('sessions', 'claude:sess-1', 'h0', 1)",
-            [],
-        )
-        .unwrap();
+    // A push that landed before the server started. Its client said that it changed nothing
+    let raw = tree.index.with_file_name("raw/claude/2020-01/sess-1.md");
+    fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    fs::write(raw, "---\ntype: session\n---\n\n## user\n\nleft over\n").unwrap();
+    let index = rusqlite::Connection::open(&tree.index).unwrap();
+    for source in ["sessions", DISTILLED] {
+        index
+            .execute(
+                "INSERT INTO checkpoints (source, external_id, hash, mtime) VALUES (?1, 'claude:sess-1', 'h0', 1)",
+                [source],
+            )
+            .unwrap();
+    }
     let covered = |hash: &str| {
         tree.push(hash, hash);
         eventually("the push was never distilled", || {
