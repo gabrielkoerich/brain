@@ -20,6 +20,7 @@ use crate::store::db::Written;
 use crate::store::filters::{Ask, Asker, Filters, QUERY_VECTOR_WAIT};
 use crate::store::jobs::HealthReport;
 use crate::text::operators::DocFilter;
+use crate::upkeep::learn;
 use crate::vault::capture::{Capture, Captured};
 use crate::vault::session::{Push, PushResult, Seen};
 use crate::vault::write::{Approve, Edit, Forget, Handoff, LOST, MemoryFile, Remember};
@@ -450,12 +451,14 @@ pub(super) async fn put_session(
         let access = authed(&state, &token)?;
         collect_access(&access)?;
         let (agent, id) = (req.agent.clone(), req.id.clone());
+        // Read before the push lands, since its own text is not distilled either
+        let before = learn::pushers_before(&state.config, &agent, &id).map_err(classify)?;
         let result =
             session::receive_as(&state.config, &state.writer, &access, req).map_err(classify)?;
         // A configured agent pushes a stream of its own, such as screen text, and no coding session.
         // Distilling it would write learnings and could replace a project's handoff
         if result.written && state.config.session_agent(&agent).is_none() {
-            state.distill.push(&agent, &id, access);
+            state.distill.push(&agent, &id, access, before);
         }
 
         Ok(result)
