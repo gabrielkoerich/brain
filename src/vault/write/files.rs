@@ -55,11 +55,7 @@ pub(super) fn archive_row(
     })
 }
 
-pub(crate) fn commit_files(
-    tx: Transaction<'_>,
-    extra: Option<Transaction<'_>>,
-    planned: &[Planned],
-) -> Result<()> {
+pub(crate) fn commit_files(tx: Transaction<'_>, planned: &[Planned]) -> Result<()> {
     #[cfg(test)]
     crash_point(&CRASH_BEFORE_RENAME, planned);
     let saved = write_files(planned)?;
@@ -67,12 +63,6 @@ pub(crate) fn commit_files(
     crash_point(&CRASH_AFTER_RENAME, planned);
     if let Err(err) = tx.commit() {
         restore(&saved);
-        return Err(err.into());
-    }
-    if let Some(extra) = extra
-        && let Err(err) = extra.commit()
-    {
-        // The note is committed and the proposal file is written. Ingest rebuilds the index row
         return Err(err.into());
     }
     Ok(())

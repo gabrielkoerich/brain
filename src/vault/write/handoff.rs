@@ -187,7 +187,7 @@ fn replace_handoff(
         path: file,
         bytes: Some(bytes),
     });
-    commit_files(tx, None, &planned)?;
+    commit_files(tx, &planned)?;
     Ok(ApplyOut {
         result: Ok(written),
         embeds: vec![(Db::Index, id)],
