@@ -1630,3 +1630,27 @@ fn a_memory_file_never_replaces_a_note_from_another_source_at_its_path() {
     assert_eq!(parked.status, "conflict");
     assert_eq!(tree.text(&note.path), before);
 }
+
+#[test]
+fn remember_never_takes_a_path_the_other_database_holds() {
+    let tree = Tree::new();
+    let paths = ["fact.md", "fact--proposal.md"].map(|name| {
+        let path = format!("vault/projects/shop/memory/{name}");
+        tree.put(&path, "---\nname: mine\nscope: personal\n---\n\nprivate\n");
+        path
+    });
+    tree.index();
+    // The files are gone, and the watcher has not dropped their rows yet
+    for path in &paths {
+        fs::remove_file(tree.file(path)).unwrap();
+    }
+    let req = remember_req("fact", "the agent's fact\n", "r1");
+    let written = remember(&tree.writer, &agent_of_shop(), req).unwrap();
+    assert_eq!(
+        written.path,
+        "vault/projects/shop/memory/fact--proposal-2.md"
+    );
+    for path in &paths {
+        assert_eq!(tree.rows(path).len(), 1, "{path}");
+    }
+}

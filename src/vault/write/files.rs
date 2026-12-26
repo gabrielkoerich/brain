@@ -363,7 +363,7 @@ pub(crate) fn path_taken(conn: &Connection, path: &str) -> Result<bool> {
 }
 
 pub(super) fn vacant_path(
-    tx: &Transaction<'_>,
+    (tx, other): (&Transaction<'_>, &Connection),
     config: &Config,
     canonical: &str,
 ) -> Result<String> {
@@ -380,7 +380,10 @@ pub(super) fn vacant_path(
         } else {
             format!("{dir}/{name}")
         };
-        if !path_taken(tx, &path)? && !file_of(config, &path)?.try_exists()? {
+        if !path_taken(tx, &path)?
+            && !path_taken(other, &path)?
+            && !file_of(config, &path)?.try_exists()?
+        {
             return Ok(path);
         }
     }
