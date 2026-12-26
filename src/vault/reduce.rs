@@ -141,7 +141,7 @@ pub fn reduce(
             Ok(note) => written.push(note),
             // The owner gave this file to others, and the other topics still land
             Err(err) if err.is::<AclDeny>() || err.is::<WriteDeny>() => {
-                eprintln!("learnings of {name} refused: {err:#}")
+                eprintln!("learnings of {name} refused: {err:#}");
             }
             Err(err) => return Err(err),
         }
