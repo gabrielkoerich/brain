@@ -505,6 +505,23 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_never_replaces_a_handoff_the_owner_gave_to_others() {
+        let tree = Tree::new();
+        agent_handoff(&tree, "2026-11-10T08:00:00Z", "The owner's plan.");
+        let moved = tree
+            .handoff()
+            .unwrap()
+            .replace("scope: project\nproject: webapp\n", "scope: global\n");
+        fs::write(tree.handoff_file(), &moved).unwrap();
+        tree.push(&archived(
+            CLAUDE,
+            "s1",
+            vec![summary("2026-11-10T11:00:00Z", "A newer state.")],
+        ));
+        assert_eq!(tree.handoff().unwrap(), moved);
+    }
+
+    #[test]
     fn an_agent_handoff_newer_than_the_summary_stays_and_an_older_one_is_replaced() {
         let tree = Tree::new();
         agent_handoff(&tree, "2026-11-10T12:00:00Z", "Goal: the agent wrote this.");

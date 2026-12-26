@@ -12,7 +12,7 @@ use super::files::{
     written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
-use super::{Handoff, HandoffBy, Planned, Row, mark};
+use super::{Handoff, HandoffBy, Planned, Row, WriteDeny, mark};
 use crate::clock::stamp_secs;
 use crate::config::Config;
 use crate::store::acl::{Access, AclDeny};
@@ -68,9 +68,13 @@ fn replace_handoff(
     };
     let existing = load_by_path(&tx, path)?;
     let file = file_of(config, path)?;
-    gate(access, existing.as_ref(), &file)?;
+    match gate(access, existing.as_ref(), &file) {
+        // An automatic handoff answers that it kept the owner's rule, which its caller may write in
+        Err(err) if err.is::<WriteDeny>() && !matches!(by, HandoffBy::Agent) => {}
+        done => done?,
+    }
     let kept = match (by, &existing) {
-        // An automatic handoff runs with every grant, so the gate lets it past the owner's rule
+        // An automatic handoff can have every grant, and the gate lets that past the owner's rule
         (HandoffBy::Distiller { .. } | HandoffBy::Summary { .. }, Some(row)) if row.always => true,
         (HandoffBy::Distiller { started }, Some(row)) => {
             agent_handoff_wins(&tx, row.id, &req.agent, &req.session, started.as_deref())?
@@ -300,14 +304,16 @@ pub(crate) fn nothing_written() -> ApplyOut {
     }
 }
 
-/// The project's handoff from a compaction summary of the session `source`, true up to `at` in seconds since the epoch
+/// The project's handoff from a compaction summary of the session `source`, true up to `at` in seconds since the epoch.
+/// The watcher does not know who pushed the session, so this has the access every pusher of it has
 pub(crate) fn summary_handoff(
     cx: &ApplyCx<'_>,
     req: &Handoff,
     at: u64,
     source: String,
 ) -> Result<ApplyOut> {
-    handoff_in(cx, req, &Access::all(), &HandoffBy::Summary { at, source })
+    let access = Access::project(&req.project);
+    handoff_in(cx, req, &access, &HandoffBy::Summary { at, source })
 }
 
 #[cfg(test)]
