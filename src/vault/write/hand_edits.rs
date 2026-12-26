@@ -973,7 +973,9 @@ fn a_copy_of_a_handoff_that_names_no_scope_brain_knows_is_private() {
             if indexed {
                 tree.index();
             }
-            tree.hand_off("second state\n", "h2").unwrap();
+            // The row holds the wider scope of the folder, and the project's agent still lands
+            let req = handoff_req("second state\n", "h2");
+            handoff(&tree.writer, &agent_of_shop(), req).unwrap();
             let [copy] = tree.inbox().try_into().unwrap();
             assert!(
                 copy.contains("\nscope: personal\nconflict_target"),
