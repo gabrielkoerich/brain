@@ -432,7 +432,7 @@ fn file_doc(
         None
     } else {
         let shared = own_scope && matches!(fm.scope.as_deref(), Some("global" | "project"));
-        // Labels tell of the notes they come from, so its sender may read those or not the new note
+        // Labels tell of the notes they come from, so a sender that may read the new note may read those
         let access = match from {
             Sender::Owner => Access::all(),
             Sender::Client if !shared => Access::all(),

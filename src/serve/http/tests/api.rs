@@ -1383,7 +1383,7 @@ fn a_report_name_belongs_to_brain_and_the_filing_report_is_not_indexed() {
     let report = "labeled-2026-01-03.md";
     write(
         &inbox.join(report),
-        "# Labeled\n\n- old.md: topic diary, scope personal, confidence 1.00, to docs/diary/old.md\n",
+        "# Labeled\n\n- old.md: topic diary, scope personal, confidence 1.00, to docs/diary/old.md\n- bareword\n",
     );
     Connection::open(tree.config.index_db())
         .unwrap()
@@ -1406,6 +1406,7 @@ fn a_report_name_belongs_to_brain_and_the_filing_report_is_not_indexed() {
     let kept: i64 = conn.query_row(kept, [], |row| row.get(0)).unwrap();
     assert_eq!(kept, 1, "a note of the owner left the index");
     assert!(!page(&dropper).contains("photoword"));
+    assert!(!page(&dropper).contains("bareword"), "a line with no scope");
     let indexed: i64 = conn
         .query_row(
             "SELECT count(*) FROM docs WHERE path LIKE 'vault/inbox/labeled-2%'",

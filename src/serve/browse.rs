@@ -275,6 +275,7 @@ pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
         let mut lines: Vec<_> = text
             .lines()
             .filter_map(|line| line.strip_prefix("- "))
+            .filter(|line| access.is_owner() || line.contains(", scope "))
             .filter(|line| label_scopes(line).all(|scope| access.allows_row(scope, None)))
             .map(str::to_string)
             .collect();
