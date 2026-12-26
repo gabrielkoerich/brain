@@ -1,22 +1,24 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
 use super::keys::store_key;
-use super::{Active, Planned, Row, Saved, WriteDeny};
-use crate::config::{Config, Source};
+use super::{Active, Planned, Row, Saved, WriteDeny, finish};
+use crate::config::{Config, Scope, Source};
+use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, INSERT_LINK, Written};
 use crate::store::errors::BadQuery;
-use crate::store::index::{db_chunks, index_paths};
+use crate::store::index::{db_chunks, index_now, index_paths};
 use crate::store::sqlite::Db;
 use crate::store::tasks::Tasks;
-use crate::text::frontmatter::split_raw;
+use crate::text::frontmatter::{split_and_parse, split_raw};
 use crate::text::fsio::atomic_write;
 use crate::text::props::Props;
 use crate::text::redact::Redacted;
@@ -136,10 +138,10 @@ pub(crate) fn restore(saved: &[Saved]) {
 }
 
 /// Writes one note and indexes its file as an ingest does, so its row is the one a reindex gives.
-/// `call` is the idempotency key and the kind of the write
+/// `tx` is open on `db`, and the last argument is the idempotency key and the kind of the write
 pub(super) fn commit_indexed(
     cx: &ApplyCx<'_>,
-    tx: Transaction<'_>,
+    (db, tx): (Db, Transaction<'_>),
     source: &Source,
     path: &str,
     redacted: &Redacted,
@@ -151,9 +153,13 @@ pub(super) fn commit_indexed(
         path: file.clone(),
         bytes: Some(redacted.text.as_bytes().to_vec()),
     }])?;
-    let indexed = index_paths(&tx, cx.personal, config, source, &[file]).and_then(|embeds| {
+    let (index, personal): (&Connection, &Connection) = match db {
+        Db::Index => (&tx, cx.personal),
+        Db::Personal => (cx.index, &tx),
+    };
+    let indexed = index_paths(index, personal, config, source, &[file]).and_then(|embeds| {
         let row = load_by_path(&tx, path)?.context("the note has no row")?;
-        let written = written_from(&row, Db::Index, row.rev, Vec::new());
+        let written = written_from(&row, db, row.rev, Vec::new());
         store_key(&tx, key, kind, &written)?;
         log_redactions(&tx, path, redacted)?;
         log_event(&tx, kind, &serde_json::to_string(&written)?)?;
@@ -170,6 +176,147 @@ pub(super) fn commit_indexed(
             restore(&saved);
             Err(err)
         }
+    }
+}
+
+/**
+ * Indexes each vault file in `paths` that changed on disk since the index saw it, then runs `write`.
+ * The write then meets the file's own rev, scope and always flag, and a hand edit conflicts like any
+ * other write. The rows commit first, so a refused write leaves the rev it names. The caller holds no
+ * open transaction
+ **/
+pub(crate) fn caught_up(
+    cx: &ApplyCx<'_>,
+    paths: &[String],
+    write: impl FnOnce() -> Result<ApplyOut>,
+) -> Result<ApplyOut> {
+    let config = config(cx)?;
+    let mut fresh = Vec::new();
+    let mut catch_up = || -> Result<()> {
+        for path in paths {
+            if !ahead(cx, config, path)? {
+                continue;
+            }
+
+            let (name, _) = path.split_once('/').context("doc path has no source")?;
+            let source = config
+                .source(name)
+                .with_context(|| format!("unknown source {name}"))?;
+            fresh.extend(index_now(cx, source, &[file_of(config, path)?])?);
+        }
+        Ok(())
+    };
+    let caught = catch_up();
+    // A row committed before a later path failed still needs its vectors
+    let mut out = finish(caught.and_then(|()| write()));
+    fresh.retain(|doc| !out.embeds.contains(doc));
+    out.embeds.extend(fresh);
+    Ok(out)
+}
+
+/// `caught_up` for the note a request names by id. A bad id, a missing note or one the caller may not
+/// write is left for `write` to refuse
+pub(crate) fn caught_up_doc(
+    cx: &ApplyCx<'_>,
+    (id, access): (&str, &Access),
+    write: impl FnOnce() -> Result<ApplyOut>,
+) -> Result<ApplyOut> {
+    let config = config(cx)?;
+    let path: Option<String> = match parse_doc_id(id) {
+        Ok((db, id)) => pick(cx, db)
+            .query_row("SELECT path FROM docs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?,
+        Err(_) => None,
+    };
+    let paths: Vec<String> = path
+        .into_iter()
+        .filter(|path| ensure_writable(config, path).is_ok() && may_write(cx, access, path))
+        .collect();
+    caught_up(cx, &paths, write)
+}
+
+/// Whether the index holds the note and the caller may write it, so nobody else makes brain read the file
+pub(crate) fn may_write(cx: &ApplyCx<'_>, access: &Access, path: &str) -> bool {
+    [cx.index, cx.personal].iter().any(|conn| {
+        conn.query_row(
+            "SELECT scope, project FROM docs WHERE path = ?1",
+            [path],
+            |row| {
+                let project: Option<String> = row.get(1)?;
+                Ok(access.allows_write(&row.get::<_, String>(0)?, project.as_deref()))
+            },
+        )
+        .unwrap_or(false)
+    })
+}
+
+/// The file holds bytes no row was made from. A missing file has nothing to lose, so it is not ahead
+pub(super) fn ahead(cx: &ApplyCx<'_>, config: &Config, path: &str) -> Result<bool> {
+    let file = file_of(config, path)?;
+    let bytes = match fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        // The outer text is what an MCP client sees, so the path stays in the log
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("read {}", file.display()))
+                .context("the note's file cannot be read");
+        }
+    };
+    Ok(!indexed_as(cx.index, path, &bytes)? && !indexed_as(cx.personal, path, &bytes)?)
+}
+
+/// The row of `path` was made from these bytes
+pub(super) fn indexed_as(conn: &Connection, path: &str, bytes: &[u8]) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM docs WHERE path = ?1 AND hash = ?2",
+            params![path, sha256_hex(bytes)],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Refuses a write over a note the caller may not write, once `caught_up` ran. A file with no row in
+/// the write's database is in another one or is not text. The answer tells nothing of the note
+pub(super) fn gate(access: &Access, row: Option<&Row>, file: &Path) -> Result<()> {
+    let Some(row) = row else {
+        return if file.try_exists()? {
+            Err(AclDeny.into())
+        } else {
+            Ok(())
+        };
+    };
+    let project = row.project.as_deref();
+    let named = read_note(file)?.is_some_and(|old| names_scope(&old));
+    if named && !access.allows_write(&row.scope, project) {
+        return Err(AclDeny.into());
+    }
+
+    if row.always && !access.allows_admin(&row.scope, project) {
+        return Err(WriteDeny("always-rule").into());
+    }
+    Ok(())
+}
+
+/// Whether the note itself says who may read it. Without it the row holds the folder's scope, which
+/// can be wider than the owner meant
+pub(super) fn names_scope(note: &str) -> bool {
+    split_and_parse(note)
+        .0
+        .scope
+        .is_some_and(|scope| Scope::parse_name(&scope).is_some())
+}
+
+/// The note's text, None when there is no file. Any other failed read is an error, never an empty note
+pub(super) fn read_note(file: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("read {}", file.display())),
     }
 }
 
@@ -206,8 +353,8 @@ pub(super) fn load_by_path(tx: &Transaction<'_>, path: &str) -> Result<Option<Ro
     }
 }
 
-pub(crate) fn path_taken(tx: &Transaction<'_>, path: &str) -> Result<bool> {
-    let id: Option<i64> = tx
+pub(crate) fn path_taken(conn: &Connection, path: &str) -> Result<bool> {
+    let id: Option<i64> = conn
         .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
             row.get(0)
         })
@@ -215,7 +362,11 @@ pub(crate) fn path_taken(tx: &Transaction<'_>, path: &str) -> Result<bool> {
     Ok(id.is_some())
 }
 
-pub(super) fn vacant_path(tx: &Transaction<'_>, canonical: &str) -> Result<String> {
+pub(super) fn vacant_path(
+    (tx, other): (&Transaction<'_>, &Connection),
+    config: &Config,
+    canonical: &str,
+) -> Result<String> {
     let (dir, file) = split_doc(canonical);
     let stem = file.trim_end_matches(".md");
     for n in 1..100 {
@@ -229,7 +380,10 @@ pub(super) fn vacant_path(tx: &Transaction<'_>, canonical: &str) -> Result<Strin
         } else {
             format!("{dir}/{name}")
         };
-        if !path_taken(tx, &path)? {
+        if !path_taken(tx, &path)?
+            && !path_taken(other, &path)?
+            && !file_of(config, &path)?.try_exists()?
+        {
             return Ok(path);
         }
     }
@@ -279,7 +433,7 @@ pub(crate) fn insert_doc(tx: &Transaction<'_>, doc: &NewRow<'_>) -> Result<i64> 
 
 pub(crate) fn replace_body(
     tx: &Transaction<'_>,
-    other: &rusqlite::Connection,
+    other: &Connection,
     db: Db,
     doc_id: i64,
     bytes: &[u8],
@@ -301,12 +455,7 @@ pub(crate) fn replace_body(
     Ok(())
 }
 
-fn resolve_link(
-    tx: &Transaction<'_>,
-    other: &rusqlite::Connection,
-    db: Db,
-    target: &str,
-) -> String {
+fn resolve_link(tx: &Transaction<'_>, other: &Connection, db: Db, target: &str) -> String {
     let target = target.trim().trim_end_matches(".md");
     if target.is_empty() {
         return "broken:".into();
@@ -341,7 +490,7 @@ fn lookup_name(tx: &Transaction<'_>, name: &str) -> Option<i64> {
     .flatten()
 }
 
-fn lookup_name_conn(conn: &rusqlite::Connection, name: &str) -> Option<i64> {
+fn lookup_name_conn(conn: &Connection, name: &str) -> Option<i64> {
     conn.query_row(
         "SELECT id FROM docs WHERE name = ?1 AND status IN ('active', 'stale') ORDER BY id LIMIT 1",
         [name],
@@ -424,14 +573,14 @@ pub(super) fn config<'a>(cx: &'a ApplyCx<'_>) -> Result<&'a Config> {
     cx.config.context("writer has no vault")
 }
 
-pub(super) fn pick<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a rusqlite::Connection {
+pub(super) fn pick<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a Connection {
     match db {
         Db::Index => cx.index,
         Db::Personal => cx.personal,
     }
 }
 
-pub(super) fn other<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a rusqlite::Connection {
+pub(super) fn other<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a Connection {
     match db {
         Db::Index => cx.personal,
         Db::Personal => cx.index,

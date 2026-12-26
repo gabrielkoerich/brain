@@ -1,25 +1,26 @@
-use std::fs;
+use std::{fs, slice};
 
 use anyhow::{Context, Result};
 use rusqlite::{Transaction, params};
 
 use super::files::{
-    NewRow, NoteText, body_of, check_token, commit_files, config, db_for, doc_id,
-    ensure_trailing_nl, ensure_writable, file_of, insert_doc, load_by_path, load_row, log_event,
-    log_redactions, other, parse_doc_id, parse_scope, pick, provenance, render_note, replace_body,
+    NewRow, NoteText, body_of, caught_up, check_token, commit_files, commit_indexed, config,
+    db_for, ensure_trailing_nl, ensure_writable, file_of, gate, insert_doc, load_by_path, load_row,
+    log_event, parse_doc_id, parse_scope, pick, provenance, read_note, render_note, replace_body,
     rewrite, sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{AppendEntries, Approve, Planned, WriteDeny};
 use crate::config::Config;
 use crate::store::acl::{Access, AclDeny};
-use crate::store::db::{ApplyCx, ApplyOut, Written};
+use crate::store::db::{ApplyCx, ApplyOut};
 use crate::store::errors::{BadQuery, DocMissing, check_slug};
 use crate::store::sqlite::Db;
 use crate::text::entries::{
     Entry, MERGE_SIMILARITY, entry_id, parse_entries, render_entry, render_repeat, similarity,
     tokens,
 };
+use crate::text::frontmatter::split_and_parse;
 use crate::{clock, text::redact};
 
 pub(super) fn entries_in(
@@ -50,6 +51,19 @@ pub(super) fn entries_in(
     let source = vault_source(config)?;
     let path = format!("{}/{rel}", source.name);
     ensure_writable(config, &path)?;
+    caught_up(cx, slice::from_ref(&path), || {
+        append_to(cx, req, access, scope, &path)
+    })
+}
+
+fn append_to(
+    cx: &ApplyCx<'_>,
+    req: &AppendEntries,
+    access: &Access,
+    scope: &str,
+    path: &str,
+) -> Result<ApplyOut> {
+    let config = config(cx)?;
     let db = db_for(scope);
     let tx = pick(cx, db).unchecked_transaction()?;
     if let Some(written) = cached(&tx, &req.idempotency_key, access, Grant::Write)? {
@@ -58,14 +72,35 @@ pub(super) fn entries_in(
 
     let now = clock::now_utc();
     let date = now.get(..10).unwrap_or(&now).to_string();
-    let existing = load_by_path(&tx, &path)?;
-    let file = file_of(config, &path)?;
-    let mut body = match &existing {
+    let existing = load_by_path(&tx, path)?;
+    let file = file_of(config, path)?;
+    gate(access, existing.as_ref(), &file)?;
+    let old = match &existing {
         Some(_) => {
-            body_of(&fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?)
+            Some(fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?)
         }
-        None => format!("# {} entries\n", req.topic),
+        None => None,
     };
+    let kept = split_and_parse(old.as_deref().unwrap_or_default()).0;
+    if let Some(row) = &existing {
+        let project = row.project.as_deref();
+        // The row gives a file that names no scope the one of its folder, which the owner may not mean
+        let ours = kept.scope.as_deref() == Some(scope)
+            && row.scope == scope
+            && (scope != "project" || project == req.project.as_deref());
+        if !ours {
+            return Err(AclDeny.into());
+        }
+
+        // The distiller appends with every grant, and an entry must not become part of a rule
+        if row.always {
+            return Err(WriteDeny("always-rule").into());
+        }
+    }
+
+    let mut body = old
+        .as_deref()
+        .map_or_else(|| format!("# {} entries\n", req.topic), body_of);
     let mut known = parse_entries(&body);
     let self_id = existing.as_ref().map_or(-1, |row| row.id);
     let mut appended = 0;
@@ -126,84 +161,47 @@ pub(super) fn entries_in(
     let name = format!("{owner}-{}-entries", req.topic);
     let title = format!("{} entries", req.topic);
     let source_ref = provenance(&req.agent, &req.session);
-    let created = existing
-        .as_ref()
-        .and_then(|row| row.created.clone())
-        .unwrap_or_else(|| now.clone());
-    let rev = existing.as_ref().map_or(1, |row| row.rev + 1);
-    let content = render_note(&NoteText {
-        name: &name,
-        title: &title,
-        doc_type: "learning-entry",
-        scope,
-        project: req.project.as_deref(),
-        status: "active",
-        always: false,
-        supersedes: &[],
-        source: Some(&source_ref),
-        agent: Some(&req.agent),
-        created: Some(&created),
-        updated: Some(&now),
-        body: &body,
-    });
-    let redacted = redact::redact(&content);
-    let bytes = redacted.text.as_bytes().to_vec();
-    let hash = sha256_hex(&bytes);
-    let id = if let Some(row) = &existing {
-        tx.execute(
-            "UPDATE docs SET hash = ?1, rev = ?2, title = ?3, type = 'learning-entry', scope = ?4,
-             project = ?5, status = 'active', updated = ?6, agent = ?7, source = ?8, name = ?9, always = 0
-             WHERE id = ?10",
-            params![hash, rev, title, scope, req.project, now, req.agent, source_ref, name, row.id],
-        )?;
-        row.id
-    } else {
-        insert_doc(
-            &tx,
-            &NewRow {
-                path: &path,
-                hash: &hash,
-                rev,
-                title: &title,
-                doc_type: "learning-entry",
-                scope,
-                project: req.project.as_deref(),
-                status: "active",
-                created: Some(&created),
-                updated: Some(&now),
-                agent: Some(&req.agent),
-                source: Some(&source_ref),
-                name: Some(&name),
-                always: false,
-            },
-        )?
+    let content = match &old {
+        Some(old) => {
+            let mut sets = vec![
+                ("type", "learning-entry".into()),
+                ("status", "active".into()),
+                ("updated", now.clone()),
+                ("agent", req.agent.clone()),
+                ("source", source_ref),
+            ];
+            // A file the owner started by hand can lack these, and one they set stays
+            for (key, value) in [("name", name), ("title", title), ("created", now)] {
+                if !kept.mapping.contains_key(key) {
+                    sets.push((key, value));
+                }
+            }
+            rewrite(old, &sets, Some(&body))
+        }
+        None => render_note(&NoteText {
+            name: &name,
+            title: &title,
+            doc_type: "learning-entry",
+            scope,
+            project: req.project.as_deref(),
+            status: "active",
+            always: false,
+            supersedes: &[],
+            source: Some(&source_ref),
+            agent: Some(&req.agent),
+            created: Some(&now),
+            updated: Some(&now),
+            body: &body,
+        }),
     };
-    replace_body(&tx, other(cx, db), db, id, &bytes)?;
-    let written = Written {
-        id: doc_id(db, id),
+    commit_indexed(
+        cx,
+        (db, tx),
+        vault_source(config)?,
         path,
-        rev,
-        status: "active".into(),
-        scope: scope.to_string(),
-        project: req.project.clone(),
-        superseded: Vec::new(),
-    };
-    store_key(&tx, &req.idempotency_key, "entries", &written)?;
-    log_redactions(&tx, &written.path, &redacted)?;
-    log_event(&tx, "entries", &serde_json::to_string(&written)?)?;
-    commit_files(
-        tx,
-        None,
-        &[Planned {
-            path: file,
-            bytes: Some(bytes),
-        }],
-    )?;
-    Ok(ApplyOut {
-        result: Ok(written),
-        embeds: vec![(db, id)],
-        changed: true,
-    })
+        &redact::redact(&content),
+        (&req.idempotency_key, "entries"),
+    )
 }
 
 /// Up to three named notes whose chunks hold at least half the learning's words
@@ -271,7 +269,7 @@ pub(super) fn approve_in(cx: &ApplyCx<'_>, req: &Approve, access: &Access) -> Re
         return Err(WriteDeny("always-rule").into());
     }
     let file = file_of(config, &row.path)?;
-    let old = fs::read_to_string(&file).unwrap_or_default();
+    let old = read_note(&file)?.unwrap_or_default();
     let now = clock::now_utc();
     let source_ref = provenance(&req.agent, &req.session);
     let content = rewrite(

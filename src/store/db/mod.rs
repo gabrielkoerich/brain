@@ -101,8 +101,22 @@ struct Upsert {
     links: Vec<Link>,
     tasks: Tasks,
     event: Option<(String, String)>,
+    /// Refuse the doc with `RowMoved` when the row is already at its rev or past it
+    keep_newer: bool,
     reply: mpsc::Sender<Result<i64>>,
 }
+
+/// A write changed the row after an ingest pass read the file, so the text the pass holds is old
+#[derive(Debug)]
+pub(crate) struct RowMoved;
+
+impl Display for RowMoved {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("the row changed since its file was read")
+    }
+}
+
+impl error::Error for RowMoved {}
 
 struct Pending {
     db: Db,
@@ -759,11 +773,13 @@ impl Writer {
             links,
             tasks: Tasks::default(),
             event,
+            keep_newer: false,
             reply,
         })
     }
 
-    /// Ingest sets links after every doc is in, so they resolve to rows written later
+    /// Ingest sets links after every doc is in, so they resolve to rows written later. It fails with
+    /// `RowMoved` when a write changed the row since the pass read it
     pub fn upsert_doc_tasks(
         &self,
         db: Db,
@@ -779,6 +795,7 @@ impl Writer {
             links: Vec::new(),
             tasks,
             event,
+            keep_newer: true,
             reply,
         })
     }

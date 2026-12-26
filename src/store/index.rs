@@ -12,7 +12,7 @@ use crate::config::{self, Config, Scope, Source};
 use crate::store::catalog::{
     broken_dst, catalog_for, lookup_target, percent_decode, resolve_links, resolved_dst, stem,
 };
-use crate::store::db::{self, Doc};
+use crate::store::db::{self, ApplyCx, Doc};
 use crate::store::sqlite::Db;
 use crate::store::tasks::Tasks;
 use crate::text::marks::{Unmarked, marked_updated, strip_marks};
@@ -120,6 +120,21 @@ pub fn index_paths(
     }
     repair_broken_for(index, personal, config, &fresh)?;
     Ok(fresh.into_iter().map(|(db, id, ..)| (db, id)).collect())
+}
+
+/// `index_paths` in transactions of its own, which it commits. The caller holds none
+pub(crate) fn index_now(
+    cx: &ApplyCx<'_>,
+    source: &Source,
+    files: &[PathBuf],
+) -> Result<Vec<(Db, i64)>> {
+    let config = cx.config.context("writer has no config")?;
+    let index = cx.index.unchecked_transaction()?;
+    let personal = cx.personal.unchecked_transaction()?;
+    let embeds = index_paths(&index, &personal, config, source, files)?;
+    personal.commit()?;
+    index.commit()?;
+    Ok(embeds)
 }
 
 /// Bytes of a session archive's end that its doc hash covers

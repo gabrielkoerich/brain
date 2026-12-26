@@ -99,7 +99,7 @@ Agents never lose a write because the server is down.
 - `brain remember`, `edit`, `forget` and `handoff` save the write to the spool in the state folder and return. A background sender delivers the spool in order, and retries with a longer wait each time.
 - The MCP bridge does the same for every write tool, and answers the agent at once with `queued, sending to brain in the background (<key>)`. While the server did not answer, a write that was sent first prints `queued locally, brain is unreachable, it is sent when brain is back (<key>)`. A write the server later refuses moves to `spool/rejected/writes/` with a `.reason` file beside it, and the bridge tells the agent on its next tool call.
 - The Claude Code hooks push sessions through the same spool.
-- A spooled edit whose `rev` went stale meanwhile does not overwrite anything. brain parks its body in the vault's `inbox/` as `conflict-<hash>.md`, for you to merge, and the bridge tells the agent on its next tool call.
+- A spooled edit whose `rev` went stale meanwhile, also by an edit you made by hand, does not overwrite anything. brain parks its body in the vault's `inbox/` as `conflict-<hash>.md`, for you to merge, and the bridge tells the agent on its next tool call.
 - Reads fail while the server is down, with a message that says so.
 
 `brain collect --status` prints how many writes wait and the oldest one's time. `brain save` sends the spool now.

@@ -426,17 +426,20 @@ impl Apply for VaultJob {
             return failed(anyhow::anyhow!("task job ran twice"));
         };
         let target = (self.path.as_str(), self.todo.as_deref());
-        match vault_change(cx, target, &self.access, self.key.as_ref(), change) {
-            Ok((written, content, embeds)) => {
-                let _ = reply.send(content);
-                ApplyOut {
-                    changed: !embeds.is_empty(),
-                    result: Ok(written),
-                    embeds,
-                }
-            }
-            Err(err) => failed(err),
-        }
+        // A file with no row stays out, since `create_todo` refuses it until the watcher indexed it
+        let mut known = vec![self.path.clone()];
+        known.retain(|path| write::may_write(cx, &self.access, path));
+        let out = write::caught_up(cx, &known, || {
+            let (written, content, embeds) =
+                vault_change(cx, target, &self.access, self.key.as_ref(), change)?;
+            let _ = reply.send(content);
+            Ok(ApplyOut {
+                changed: !embeds.is_empty(),
+                result: Ok(written),
+                embeds,
+            })
+        });
+        write::finish(out)
     }
 }
 
@@ -519,9 +522,13 @@ fn vault_change(
         project: project.clone(),
         superseded: Vec::new(),
     };
-    let Some(new) = change(&old)? else {
+    let Some(mut new) = change(&old)? else {
         return Ok((written(rev), old, Vec::new()));
     };
+    // A task the owner adds or ticks is a hand edit, so the next handoff keeps it
+    if !access.is_owner() {
+        new = write::restamp(&old, new);
+    }
 
     land(cx, db, file, &old, &new, key, |tx, hash| {
         tx.execute(

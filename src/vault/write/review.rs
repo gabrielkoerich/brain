@@ -2,22 +2,20 @@
 
 use std::error;
 use std::fmt::{self, Display, Formatter};
-use std::fs;
-use std::io::ErrorKind;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use regex::Regex;
-use rusqlite::{OptionalExtension, Transaction};
 use serde::Deserialize;
 
 use super::WriteDeny;
 use super::files::{
     NoteText, body_of, check_token, commit_indexed, config, doc_id, ensure_trailing_nl,
-    ensure_writable, file_of, load_by_path, path_taken, provenance, render_note, rewrite,
-    sha256_hex, vault_source,
+    ensure_writable, file_of, indexed_as, load_by_path, path_taken, provenance, read_note,
+    render_note, rewrite, vault_source,
 };
 use super::keys::{Grant, cached, replay_out};
+use super::mark::text_hash;
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut};
 use crate::store::errors::{BadQuery, check_slug};
@@ -225,19 +223,6 @@ fn split(body: &str) -> (String, String) {
     (own.join("\n\n"), added.join("\n\n"))
 }
 
-fn hash_of(own: &str) -> String {
-    // The prefix keeps a hash of digits alone a string in YAML
-    format!("sha256-{}", &sha256_hex(own.as_bytes())[..16])
-}
-
-fn indexed_hash(tx: &Transaction<'_>, path: &str) -> Result<Option<String>> {
-    Ok(tx
-        .query_row("SELECT hash FROM docs WHERE path = ?1", [path], |row| {
-            row.get(0)
-        })
-        .optional()?)
-}
-
 pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Result<ApplyOut> {
     req.check()?;
     check_token(&req.idempotency_key, "idempotency_key")?;
@@ -261,11 +246,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
 
     let row = load_by_path(&tx, &path)?;
     let file = file_of(config, &path)?;
-    let old = match fs::read_to_string(&file) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("read {}", file.display())),
-    };
+    let old = read_note(&file)?;
     let kept = split_and_parse(old.as_deref().unwrap_or_default()).0;
     // The index can lag behind a hand edit, so the note must be this project's in both
     let disk = old.as_deref().map(|text| parse(&file, text));
@@ -282,7 +263,7 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
         })
         // Frontmatter that does not parse hides the scope, the status and the always-rule
         || kept.warning.is_some()
-        || path_taken(&cx.personal.unchecked_transaction()?, &path)?;
+        || path_taken(cx.personal, &path)?;
     // The answer of a missing grant, so it tells nothing of a note the caller may not see
     if elsewhere {
         return Err(AclDeny.into());
@@ -316,15 +297,13 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     let (own, added) = split(&body_of(old.as_deref().unwrap_or_default()));
     let allowed = match (&old, req.rev) {
         // A rev vouches for the file only while the index holds that same file
-        (Some(old), Some(given)) => {
-            given == rev && indexed_hash(&tx, &path)? == Some(sha256_hex(old.as_bytes()))
-        }
+        (Some(old), Some(given)) => given == rev && indexed_as(&tx, &path, old.as_bytes())?,
         (None, given) => row.is_none() && given.is_none(),
         (Some(_), None) => {
             // Where case does not tell two names apart, the file can be another session's
             (row.is_some() || kept.source.as_ref() == Some(&source_ref))
                 && kept.mapping.get(HASH_KEY).and_then(|value| value.as_str())
-                    == Some(&hash_of(&own))
+                    == Some(&text_hash(&own))
         }
     };
     if !allowed {
@@ -370,11 +349,11 @@ pub(super) fn review_in(cx: &ApplyCx<'_>, req: &Review, access: &Access) -> Resu
     };
     let mut redacted = redact::redact(&content);
     // The hash is of the text the file holds, so it comes after the redaction
-    let hash = hash_of(&split(&body_of(&redacted.text)).0);
+    let hash = text_hash(&split(&body_of(&redacted.text)).0);
     redacted.text = upsert_fields(&redacted.text, &[(HASH_KEY, &hash)]);
     commit_indexed(
         cx,
-        tx,
+        (Db::Index, tx),
         source,
         &path,
         &redacted,

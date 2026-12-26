@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Config, Source};
 use crate::store::catalog::{self, Snapshot, broken_dst, is_external, resolved_dst};
-use crate::store::db::Writer;
+use crate::store::db::{Apply, ApplyCx, ApplyOut, RowMoved, Writer};
 use crate::store::errors::Unreadable;
 use crate::store::index::{
-    Grew, Indexed, Tail, db_for, doc_hash, indexed_file, prepare, read_text, row_scope, sha256_hex,
-    skip_vault_path,
+    Grew, Indexed, Tail, db_for, doc_hash, index_now, indexed_file, prepare, read_text, row_scope,
+    sha256_hex, skip_vault_path,
 };
 use crate::store::jobs::{Findings, Outcome, SourceMissing};
 use crate::store::sqlite::{self, Db, open_reader};
@@ -21,6 +21,7 @@ use crate::text::marks::summary_ranges;
 use crate::upkeep::probe::{Answer, WAIT};
 use crate::vault::compaction;
 use crate::vault::session::TailJob;
+use crate::vault::write::{finish, nothing_written};
 use crate::{
     LinkKind, parse,
     text::{frontmatter, redact},
@@ -579,7 +580,8 @@ fn index_only(
         if lane.is_some() && source.name == config::SESSIONS && !summary_ranges(&text).is_empty() {
             summarized.push(path_key.clone());
         }
-        to_upsert.push(prepare(source, file, path_key, hash, &text, &existing));
+        let prep = prepare(source, file, path_key, hash, &text, &existing);
+        to_upsert.push((source, file, prep));
     }
 
     for (path, rows) in &existing {
@@ -613,7 +615,7 @@ fn index_only(
     }
 
     let mut upserted = Vec::new();
-    for prep in to_upsert {
+    for (source, file, prep) in to_upsert {
         if let Some(rows) = existing.get(&prep.doc.path) {
             for row in rows {
                 if row.db != prep.db {
@@ -633,7 +635,18 @@ fn index_only(
                 redact::event_payload(&prep.doc.path, &prep.redacted),
             ))
         };
-        let id = writer.upsert_doc_tasks(db, prep.doc, prep.chunks, prep.tasks, event)?;
+        let id = match writer.upsert_doc_tasks(db, prep.doc, prep.chunks, prep.tasks, event) {
+            Ok(id) => id,
+            Err(err) if err.is::<RowMoved>() => {
+                writer.apply(Box::new(FileAgain {
+                    source: source.clone(),
+                    file: file.clone(),
+                }))?;
+                stats.upserted += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         writer.set_meta(db, id, meta)?;
         upserted.push((db, id, path, links));
         stats.upserted += 1;
@@ -678,6 +691,23 @@ fn index_only(
         deferred: plan.deferred,
         walked,
     })
+}
+
+/// Reads and indexes one file on the writer, for a file a write changed while the pass held its old text
+struct FileAgain {
+    source: Source,
+    file: PathBuf,
+}
+
+impl Apply for FileAgain {
+    fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
+        finish(
+            index_now(cx, &self.source, &[self.file]).map(|embeds| ApplyOut {
+                embeds,
+                ..nothing_written()
+            }),
+        )
+    }
 }
 
 /// Whether either database holds a doc of the source `name`
@@ -1790,7 +1820,13 @@ scope = "finance"
             kept.len(),
             before.len()
         );
-        let embedded = texts.lock().unwrap().len();
+        // The fixture's personal notes can still embed after the session's first vectors are in
+        let embedded = texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|text| text.contains("Turn ") || text.contains("word"))
+            .count();
         assert_eq!(embedded, after.len() - kept.len());
         assert!(embedded < before.len(), "re-embedded {embedded} chunks");
     }

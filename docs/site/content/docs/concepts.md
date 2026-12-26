@@ -41,6 +41,22 @@ Each client's token carries **grants** that say which scopes and projects it may
 
 A note is one markdown file with optional frontmatter. Agents write notes with `remember`, change one section with `edit`, and retire one with `forget`, which marks it superseded and records the reason. Every note has a revision, `rev`. An edit that sends an old `rev` fails with a conflict, so no write overwrites another one silently.
 
+You can edit any vault file in your own editor while agents write. Before a write changes a note, brain compares the file with its index. When you changed the file and the index has not seen it yet, brain indexes your text first, which raises the `rev`. The agent's `edit` or `forget` then fails with a conflict, and the agent reads your text before it tries again.
+
+`handoff` takes no `rev`, since a hand edit must not fail the last call of a session. It replaces the note, and when you changed the file, it keeps your version in the vault's `inbox/` as `conflict-<hash>.md`, a note that names the handoff it came from. The copy has the scope and project of the original. When the old text names no scope that brain knows, the copy is `personal`. The next pass over the inbox files the copy under `docs/` like any other drop, and `inbox/labeled-<date>.md` says where.
+
+To tell your text from an agent's, brain writes a hash of the note into the frontmatter of a handoff, as `handoff_hash`. It covers the text and the frontmatter, except `status` and the dates decay sets. An agent's handoff over another agent's gets no copy. A handoff from a brain version without the hash gets one copy when brain has no record that it wrote the text.
+
+`brain save` marks the notes it makes of Claude memory files the same way, with `memory_hash`. When you changed such a note, the next version of the memory file waits in the inbox and your note stays. `brain import claude-memory` does not check: it overwrites the note when the memory file changed, and your edit is lost.
+
+`handoff`, a learning and a saved Claude memory file are refused as forbidden in these cases:
+
+- You moved the file to the `personal` or `finance` scope, or the file is not UTF-8 text.
+- You gave the note to a project or scope the caller may not write.
+- You set `always: true` and the caller is no admin of the note. Nobody adds a learning to an always-rule, and a handoff brain takes from a session or a compaction summary leaves the rule as it is.
+
+A learning is also refused when its `entries.md` does not name the scope it belongs to. `remember` never replaces a file it does not know, and writes `<name>--proposal.md` beside it. `inbox/proposed-always.md` is a generated list that brain rewrites, so do not write in it.
+
 Some notes have a special role.
 
 | Note | What it does |

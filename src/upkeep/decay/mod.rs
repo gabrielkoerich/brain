@@ -22,11 +22,13 @@ use self::refs::{broken_refs, reap};
 use crate::clock::{format_day, parse_day};
 use crate::config::Config;
 use crate::parse;
+use crate::store::acl::Access;
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
 use crate::store::jobs::{Findings, Run};
 use crate::store::sqlite::Db;
 use crate::text::marks::REVIEW_TYPE;
 use crate::upkeep::report::{deserialize_path, serialize_path};
+use crate::vault::write::{caught_up_doc, finish};
 
 const STALE_SCORE: f64 = 0.3;
 const STALE_DAYS: i64 = 90;
@@ -258,18 +260,14 @@ impl Apply for ReportJob {
 
 impl Apply for RestoreJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
-        match restore_in(cx, &self.id) {
-            Ok(written) => ApplyOut {
-                result: Ok(written),
+        // A restore rewrites the status and the hash only, so an edit the index missed would stay unindexed
+        finish(caught_up_doc(cx, (&self.id, &Access::all()), || {
+            Ok(ApplyOut {
+                result: Ok(restore_in(cx, &self.id)?),
                 embeds: Vec::new(),
                 changed: true,
-            },
-            Err(err) => ApplyOut {
-                result: Err(err),
-                embeds: Vec::new(),
-                changed: false,
-            },
-        }
+            })
+        }))
     }
 }
 
