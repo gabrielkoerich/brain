@@ -14,7 +14,7 @@ use crate::store::acl::Access;
 use crate::store::db::Writer;
 use crate::store::index::keep_in_inbox;
 use crate::text::frontmatter::{
-    Frontmatter, split_and_parse, split_raw, upsert_fields, upsert_rendered, yaml_list, yaml_scalar,
+    Frontmatter, split_and_parse, split_raw, upsert_rendered, yaml_list, yaml_scalar,
 };
 use crate::vault::label::{self, NEIGHBORS, UNSORTED};
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
     text::redact,
 };
 
-/// `labeled_by` of an upload that gets no labels, since they come from notes its caller may not read
+/// `labeled_by` of an upload that names some of its labels
 const UPLOAD: &str = "upload";
 /// The folders of `inbox/` that hold what clients other than the owner sent. An older brain leaves them alone
 pub(crate) const UPLOADS: [(&str, Sender); 2] = [
@@ -130,7 +130,7 @@ fn drain_with(config: &Config, writer: Option<&Writer>) -> Result<(Stats, Vec<Fi
         }
         if is_markdown(&file) {
             // A note that cannot take a scope waits in inbox, or the vault source would make it global
-            match ingest_markdown(config, writer, &file, &rel) {
+            match ingest_markdown(config, writer, &file, &rel, from) {
                 Ok(done) => {
                     filed.push(done);
                     stats.moved += 1;
@@ -242,11 +242,6 @@ fn withheld(access: &Access, fm: &Frontmatter) -> Vec<(&'static str, Value)> {
     if fm.always == Some(true) && !admin {
         out.push(("always", false.into()));
     }
-    let labeled = fm.labeled_by.as_deref().is_none_or(|by| by == NEIGHBORS);
-    // A label can come from a note the caller may not read, so a note it may read gets none
-    if labeled && (shared || access.opens_personal()) {
-        out.push(("labeled_by", UPLOAD.into()));
-    }
     out
 }
 
@@ -290,7 +285,7 @@ fn as_body(fm: &Frontmatter, text: &str) -> String {
     } else {
         "personal"
     };
-    format!("---\nscope: {scope}\nlabeled_by: {UPLOAD}\n---\n\n{text}")
+    format!("---\nscope: {scope}\n---\n\n{text}")
 }
 
 /// Stores an upload under a name `safe_name` gave or that needs no check, and runs `claim` with its
@@ -326,13 +321,14 @@ fn ingest_markdown(
     writer: Option<&Writer>,
     file: &Path,
     rel: &str,
+    from: Sender,
 ) -> Result<Filed> {
     let bytes = fs::read(file).with_context(|| format!("read {}", file.display()))?;
     let text = str::from_utf8(&bytes).context("not utf-8")?;
     check_frontmatter(text)?;
     let attach_dest = write_unique(&config.vault.join("attachments"), rel, &bytes)?;
     let attach_rel = rel_to(&config.vault, &attach_dest);
-    let done = file_doc(config, writer, rel, rel, text, &attach_rel)?;
+    let done = file_doc(config, writer, rel, rel, text, &attach_rel, from)?;
     fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
     Ok(done)
 }
@@ -374,9 +370,6 @@ fn ingest_extracted(
     if let Some(found) = &described {
         markdown = image::markdown(&title_of(rel), &attach_rel, found);
     }
-    if from == Sender::Reader {
-        markdown = upsert_fields(&markdown, &[("labeled_by", UPLOAD)]);
-    }
     let done = file_doc(
         config,
         writer,
@@ -384,6 +377,7 @@ fn ingest_extracted(
         &format!("{rel}.md"),
         &markdown,
         &attach_rel,
+        from,
     )?;
     fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
     Ok(done)
@@ -402,6 +396,7 @@ fn file_doc(
     note_rel: &str,
     markdown: &str,
     attach_rel: &str,
+    from: Sender,
 ) -> Result<Filed> {
     let (fm, body) = split_and_parse(markdown);
     let relabel = fm.labeled_by.as_deref() == Some(NEIGHBORS);
@@ -426,8 +421,15 @@ fn file_doc(
     let labels = if locked || (topic_by_owner && own_tags && own_scope) {
         None
     } else {
+        let shared = own_scope && matches!(fm.scope.as_deref(), Some("global" | "project"));
+        // Labels tell of the notes they come from, so its sender may read those or not the new note
+        let access = match from {
+            Sender::Owner => Access::all(),
+            Sender::Client if !shared => Access::all(),
+            Sender::Client | Sender::Reader => Access::global(),
+        };
         let text = redact::redact(&body).text;
-        Some(label::label(config, writer, &text)?)
+        Some(label::label(config, writer, &text, &access)?)
     };
 
     let labeled_topic = labels.as_ref().and_then(|labels| labels.topic.clone());
@@ -464,7 +466,11 @@ fn file_doc(
             fields.push(("tags", yaml_list(&labels.tags)));
         }
         let by = if topic_by_owner || own_tags || own_scope {
-            "owner"
+            if from == Sender::Owner {
+                "owner"
+            } else {
+                UPLOAD
+            }
         } else {
             NEIGHBORS
         };

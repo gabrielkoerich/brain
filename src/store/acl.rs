@@ -145,6 +145,19 @@ impl Access {
         }
     }
 
+    /// Read on the `global` notes, which every caller that may write to `global` has
+    pub fn global() -> Self {
+        Self {
+            unrestricted: false,
+            grants: vec![Grant {
+                all_scopes: false,
+                scopes: vec!["global".into()],
+                project: None,
+                perm: Perm::Read,
+            }],
+        }
+    }
+
     /// What both callers may do, for one write made from the input of two
     #[must_use]
     pub fn meet(&self, other: &Self) -> Self {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::config::{self, Config, Scope, Source};
 use crate::store::acl::Access;
@@ -65,8 +65,14 @@ pub(crate) struct Labels {
     pub neighbors: Vec<String>,
 }
 
-pub(crate) fn label(config: &Config, writer: Option<&Writer>, text: &str) -> Result<Labels> {
-    Ok(vote(&neighbors(config, writer, text)?))
+/// Labels from the notes `access` may read
+pub(crate) fn label(
+    config: &Config,
+    writer: Option<&Writer>,
+    text: &str,
+    access: &Access,
+) -> Result<Labels> {
+    Ok(vote(&neighbors(config, writer, text, access)?))
 }
 
 /// The vector pass runs when the writer has an embedder and the index has a full vector set,
@@ -75,15 +81,16 @@ pub(crate) fn neighbors(
     config: &Config,
     writer: Option<&Writer>,
     text: &str,
+    access: &Access,
 ) -> Result<Vec<Neighbor>> {
     if let Some(writer) = writer
-        && let Some(found) = by_vector(config, writer, text)?
+        && let Some(found) = by_vector(config, writer, text, access)?
         && !found.is_empty()
     {
         return Ok(found);
     }
 
-    by_keyword(config, text)
+    by_keyword(config, text, access)
 }
 
 pub(crate) fn vote(neighbors: &[Neighbor]) -> Labels {
@@ -204,7 +211,12 @@ pub(crate) fn kind(rel: &str, text: &str) -> &'static str {
     }
 }
 
-fn by_vector(config: &Config, writer: &Writer, text: &str) -> Result<Option<Vec<Neighbor>>> {
+fn by_vector(
+    config: &Config,
+    writer: &Writer,
+    text: &str,
+    access: &Access,
+) -> Result<Option<Vec<Neighbor>>> {
     let head: String = text.chars().take(EMBED_CHARS).collect();
     // The writer embeds the backlog in the same loop, so a late vector falls back to keywords
     let Ok(QueryVector::Ready(query)) = writer.embed_query_within(&head, VECTOR_WAIT) else {
@@ -221,7 +233,7 @@ fn by_vector(config: &Config, writer: &Writer, text: &str) -> Result<Option<Vec<
                 hide_agents: config.hidden_agents(),
                 ..Filters::default()
             },
-            &Access::all(),
+            access,
             CHUNK_POOL,
         )?
         else {
@@ -253,7 +265,7 @@ fn by_vector(config: &Config, writer: &Writer, text: &str) -> Result<Option<Vec<
 
 /// Term-frequency cosine against each note the keyword query finds. No idf, since the pool is
 /// too small to estimate it, so stopwords and short words are dropped instead
-fn by_keyword(config: &Config, text: &str) -> Result<Vec<Neighbor>> {
+fn by_keyword(config: &Config, text: &str, access: &Access) -> Result<Vec<Neighbor>> {
     let drop = terms(text);
     let mut top: Vec<(&String, &usize)> = drop.iter().collect();
     top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -267,18 +279,19 @@ fn by_keyword(config: &Config, text: &str) -> Result<Vec<Neighbor>> {
         return Ok(Vec::new());
     }
 
+    let (readable, args) = access.sql();
     let mut scores = HashMap::new();
     for (db, path) in dbs(config) {
         let conn = open_reader(&path)?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT c.doc_id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
-             WHERE chunks_fts MATCH ?1 ORDER BY rank LIMIT ?2",
-        )?;
+             JOIN docs d ON d.id = c.doc_id
+             WHERE chunks_fts MATCH ?{readable} ORDER BY rank LIMIT {KEYWORD_POOL}"
+        ))?;
         let ids = stmt
-            .query_map(
-                rusqlite::params![query, i64::try_from(KEYWORD_POOL)?],
-                |row| row.get::<_, i64>(0),
-            )?
+            .query_map(params_from_iter([&query].into_iter().chain(&args)), |row| {
+                row.get::<_, i64>(0)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for doc_id in ids {
             if scores.contains_key(&(db, doc_id)) {
@@ -584,8 +597,13 @@ mod tests {
         .unwrap();
         let _release = Release(release);
         let started = Instant::now();
-        let found =
-            neighbors(&config, Some(&writer), "leveraged futures margin positions").unwrap();
+        let found = neighbors(
+            &config,
+            Some(&writer),
+            "leveraged futures margin positions",
+            &Access::all(),
+        )
+        .unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{:?}",
@@ -662,7 +680,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            by_vector(&config, &writer, "a slow query")
+            by_vector(&config, &writer, "a slow query", &Access::all())
                 .unwrap()
                 .is_some()
         );

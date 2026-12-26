@@ -1294,6 +1294,10 @@ fn an_upload_shows_its_caller_no_label_of_a_note_it_may_not_read() {
             .join("investment/lots.md"),
         "---\nscope: finance\ntags: [lots]\n---\n\nTax lots of brokerage shares, dividends and realized gains.\n",
     );
+    write(
+        &tree.config.vault.join("docs/baking/bread.md"),
+        "---\nscope: global\ntags: [flour]\n---\n\nSourdough bread with rye flour, water and salt.\n",
+    );
     let dropper = token::add(&tree.config, "dropper").unwrap();
     let diarist = token::add(&tree.config, "diarist").unwrap();
     let owner = token::add(&tree.config, "owner").unwrap();
@@ -1305,11 +1309,14 @@ fn an_upload_shows_its_caller_no_label_of_a_note_it_may_not_read() {
     let words = "Tax lots of brokerage shares, dividends and realized gains";
     let named = format!("---\nscope: global\n---\n\n{words}\n");
     let docx = docx_of(&[words]);
+    let bread = "---\nscope: global\n---\nSourdough bread with rye flour and salt.\n";
     for (token, name, body) in [
         (&dropper, "named.md", named.as_bytes()),
         (&dropper, "unnamed.md", words.as_bytes()),
         (&diarist, "diary.md", words.as_bytes()),
         (&diarist, "diary.docx", &docx),
+        (&dropper, "loaf.md", bread.as_bytes()),
+        (&diarist, "crust.md", bread.as_bytes()),
         (&owner, "owner.md", named.as_bytes()),
     ] {
         let (status, body) = upload(&base, Some(token), name, body.to_vec());
@@ -1332,6 +1339,11 @@ fn an_upload_shows_its_caller_no_label_of_a_note_it_may_not_read() {
             labeled,
             "{name}: {text}"
         );
+    }
+    // A global note is no secret to a client that writes to `global`
+    for name in ["baking/loaf.md", "baking/crust.md"] {
+        let text = fs::read_to_string(docs.join(name)).unwrap();
+        assert!(text.contains("tags: [flour]"), "{name}: {text}");
     }
 }
 
