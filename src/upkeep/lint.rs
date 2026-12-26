@@ -491,7 +491,9 @@ fn conn_of<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a Connection {
 
 /// Whether a finding names a private note, as itself or as the other side of a contradiction
 fn names_private(finding: &Finding, private: &HashSet<String>) -> bool {
-    let other = finding.detail.split('`').nth(1);
+    // A path can hold a backtick itself
+    let quoted = finding.detail.split_once('`').map(|(_, rest)| rest);
+    let other = quoted.and_then(|rest| Some(rest.rsplit_once('`')?.0));
     private.contains(&finding.path)
         || (finding.kind == Kind::Contradiction && other.is_some_and(|path| private.contains(path)))
 }
@@ -664,7 +666,7 @@ mod tests {
         );
         put(
             &vault,
-            "notes/zplum-late.md",
+            "notes/zplum`late.md",
             &rule("global", "Never", "2026-01-01"),
         );
         put(
@@ -681,7 +683,7 @@ mod tests {
         );
         put(
             &vault,
-            "notes/zplum-late.md",
+            "notes/zplum`late.md",
             &rule("personal", "Never", "2026-01-01"),
         );
 
