@@ -789,6 +789,34 @@ impl Scope {
             _ => None,
         }
     }
+
+    /// The one fewer clients may read, `finance` being the last
+    #[must_use]
+    pub fn narrower(self, other: Self) -> Self {
+        let rank = |scope| match scope {
+            Self::Global => 0,
+            Self::Project => 1,
+            Self::Personal => 2,
+            Self::Finance => 3,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+
+    /**
+     * Reads a scope that is no exact name: each word in it, in any case, with `None` for one that
+     * is no scope. Broken frontmatter gives the line as it stands, so the key itself is no word of it
+     **/
+    pub fn words(named: &str) -> impl Iterator<Item = Option<Self>> {
+        named
+            .split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|word| !word.is_empty() && word != "scope")
+            .map(|word| Self::parse_name(&word))
+    }
 }
 
 impl Extract {
@@ -916,6 +944,11 @@ impl Source {
             }
         }
         self.scope
+    }
+
+    /// The docs of a repository, where `scope: api` is a word of that repository and no typing mistake
+    pub fn is_repo(&self) -> bool {
+        self.read_only && !self.ui_writable && self.project.is_some()
     }
 
     pub fn rel(&self, path: impl AsRef<Path>) -> String {
