@@ -12,8 +12,8 @@ use crate::store::catalog::{self, Snapshot, broken_dst, is_external, resolved_ds
 use crate::store::db::{Apply, ApplyCx, ApplyOut, RowMoved, Writer};
 use crate::store::errors::Unreadable;
 use crate::store::index::{
-    Grew, Indexed, Tail, db_for, doc_hash, index_now, indexed_file, prepare, read_text, row_scope,
-    sha256_hex, skip_vault_path,
+    Grew, Indexed, Tail, db_for, doc_hash, index_now, indexed_file, prepare, read_text, row_always,
+    row_scope, sha256_hex, skip_vault_path, wrong_scope,
 };
 use crate::store::jobs::{Findings, Outcome, SourceMissing};
 use crate::store::sqlite::{self, Db, open_reader};
@@ -248,6 +248,8 @@ struct Pass {
     deferred: Vec<PathBuf>,
     /// Files a full pass walked, per source, which `/health` compares with the rows held
     walked: Vec<(String, u64)>,
+    /// Each file the pass read or found gone, and whether its scope is wrong
+    scopes: Vec<(String, bool)>,
 }
 
 impl Pass {
@@ -267,6 +269,7 @@ impl Pass {
             }
         }
         self.walked.extend(step.walked);
+        self.scopes.extend(step.scopes);
         if let Some(more) = step.unreadable {
             match &mut self.unreadable {
                 Some(known) => known.absorb(more),
@@ -294,6 +297,7 @@ fn report(writer: &Writer, only: Option<&[String]>, result: Result<Pass>) -> Res
         &Findings {
             missing: Some((only, &pass.missing)),
             walked: &pass.walked,
+            scopes: &pass.scopes,
             unjudged: None,
         },
     );
@@ -519,6 +523,7 @@ fn index_only(
         })
         .collect();
     let mut tails = Vec::new();
+    let mut scopes = Vec::new();
     // Session docs whose indexed text holds a compaction summary, for the handoff
     let mut summarized = Vec::new();
     for (source, file) in &plan.files {
@@ -554,6 +559,12 @@ fn index_only(
             stats.skipped += 1;
             continue;
         };
+        if source.name != config::SESSIONS {
+            scopes.push((
+                path_key.clone(),
+                !source.is_repo() && wrong_scope(source, file, &text).is_some(),
+            ));
+        }
         // A session row from before tail hashes holds the file's sha, which still says unchanged
         let rows = existing.get(&path_key);
         if unchanged(source, file, &hash, &text, rows)
@@ -608,6 +619,7 @@ fn index_only(
             continue;
         }
 
+        scopes.push((path.clone(), false));
         for row in rows {
             delete_and_break(writer, row.db, path)?;
             stats.deleted += 1;
@@ -690,6 +702,7 @@ fn index_only(
         unreadable: failed.map(|error| Unreadable::new(unreadable, error)),
         deferred: plan.deferred,
         walked,
+        scopes,
     })
 }
 
@@ -751,7 +764,7 @@ fn grown(file: &Path, rows: Option<&Vec<Indexed>>) -> Option<Grew> {
     tail.check(&mut handle).ok().flatten()
 }
 
-/// True when a stored row has this hash and scope. Only the frontmatter is read for the scope, so
+/// True when a stored row has this hash, scope and always flag. Only the frontmatter is read for the scope, so
 /// an unchanged file skips redaction, chunking and the task scan
 fn unchanged(
     source: &Source,
@@ -765,8 +778,13 @@ fn unchanged(
     };
     let (fm, _) = frontmatter::split_and_parse(text);
     let scope = row_scope(source, file, fm.scope.as_deref());
-    rows.iter()
-        .any(|row| row.hash == hash && row.db == db_for(scope) && row.scope == scope.as_str())
+    let always = row_always(source, fm.always);
+    rows.iter().any(|row| {
+        row.hash == hash
+            && row.db == db_for(scope)
+            && row.scope == scope.as_str()
+            && row.always == always
+    })
 }
 
 pub(crate) fn walk_files(source: &Source, vault: &Path) -> Result<Vec<PathBuf>> {
@@ -832,11 +850,12 @@ fn load_existing(
                 scope: row.get(3)?,
                 id: row.get(4)?,
                 linked: row.get(5)?,
+                always: row.get(6)?,
             });
             Ok(())
         };
         let Some((paths, folders)) = only else {
-            let mut stmt = conn.prepare("SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id) FROM docs")?;
+            let mut stmt = conn.prepare("SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id), always FROM docs")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 add(row)?;
@@ -844,7 +863,7 @@ fn load_existing(
             continue;
         };
         let mut exact = conn.prepare(
-            "SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id)
+            "SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id), always
              FROM docs WHERE path = ?1",
         )?;
         for key in paths.iter().chain(folders) {
@@ -854,7 +873,7 @@ fn load_existing(
             }
         }
         let mut below = conn.prepare(
-            "SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id)
+            "SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id), always
              FROM docs WHERE path > ?1 || '/' AND path < ?1 || '0'",
         )?;
         for folder in folders {

@@ -85,7 +85,7 @@ The server runs decay and consolidate each night, see [`[nightly]`](@/docs/confi
 |---|---|---|
 | `decay` | Score notes and move them through stale and archived. `--dry-run` only writes the report, if there are moves | `brain decay --dry-run` |
 | `consolidate` | Promote shared rules, merge duplicates, fix relative dates, cap indexes and compile learnings | `brain consolidate --dry-run` |
-| `lint` | Find contradictions, stale claims and orphan notes, and check the always-rules caps | `brain lint` |
+| `lint` | Find contradictions, stale claims, orphan notes and wrong scopes, and check the always-rules caps. `--scopes` lists only the notes with a [wrong scope](@/docs/concepts.md#scopes-and-projects). It reads the files alone, so it runs beside a server of another release | `brain lint --scopes` |
 | `restore` | Put an archived or pruned note back to active | `brain restore index:12` |
 | `relink` | Read the links of every note again and write them, with no chunking or embedding | `brain relink` |
 | `forget-source` | Delete the indexed notes of a source that is empty or gone on purpose | `brain forget-source blog` |

@@ -1,6 +1,12 @@
 use serde_yaml::Value;
 
+use crate::config::Scope;
 use crate::text::props;
+
+/// The scope of a block that names one brain cannot read. It is no exact name, so it only narrows
+const UNREAD: &str = "scope: unread";
+/// The same, for a block that says `finance` somewhere
+pub(crate) const UNREAD_FINANCE: &str = "scope: unread, finance";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Frontmatter {
@@ -63,9 +69,23 @@ pub(crate) fn upsert_rendered(content: &str, fields: &[(&str, String)]) -> Strin
     out
 }
 
+/// The scope and the always-rule a damaged block names, for a note that gets a new block above it.
+/// The scope keeps its wrong spelling, so the owner still sees it and it still only narrows
+pub(crate) fn carried(content: &str) -> Vec<(&'static str, String)> {
+    let fm = split_and_parse(content).0;
+    let mut out = Vec::new();
+    if fm.warning.is_some() {
+        out.extend(fm.scope.map(|scope| ("scope", yaml_scalar(&scope))));
+        out.extend(fm.always.map(|always| ("always", always.to_string())));
+    }
+    out
+}
+
 fn with_new_frontmatter(content: &str, fields: &[(&str, String)]) -> String {
     let mut out = String::from("---\n");
-    for (key, value) in fields {
+    let mut kept = carried(content);
+    kept.retain(|(key, _)| fields.iter().all(|(set, _)| set != key));
+    for (key, value) in kept.iter().chain(fields) {
         out.push_str(key);
         out.push_str(": ");
         out.push_str(value);
@@ -137,29 +157,159 @@ pub(crate) fn split_and_parse(content: &str) -> (Frontmatter, String) {
 
 fn split_frontmatter(content: &str) -> (Frontmatter, String) {
     let Some(after_open) = strip_open_fence(content) else {
-        return (Frontmatter::default(), content.to_string());
+        let mut fm = damaged(damaged_block(content).unwrap_or_default());
+        if fm.scope.is_some() || fm.always.is_some() {
+            fm.warning = Some("frontmatter fence is damaged".to_string());
+        }
+        return (fm, content.to_string());
     };
 
     let Some((yaml, body)) = find_closing_fence(after_open) else {
         return (
             Frontmatter {
                 warning: Some("frontmatter block is not closed".to_string()),
-                ..Frontmatter::default()
+                ..damaged(damaged_block(content).unwrap_or(after_open))
             },
             content.to_string(),
         );
     };
 
     match parse_yaml(yaml) {
-        Ok(fm) => (fm, body.to_string()),
+        Ok(mut fm) => {
+            fm.scope = fm.scope.map(|named| known_or_unread(named, yaml));
+            (fm, body.to_string())
+        }
         Err(message) => (
             Frontmatter {
                 warning: Some(message),
-                ..Frontmatter::default()
+                ..damaged(yaml)
             },
             body.to_string(),
         ),
     }
+}
+
+/// A line of dashes alone, as a fence with a dash too many or a space after it
+fn is_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.chars().count() > 1
+        && line
+            .chars()
+            .all(|c| matches!(c, '-' | '\u{2013}' | '\u{2014}'))
+}
+
+/// The key and the value of a `key: value` line, however it is indented, quoted or opened
+fn key_value(line: &str) -> Option<(String, &str)> {
+    let (key, value) = line.split_once([':', '='])?;
+    let key = key.trim_matches(|c: char| !c.is_alphanumeric());
+    let word = key
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    (word && !key.is_empty()).then_some((key.to_lowercase(), value))
+}
+
+/**
+ * The lines that were meant as frontmatter when the fences do not say so: the text after a line of
+ * dashes up to the next one, or `key: value` lines at the top that end at one. A text that opens
+ * with a rule and has no other gives all of it, so a scope in it is seen however far down it is
+ **/
+fn damaged_block(content: &str) -> Option<&str> {
+    let content = content.trim_start();
+    let first = content.split_inclusive('\n').next()?;
+    let fenced = is_rule(first);
+    let block = if fenced {
+        &content[first.len()..]
+    } else {
+        content
+    };
+    let mut end = 0;
+    for line in block.split_inclusive('\n') {
+        if is_rule(line) {
+            return Some(&block[..end]);
+        }
+        if !fenced && key_value(line).is_none() && !line.trim_start().starts_with("- ") {
+            return None;
+        }
+        end += line.len();
+    }
+    fenced.then_some(block)
+}
+
+/// A scope brain knows in some case, or names nothing, stays. Any other one becomes `UNREAD`
+fn known_or_unread(named: String, block: &str) -> String {
+    if named.trim().is_empty() || Scope::parse_loose(&named).is_some() {
+        return named;
+    }
+
+    let finance = block
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("finance"));
+    if finance { UNREAD_FINANCE } else { UNREAD }.to_string()
+}
+
+/// What follows the word `scope` when a line starts with it, however it is indented, quoted or opened
+fn after_scope(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let (word, rest) = line.split_at_checked("scope".len())?;
+    let ends = !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-');
+    (word.eq_ignore_ascii_case("scope") && ends)
+        .then(|| rest.trim().trim_start_matches([':', '=']).trim())
+}
+
+/**
+ * What a block that is no YAML still says of who may read the note and of the always-rule. Its scope
+ * is read only from one line that holds one known name, with a key or the end of the block after it.
+ * Any other line that starts with `scope` is `UNREAD`. The key stays on a scope that is read, so it
+ * is never an exact name and only narrows
+ **/
+fn damaged(block: &str) -> Frontmatter {
+    let mut fm = Frontmatter::default();
+    let mut lines = block.lines().peekable();
+    while let Some(line) = lines.next() {
+        let (key, value) = key_value(line).unwrap_or_default();
+        let named = if key == "scope" {
+            Some(value.trim())
+        } else {
+            after_scope(line)
+        };
+        // A later line never takes away a private scope that was read
+        let private = fm.scope.as_deref().and_then(Scope::parse_loose);
+        let private = matches!(private, Some(Scope::Personal | Scope::Finance));
+        if let Some(value) = named.filter(|_| !private) {
+            let ends = lines.peek().is_none_or(|next| {
+                next.starts_with(char::is_alphanumeric) && key_value(next).is_some()
+            });
+            let named = if ends && fm.scope.is_none() {
+                format!("scope: {value}")
+            } else {
+                UNREAD.to_string()
+            };
+            fm.scope = Some(known_or_unread(named, block));
+        }
+        let flag = value.split('#').next().unwrap_or_default();
+        if key == "always" && matches!(flag.trim(), "true" | "yes") {
+            fm.always = Some(true);
+        }
+    }
+    fm
+}
+
+/// The scope a mapping names. A key in another case or a value that is no string is never an exact
+/// name, so it is kept with its key and only narrows
+fn map_scope(value: &Value) -> Option<String> {
+    match value.get("scope") {
+        Some(Value::Null) => return None,
+        Some(Value::String(_) | Value::Number(_) | Value::Bool(_)) => {
+            return map_string(value, "scope");
+        }
+        _ => {}
+    }
+
+    let (_, named) = value.as_mapping()?.iter().find(|(key, _)| {
+        key.as_str()
+            .is_some_and(|key| key.trim().eq_ignore_ascii_case("scope"))
+    })?;
+    (!named.is_null()).then(|| format!("scope: {}", props::json_of(named)))
 }
 
 fn strip_open_fence(content: &str) -> Option<&str> {
@@ -223,7 +373,7 @@ fn fields_from_mapping(value: &Value) -> Frontmatter {
         name: map_string(value, "name"),
         description: map_string(value, "description"),
         doc_type: map_string(value, "type"),
-        scope: map_string(value, "scope"),
+        scope: map_scope(value),
         project: map_string(value, "project"),
         status: map_string(value, "status"),
         supersedes: map_strings(value, "supersedes"),

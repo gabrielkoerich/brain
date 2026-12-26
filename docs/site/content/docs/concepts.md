@@ -33,6 +33,16 @@ Every note has a **scope**. There are four.
 
 A source has one scope, and `scope_rules` give a folder inside it another one. `personal` and `finance` notes live in `personal.db`, a separate database file from the main index.
 
+A note can name its own scope in its frontmatter, as `scope: personal`. A note that names none has the scope of its folder. Write the name as the table has it. brain reads any other spelling with care:
+
+- A known name in another case, such as `scope: Personal`, can only narrow the scope of the folder. `scope: Global` in a private folder stays private.
+- When the frontmatter is broken, brain reads the scope only from a line that holds one known name, with another key or the end of the frontmatter after it. Such a name can only narrow too.
+- Any other scope, such as `scope: Privat`, a list, or a value on the lines below the key, makes the note `personal`, or `finance` when the frontmatter holds that word. When the closing fence is missing, brain looks for the word in the whole note.
+- A note in a private folder keeps the scope of its folder in all these cases, since `personal` and `finance` are separate grants.
+- In the docs of a repository, a read-only source with a `project`, a word or a list like these belongs to the repository. brain cannot tell it from a private scope, so the note keeps the scope of its folder.
+
+`always: true` in broken frontmatter still makes the note an always-rule, so nobody but an admin can edit it. `brain lint` prints every note with such a scope for the owner, and its report in the inbox holds only their number, since agents can read it. `brain lint --scopes` prints them alone, and `wrong_scopes` in [`/health`](@/docs/operating.md#health) counts them.
+
 A `project` note also names its **project**. Agents work in a repository, and the MCP bridge adds the project from the git remote of the folder the agent runs in. Search can keep only one project's notes, or rank one project higher without dropping the rest.
 
 Each client's token carries **grants** that say which scopes and projects it may read or write. brain applies them inside the database on every query. A prompt or a tool argument can never widen them. See [Access](@/docs/access.md).
@@ -51,7 +61,7 @@ To tell your text from an agent's, brain writes a hash of the note into the fron
 
 `handoff`, a learning and a saved Claude memory file are refused as forbidden in these cases:
 
-- You moved the file to the `personal` or `finance` scope, or the file is not UTF-8 text.
+- You moved the file to the `personal` or `finance` scope, the file names a scope brain does not know, or it is not UTF-8 text.
 - You gave the note to a project or scope the caller may not write.
 - You set `always: true` and the caller is no admin of the note. Nobody adds a learning to an always-rule, and a handoff brain takes from a session or a compaction summary leaves the rule as it is.
 

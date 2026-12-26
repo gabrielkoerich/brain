@@ -971,6 +971,32 @@ fn a_queued_push_the_token_may_not_make_is_kept_aside_and_the_others_land() {
 }
 
 #[test]
+fn health_counts_the_notes_with_a_wrong_scope_until_they_are_mended() {
+    let tree = Tree::new();
+    let writer = Writer::open(&tree.config).unwrap();
+    let server = spawn(
+        tree.config.clone(),
+        writer.clone(),
+        &tree.acl,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let notes = ["a", "b", "c"].map(|name| tree.config.vault.join(format!("notes/{name}.md")));
+    for note in &notes {
+        write(note, "---\nscope: Privat\n---\n\nword\n");
+    }
+    let count = || health_json(&server.base())["wrong_scopes"].clone();
+    ingest::ingest(&tree.config, &writer).unwrap();
+    assert_eq!(count(), 3);
+    write(&notes[0], "---\nscope: personal\n---\n\nword\n");
+    ingest::ingest_paths(&tree.config, &writer, &notes[..1]).unwrap();
+    assert_eq!(count(), 2);
+    fs::remove_file(&notes[1]).unwrap();
+    ingest::ingest(&tree.config, &writer).unwrap();
+    assert_eq!(count(), 1);
+}
+
+#[test]
 fn a_pushed_session_is_never_an_always_rule() {
     let tree = Tree::new();
     let owner = token::add(&tree.config, "owner").unwrap();
