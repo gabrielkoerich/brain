@@ -266,7 +266,16 @@ fn damaged(block: &str) -> Frontmatter {
     let mut fm = Frontmatter::default();
     let mut lines = block.lines().peekable();
     while let Some(line) = lines.next() {
-        if let Some(value) = after_scope(line) {
+        let (key, value) = key_value(line).unwrap_or_default();
+        let named = if key == "scope" {
+            Some(value.trim())
+        } else {
+            after_scope(line)
+        };
+        // A later line never takes away a private scope that was read
+        let private = fm.scope.as_deref().and_then(Scope::parse_loose);
+        let private = matches!(private, Some(Scope::Personal | Scope::Finance));
+        if let Some(value) = named.filter(|_| !private) {
             let ends = lines.peek().is_none_or(|next| {
                 next.starts_with(char::is_alphanumeric) && key_value(next).is_some()
             });
@@ -277,7 +286,6 @@ fn damaged(block: &str) -> Frontmatter {
             };
             fm.scope = Some(known_or_unread(named, block));
         }
-        let (key, value) = key_value(line).unwrap_or_default();
         let flag = value.split('#').next().unwrap_or_default();
         if key == "always" && matches!(flag.trim(), "true" | "yes") {
             fm.always = Some(true);

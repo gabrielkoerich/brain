@@ -1656,93 +1656,359 @@ fn remember_never_takes_a_path_the_other_database_holds() {
     }
 }
 
-/// The top of files with a scope brain does not take as it is, and the scope in a `global` folder
-const WRONG: [(&str, &str); 44] = [
+/// The top of a file, then its scope in a `global` folder, a private folder and a repository, first
+/// on main before brain read a wrong scope at all, as a run of that release gave it, and then now
+type Form = (&'static str, [&'static str; 3], [&'static str; 3]);
+
+const FORMS: [Form; 64] = [
     // The frontmatter parses, and the name is a known one in another case or no scope at all
-    ("---\nscope: Personal\n---\n", "personal"),
-    ("---\nScope: finance\n---\n", "finance"),
-    ("---\nscope: PROJECT\nproject: shop\n---\n", "project"),
-    ("---\nscope: Global\n---\n", "global"),
-    ("---\nscope: Privat\n---\n", "personal"),
-    ("---\nscope: \"-\"\n---\n", "personal"),
-    ("---\nscope: not global\n---\n", "personal"),
-    ("---\nscope: [personal]\n---\n", "personal"),
-    ("---\nscope: [global, project]\n---\n", "personal"),
-    ("---\nscope: [personal, finance]\n---\n", "finance"),
-    ("---\nscope: global\n  finance\n---\n", "finance"),
-    ("---\nscope: global\n  personal\n---\n", "personal"),
+    (
+        "---\nscope: Personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "---\nScope: finance\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
+    (
+        "---\nscope: PROJECT\nproject: shop\n---\n",
+        ["global", "personal", "project"],
+        ["project", "personal", "project"],
+    ),
+    (
+        "---\nscope: Global\n---\n",
+        ["global", "personal", "project"],
+        ["global", "personal", "project"],
+    ),
+    (
+        "---\nscope: Privat\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: \"-\"\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: not global\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: [personal]\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: [global, project]\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: [personal, finance]\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
+    (
+        "---\nscope: global\n  finance\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
+    (
+        "---\nscope: global\n  personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
     // The block is damaged, and the line holds one known word with a key or the end after it
-    ("---\nscope: personal\ntags: [open\n---\n", "personal"),
-    ("---\ntags: [open\nscope: finance\n---\n", "finance"),
-    ("---\ntitle: [\nscope: global\n---\n", "global"),
-    ("---\nname: x\n scope: personal\n---\n", "personal"),
-    ("---\nname: x\nscope personal\n---\n", "personal"),
-    ("---\nscope: personal\n----\n", "personal"),
-    ("--- \nscope: personal\n---\n", "personal"),
-    ("\n---\nscope: personal\n---\n", "personal"),
-    ("tags:\n- one\nscope: personal\n---\n", "personal"),
+    (
+        "---\nscope: personal\ntags: [open\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "---\ntags: [open\nscope: finance\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "finance"],
+    ),
+    (
+        "---\ntitle: [\nscope: global\n---\n",
+        ["global", "personal", "project"],
+        ["global", "personal", "project"],
+    ),
+    (
+        "---\nname: x\n scope: personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "---\nname: x\nscope personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "---\nscope: personal\n----\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "--- \nscope: personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "\n---\nscope: personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "tags:\n- one\nscope: personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
     // The block is damaged and the scope cannot be read
-    ("---\nscope: personal # mine\n\n", "personal"),
-    ("---\nscope: # mine\n  finance\n\n", "finance"),
-    ("---\nscope: personal\nscope: global\n---\n", "personal"),
-    ("---\nscope personal # mine\ntags: [\n---\n", "personal"),
-    ("---\nscope finance # mine\ntags: [\n---\n", "finance"),
-    ("---\nscope - personal\ntags: [\n---\n", "personal"),
-    ("---\ntags: [\nscope\n  personal\n---\n", "personal"),
-    ("---\nscope: global\nscope: finance\n---\n", "finance"),
-    ("---\ntitle: [\nscope: global\n  finance\n---\n", "finance"),
+    (
+        "---\nscope: personal # mine\n\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: # mine\n  finance\n\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
+    (
+        "---\nscope: personal\nscope: global\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "---\nscope personal # mine\ntags: [\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope finance # mine\ntags: [\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
+    (
+        "---\nscope - personal\ntags: [\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\ntags: [\nscope\n  personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: global\nscope: finance\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
+    (
+        "---\ntitle: [\nscope: global\n  finance\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
     (
         "---\ntitle: [\nscope: global\n  personal\n---\n",
-        "personal",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
     ),
-    ("---\ntitle: [\nscope: global\npersonal\n---\n", "personal"),
-    ("---\ntitle: [\nscope:\n  personal\n---\n", "personal"),
-    ("---\ntitle: [\nscope:\n  finance\n---\n", "finance"),
-    ("---\nscope:\n- personal\ntitle: [\n---\n", "personal"),
-    ("---\ntitle: [\nscope: -\n  personal\n---\n", "personal"),
-    ("---\ntitle: [\nscope: \" \"\n  finance\n---\n", "finance"),
-    ("---\nscope: >\n  personal\n\n", "personal"),
+    (
+        "---\ntitle: [\nscope: global\npersonal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\ntitle: [\nscope:\n  personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\ntitle: [\nscope:\n  finance\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
+    (
+        "---\nscope:\n- personal\ntitle: [\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\ntitle: [\nscope: -\n  personal\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\ntitle: [\nscope: \" \"\n  finance\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
+    ),
+    (
+        "---\nscope: >\n  personal\n\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
     (
         "---\nscope: [personal,\n  finance]\ntitle: [\n---\n",
-        "finance",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
     ),
     (
         "---\nscope: \"personal\n  finance\"\ntitle: [\n---\n",
-        "finance",
+        ["global", "personal", "project"],
+        ["finance", "personal", "project"],
     ),
-    ("---\ntitle: [\nscope: \"personal\"\n---\n", "personal"),
-    ("---\ntitle: [\nscope: Privat\n---\n", "personal"),
-    ("---\n{scope: personal, tags: [}\n---\n", "personal"),
-    ("---\ntitle: [\nscope:\n---\n", "personal"),
+    (
+        "---\ntitle: [\nscope: \"personal\"\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\ntitle: [\nscope: Privat\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\n{scope: personal, tags: [}\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\ntitle: [\nscope:\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\n\"scope\": personal\ntags: [\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "---\n'scope': finance\ntags: [\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "finance"],
+    ),
+    (
+        "---\nscope: personal\n- scope\ntags: [\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: finance\ntags: [\n- scope\n---\n",
+        ["global", "personal", "project"],
+        ["finance", "personal", "finance"],
+    ),
+    (
+        "---\nscope: personal\nscope: finance\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "---\nscope:\n- api\n- web\ntitle: [\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: [api,\n  web]\ntitle: [\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    (
+        "---\nscope: api\n---\n",
+        ["global", "personal", "project"],
+        ["personal", "personal", "project"],
+    ),
+    // The scope is an exact name in frontmatter that parses
+    (
+        "---\nscope: global\n---\n",
+        ["global", "global", "global"],
+        ["global", "global", "global"],
+    ),
+    (
+        "---\nscope: project\n---\n",
+        ["project", "project", "project"],
+        ["project", "project", "project"],
+    ),
+    (
+        "---\nscope: personal\n---\n",
+        ["personal", "personal", "personal"],
+        ["personal", "personal", "personal"],
+    ),
+    (
+        "---\nscope: finance\n---\n",
+        ["finance", "finance", "finance"],
+        ["finance", "finance", "finance"],
+    ),
+    (
+        "---\nscope:\n  finance\n---\n",
+        ["finance", "finance", "finance"],
+        ["finance", "finance", "finance"],
+    ),
+    (
+        "---\n\"scope\": \"personal\"\n---\n",
+        ["personal", "personal", "personal"],
+        ["personal", "personal", "personal"],
+    ),
+    // No scope is named
+    (
+        "",
+        ["global", "personal", "project"],
+        ["global", "personal", "project"],
+    ),
+    (
+        "---\nscope:\n---\n",
+        ["global", "personal", "project"],
+        ["global", "personal", "project"],
+    ),
+    (
+        "---\nscope: \"\"\n---\n",
+        ["global", "personal", "project"],
+        ["global", "personal", "project"],
+    ),
+    (
+        "---\ntitle: [\n---\n",
+        ["global", "personal", "project"],
+        ["global", "personal", "project"],
+    ),
+    (
+        "---\n\nThe scope of this plan is personal\n\n",
+        ["global", "personal", "project"],
+        ["global", "personal", "project"],
+    ),
+    (
+        "Scope: this plan\n\nmore\n\n---\n",
+        ["global", "personal", "project"],
+        ["global", "personal", "project"],
+    ),
 ];
 
-const EXACT: [&str; 4] = ["global", "project", "personal", "finance"];
+/// Whether every reader of `now` could read `before`. `personal` and `finance` are separate grants
+fn no_wider(before: &str, now: &str) -> bool {
+    now == before || before == "global" || (before == "project" && now != "global")
+}
 
 #[test]
-fn a_scope_brain_does_not_know_only_narrows_the_scope_of_the_folder() {
+fn no_form_of_a_scope_is_read_more_widely_than_before_brain_read_it() {
     let mut tree = Tree::new();
-    let path = |at: usize| format!("vault/notes/n{at}.md");
-    // The same files in a private folder, where a wrong name must not widen anything
-    let private = |at: usize| format!("notes/n{at}.md");
-    // These name no scope, so they keep the one of the folder
-    let plain = [
-        "",
-        "---\nscope:\n---\n\n",
-        "---\nscope: \"\"\n---\n\n",
-        "---\ntitle: [\n---\n\n",
-        "---\n\nThe scope of this plan is personal\n\n",
-        "Scope: this plan\n\nmore\n\n---\n\n",
-    ];
-    for (at, (front, _)) in WRONG.iter().enumerate() {
-        tree.put(&path(at), format!("{front}word\n"));
-        tree.put(&private(at), format!("{front}word\n"));
-    }
-    for (at, front) in plain.iter().enumerate() {
-        tree.put(&path(100 + at), format!("{front}word\n"));
-    }
-    for scope in EXACT {
-        let text = format!("---\nscope: {scope}\n---\n\nword\n");
-        tree.put(&format!("notes/{scope}.md"), text);
+    let repo = tree.config.vault.with_file_name("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let mut source = tree.config.source("notes").unwrap().clone();
+    source.name = "repo".into();
+    source.path = repo;
+    source.scope = Scope::Project;
+    source.project = Some("shop".into());
+    tree.config.sources.push(source);
+    let folders = ["vault/notes", "notes", "repo"];
+    for (at, (front, ..)) in FORMS.iter().enumerate() {
+        for folder in folders {
+            tree.put(&format!("{folder}/n{at}.md"), format!("{front}\nword\n"));
+        }
     }
     for reindex in [false, true] {
         if reindex {
@@ -1750,19 +2016,13 @@ fn a_scope_brain_does_not_know_only_narrows_the_scope_of_the_folder() {
         } else {
             tree.index();
         }
-        for (at, (front, scope)) in WRONG.iter().enumerate() {
-            let rows = tree.rows(&path(at));
-            assert_eq!(rows.len(), 1, "{front}");
-            assert_eq!(rows[0].2, *scope, "{front}");
-            // `personal` and `finance` are separate grants, so a private folder keeps its own
-            assert_eq!(tree.rows(&private(at))[0].2, "personal", "{front}");
-        }
-        // An exact name in frontmatter that parses moves a note out of a private folder too
-        for scope in EXACT {
-            assert_eq!(tree.rows(&format!("notes/{scope}.md"))[0].2, scope);
-        }
-        for (at, front) in plain.iter().enumerate() {
-            assert_eq!(tree.rows(&path(100 + at))[0].2, "global", "{front}");
+        for (at, (front, before, now)) in FORMS.iter().enumerate() {
+            for (place, folder) in folders.iter().enumerate() {
+                let rows = tree.rows(&format!("{folder}/n{at}.md"));
+                assert_eq!(rows.len(), 1, "{folder} {front}");
+                assert_eq!(rows[0].2, now[place], "{folder} {front}");
+                assert!(no_wider(before[place], &rows[0].2), "{folder} {front}");
+            }
         }
     }
 }
