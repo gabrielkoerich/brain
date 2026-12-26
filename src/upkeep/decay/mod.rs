@@ -262,9 +262,10 @@ impl Apply for RestoreJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
         // A restore rewrites the status and the hash only, so an edit the index missed would stay unindexed
         finish(caught_up_doc(cx, (&self.id, &Access::all()), || {
+            let (written, embeds) = restore_in(cx, &self.id)?;
             Ok(ApplyOut {
-                result: Ok(restore_in(cx, &self.id)?),
-                embeds: Vec::new(),
+                result: Ok(written),
+                embeds,
                 changed: true,
             })
         }))

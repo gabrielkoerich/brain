@@ -8,6 +8,7 @@ use super::apply::rewrite_note;
 use super::refs::{Search, Stop, present_text, reap, rg_present, walk_present};
 use super::*;
 use crate::clock::today;
+use crate::config::{Scope, ScopeRule};
 use crate::read::search::{get_with, search_with};
 use crate::store::acl::Access;
 use crate::store::filters::Filters;
@@ -174,6 +175,11 @@ struct Tree {
 
 impl Tree {
     fn new() -> Self {
+        Self::with(Vec::new())
+    }
+
+    /// With scope rules on the vault source
+    fn with(rules: Vec<ScopeRule>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("vault");
         let notes = dir.path().join("webapp").join("md");
@@ -188,7 +194,7 @@ impl Tree {
             "fn kept() {\n    // --dry-run\n}\n",
         )
         .unwrap();
-        let config = config::parse(&format!(
+        let mut config = config::parse(&format!(
             r#"
                 vault = "{vault}"
                 data_dir = "{data}"
@@ -212,6 +218,7 @@ impl Tree {
             repos = repos.display(),
         ))
         .unwrap();
+        config.sources[0].scope_rules = rules;
         let writer = Writer::spawn_configured(&config, None, None, None).unwrap();
         Self {
             writer,
@@ -934,6 +941,53 @@ fn restore_reads_a_pruned_file_from_git() {
         "{:?}",
         hits.hits
     );
+}
+
+#[test]
+fn a_note_git_restores_gets_the_scope_an_ingest_gives_it() {
+    let tree = Tree::with(vec![ScopeRule {
+        glob: "diary/**".into(),
+        scope: Scope::Personal,
+    }]);
+    let today = today();
+    let day = format_day(today - 100);
+    let row = |path: &str| -> Vec<(String, Option<String>, bool)> {
+        [tree.config.index_db(), tree.config.personal_db()]
+            .iter()
+            .filter_map(|db| {
+                sqlite::open_reader(db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT scope, project, always FROM docs WHERE path LIKE '%' || ?1",
+                        [path],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+                    .unwrap()
+            })
+            .collect()
+    };
+    // In the order of their paths, since SQLite gives a freed row id to the next note
+    let notes = [
+        ("diary/day.md", "", "personal"),
+        ("global/case.md", "scope: Finance\n", "finance"),
+        ("global/typo.md", "scope: Privat\n", "personal"),
+        ("global/none.md", "", "global"),
+    ];
+    for (rel, front, _) in &notes {
+        let text = format!("---\n{front}status: archived\nupdated: {day}\n---\n\nword\n");
+        write_note(&tree.vault, rel, &text);
+    }
+    ingest(&tree.config, &tree.writer).unwrap();
+    let before: Vec<_> = notes.iter().map(|(rel, ..)| row(rel)).collect();
+    let ids = notes.map(|(rel, ..)| doc_id(&tree.config, rel));
+    tree.writer.flush_git().unwrap();
+    assert_eq!(run_decay(&tree, Run::Apply, today).moves.len(), 4);
+    for (at, (rel, _, scope)) in notes.iter().enumerate() {
+        let written = restore(&tree.writer, &ids[at]).unwrap();
+        assert_eq!(&written.scope, scope, "{rel}");
+        assert_eq!(row(rel), before[at], "{rel}");
+    }
 }
 
 #[test]
