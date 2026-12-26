@@ -818,6 +818,158 @@ fn a_new_session_reaches_the_server_once_and_a_changed_one_is_stored_again() {
     assert_eq!(status, 400, "{body}");
 }
 
+/// Clients that may push: the owner, one project, every project, and one project beside `global`
+const PUSHERS: &str = r#"
+[client.owner]
+grants = [{ scope = "*", perm = "admin" }]
+[client.shop]
+grants = [{ scope = "project", project = "shop", perm = "admin" }]
+[client.projects]
+grants = [{ scope = "project", perm = "admin" }]
+[client.mixed]
+grants = [{ scope = "global", perm = "admin" }, { scope = "project", project = "shop", perm = "write" }]
+"#;
+
+fn session_push(id: &str, started: &str, front: &str) -> serde_json::Value {
+    serde_json::json!({
+        "agent": "claude", "id": id, "hash": format!("h-{id}"), "mtime": 1, "started": started,
+        "text": format!("---\ntype: session\n{front}---\n\n# {id}\n\n## user\n\n{front}\n"),
+    })
+}
+
+#[test]
+fn a_push_needs_a_grant_on_the_session_it_sends_and_on_the_one_it_replaces() {
+    let tree = Tree::new();
+    write_acl(&tree.acl, PUSHERS);
+    let tokens = ["owner", "shop", "projects", "mixed"]
+        .map(|client| (client, token::add(&tree.config, client).unwrap()));
+    let writer = Writer::open(&tree.config).unwrap();
+    let server = spawn(
+        tree.config.clone(),
+        writer,
+        &tree.acl,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let base = server.base();
+    let raw = tree.config.raw_dir().join("claude");
+    let send = |client: &str, path: &str, body: &serde_json::Value| {
+        let token = &tokens.iter().find(|(name, _)| *name == client).unwrap().1;
+        post(&base, Some(token), path, body).0
+    };
+    let month = "2026-10-29T00:00:00Z";
+
+    let shop = "scope: project\nproject: shop\n";
+    let tenor = "scope: project\nproject: tenor\n";
+    let places = [
+        (shop, ["owner", "shop", "projects", "mixed"].as_slice()),
+        (tenor, &["owner", "projects"]),
+        // A session of no project, and one whose frontmatter never closes
+        ("scope: project\n", &["owner", "projects"]),
+        ("scope: global\n", &["owner", "mixed"]),
+        ("scope: personal\nproject: shop\n", &["owner"]),
+        ("project: shop\nproject: [\n", &["owner", "projects"]),
+    ];
+    for (at, (front, may)) in places.iter().enumerate() {
+        for (client, _) in &tokens {
+            let id = format!("{client}-{at}");
+            let status = send(client, "/api/sessions", &session_push(&id, month, front));
+            let wanted = if may.contains(client) { 200 } else { 403 };
+            assert_eq!(status, wanted, "{client} {front}");
+            assert_eq!(
+                raw.join(format!("2026-10/{id}.md")).exists(),
+                wanted == 200,
+                "{client} {front}"
+            );
+        }
+    }
+
+    // A stored session keeps its own grants, whatever the next push of its id says
+    let held = session_push("held", month, tenor);
+    assert_eq!(send("owner", "/api/sessions", &held), 200);
+    let file = raw.join("2026-10/held.md");
+    let before = fs::read_to_string(&file).unwrap();
+    let grow = |id: &str, old: &str, more: &str| {
+        serde_json::json!({
+            "agent": "claude", "id": id, "hash": "h2", "mtime": 2, "text": more,
+            "append": true, "prev_hash": Tail::of(old.as_bytes()).to_string(),
+        })
+    };
+    let ignore = |id: &str| serde_json::json!({ "agent": "claude", "id": id, "hash": "ignored", "mtime": 9, "ignore": true });
+    let more = "\n## user\n\nmore\n";
+    for (path, body) in [
+        ("/api/sessions", session_push("held", month, shop)),
+        (
+            "/api/sessions",
+            session_push("held", "2026-11-01T00:00:00Z", shop),
+        ),
+        ("/api/sessions", grow("held", &before, more)),
+        ("/api/sessions", ignore("held")),
+        (
+            "/api/distill",
+            serde_json::json!({ "agent": "claude", "id": "held" }),
+        ),
+    ] {
+        assert_eq!(send("shop", path, &body), 403, "{body}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    assert!(!raw.join("2026-11/held.md").exists());
+    assert_eq!(
+        send("projects", "/api/sessions", &grow("held", &before, more)),
+        200
+    );
+
+    // An ignored session was never stored, so it has no project to need a grant on
+    assert_eq!(send("shop", "/api/sessions", &ignore("scratch")), 200);
+    let own = fs::read_to_string(raw.join("2026-10/shop-0.md")).unwrap();
+    assert_eq!(
+        send("shop", "/api/sessions", &grow("shop-0", &own, more)),
+        200
+    );
+    let distill = serde_json::json!({ "agent": "claude", "id": "shop-0" });
+    assert_eq!(send("shop", "/api/distill", &distill), 200);
+
+    // An append that closes the frontmatter would give the session another place
+    let open = "---\ntype: session\n";
+    let mut body = session_push("open", month, "");
+    body["text"] = open.into();
+    assert_eq!(send("projects", "/api/sessions", &body), 200);
+    let closing = grow("open", open, "scope: global\n---\n");
+    assert_eq!(send("projects", "/api/sessions", &closing), 403);
+
+    // Only the owner replaces a session that is not text
+    fs::write(raw.join("2026-10/shop-0.md"), [0xff, 0xfe]).unwrap();
+    let again = session_push("shop-0", month, shop);
+    assert_eq!(send("shop", "/api/sessions", &again), 403);
+    assert_eq!(send("owner", "/api/sessions", &again), 200);
+}
+
+#[test]
+fn a_queued_push_the_token_may_not_make_is_kept_aside_and_the_others_land() {
+    let tree = Tree::new();
+    write_acl(&tree.acl, PUSHERS);
+    let shop = token::add(&tree.config, "shop").unwrap();
+    let writer = Writer::open(&tree.config).unwrap();
+    let server = spawn(
+        tree.config.clone(),
+        writer,
+        &tree.acl,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let state = tree.dir.path().join("state");
+    let spool = Spool::new(state.clone());
+    for (id, project) in [("one", "shop"), ("two", "tenor"), ("three", "shop")] {
+        let front = format!("scope: project\nproject: {project}\n");
+        let push = session_push(id, "2026-10-29T00:00:00Z", &front);
+        spool.store(&serde_json::from_value(push).unwrap()).unwrap();
+    }
+    let stats = session::flush(&server.base(), &shop, &spool);
+    assert_eq!((stats.flushed, stats.rejected), (2, 1), "{stats:?}");
+    assert_eq!(spool.status().count, 0);
+    assert!(state.join("spool/rejected/claude/two.json").is_file());
+}
+
 #[test]
 fn a_pushed_session_is_never_an_always_rule() {
     let tree = Tree::new();

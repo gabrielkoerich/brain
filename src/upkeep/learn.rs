@@ -15,13 +15,13 @@ use anyhow::{Context, Result};
 
 use crate::config::Config;
 use crate::ml::gpu::{Mode, Probe};
-use crate::store::acl::Access;
+use crate::store::acl::{Access, AclDeny};
 use crate::store::db::Writer;
 use crate::text::entries::Learnings;
 use crate::text::marks::without_summaries;
 use crate::upkeep::distill::Client;
 use crate::vault::session::{CHECKPOINT_SOURCE, external_id, find_in_raw};
-use crate::vault::write::Handoff;
+use crate::vault::write::{Handoff, WriteDeny};
 use crate::{
     text::frontmatter,
     vault::{reduce, write},
@@ -97,6 +97,8 @@ struct Job {
     agent: String,
     id: String,
     attempts: u32,
+    /// What every caller that pushed text of this job may write, which bounds the notes made from it
+    access: Access,
     /// The job runs once this passes. Each push of the session moves it to the end of the idle window
     due: Instant,
 }
@@ -130,7 +132,7 @@ impl Queue {
     }
 
     /// False when the session already waits. Its job then waits a full idle window again
-    pub fn push(&self, agent: &str, id: &str) -> bool {
+    pub fn push(&self, agent: &str, id: &str, access: Access) -> bool {
         let due = Instant::now() + self.0.idle;
         let mut jobs = self.jobs();
         if let Some(job) = jobs
@@ -138,6 +140,7 @@ impl Queue {
             .find(|job| job.agent == agent && job.id == id)
         {
             job.due = job.due.max(due);
+            job.access = job.access.meet(&access);
             return false;
         }
 
@@ -145,6 +148,7 @@ impl Queue {
             agent: agent.to_string(),
             id: id.to_string(),
             attempts: 0,
+            access,
             due,
         });
         self.0.wake.notify_all();
@@ -154,10 +158,11 @@ impl Queue {
     /// Puts back a job that did not run. A newer push of the same session already covers it
     fn requeue(&self, job: Job) {
         let mut jobs = self.jobs();
-        if jobs
-            .iter()
-            .any(|queued| queued.agent == job.agent && queued.id == job.id)
+        if let Some(queued) = jobs
+            .iter_mut()
+            .find(|queued| queued.agent == job.agent && queued.id == job.id)
         {
+            queued.access = queued.access.meet(&job.access);
             return;
         }
 
@@ -207,7 +212,13 @@ impl Queue {
      * Queues a session whose archive changed since its last distill. The collector already pushed
      * it, so a session the server never got, or one it distilled at this hash, queues nothing
      **/
-    pub fn push_if_new(&self, writer: &Writer, agent: &str, id: &str) -> Result<bool> {
+    pub fn push_if_new(
+        &self,
+        writer: &Writer,
+        agent: &str,
+        id: &str,
+        access: Access,
+    ) -> Result<bool> {
         let key = external_id(agent, id);
         let Some(pushed) = writer.get_checkpoint(CHECKPOINT_SOURCE, &key)? else {
             return Ok(false);
@@ -217,7 +228,7 @@ impl Queue {
             return Ok(false);
         }
 
-        Ok(self.push(agent, id))
+        Ok(self.push(agent, id, access))
     }
 }
 
@@ -278,7 +289,13 @@ fn work(config: &Config, writer: &Writer, queue: &Queue, distiller: &dyn Distill
             continue;
         }
 
-        let result = distill_one(config, writer, distiller, &job.agent, &job.id);
+        let result = distill_one(
+            config,
+            writer,
+            distiller,
+            &job.access,
+            (&job.agent, &job.id),
+        );
         writer.record("distill", None, &result);
         if let Err(err) = result {
             eprintln!("distill {}/{}: {err:#}", job.agent, job.id);
@@ -305,14 +322,14 @@ fn pause(queue: &Queue) {
  * Maps the part of one archived session that no distill covered yet, and writes what it found
  * through the writer: each learning appended to its topic's `entries.md`, and the project's
  * handoff replaced when the session named a state. A body whose covered part changed is mapped
- * whole
+ * whole. A note `access` may not write is left out and logged
  **/
 pub fn distill_one(
     config: &Config,
     writer: &Writer,
     distiller: &dyn Distiller,
-    agent: &str,
-    id: &str,
+    access: &Access,
+    (agent, id): (&str, &str),
 ) -> Result<()> {
     // The queue's gate: a configured agent's stream is no coding session. The batch walk has its own
     if config.session_agent(agent).is_some() {
@@ -349,16 +366,15 @@ pub fn distill_one(
     let doc = crate::parse(&path, &text);
     let session = reduce::session_ref(&path)?;
     let project = session.project.clone();
-    let access = Access::all();
     let run = format!(
         "save-{agent}-{id}-{}",
         &pushed.hash[..pushed.hash.len().min(12)]
     );
-    reduce::reduce(writer, &access, &run, &[(session, learnings.clone())])?;
+    reduce::reduce(writer, access, &run, &[(session, learnings.clone())])?;
     if let (Some(project), Some(body)) = (project, handoff_body(&learnings)) {
-        write::distilled_handoff(
+        let written = write::distilled_handoff(
             writer,
-            &access,
+            access,
             Handoff {
                 project,
                 body,
@@ -367,7 +383,13 @@ pub fn distill_one(
                 idempotency_key: format!("{run}-handoff"),
             },
             doc.created,
-        )?;
+        );
+        match written {
+            Err(err) if err.is::<AclDeny>() || err.is::<WriteDeny>() => {
+                eprintln!("handoff from {key} refused: {err:#}");
+            }
+            written => _ = written?,
+        }
     }
     writer.set_checkpoint(DISTILLED_UPTO, &key, upto.0, upto.1)?;
     writer.set_checkpoint(DISTILLED, &key, pushed.hash, pushed.mtime)
@@ -491,17 +513,94 @@ mod tests {
             )
             .unwrap();
 
-        distill_one(&config, &writer, &NoModel, "claude", "s1").unwrap();
+        distill_one(&config, &writer, &NoModel, &Access::all(), ("claude", "s1")).unwrap();
         let done = writer.get_checkpoint(DISTILLED, &key).unwrap().unwrap();
         assert_eq!(done.hash, "pushed");
+    }
+
+    /// Finds a learning and a fact about the owner in every session, and names a state
+    struct Finds;
+
+    impl Distiller for Finds {
+        fn ready(&self) -> bool {
+            true
+        }
+
+        fn map(&self, _: &str) -> Result<Learnings> {
+            Ok(Learnings {
+                gotchas: vec!["The ibex cache needs a warm start".into()],
+                facts: vec!["The owner likes ibexes".into()],
+                goal: "Ship the ibex page".into(),
+                ..Learnings::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_distill_writes_only_the_notes_the_pusher_may_write() {
+        for (access, private) in [(Access::project("shop"), false), (Access::all(), true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (vault, data) = (dir.path().join("vault"), dir.path().join("data"));
+            fs::create_dir_all(vault.join("projects/shop")).unwrap();
+            let config = config::parse(&format!(
+                "vault = \"{vault}\"\ndata_dir = \"{data}\"\n[[sources]]\nname = \"vault\"\npath = \"{vault}\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = false\n",
+                vault = vault.display(),
+                data = data.display()
+            ))
+            .unwrap();
+            let handoff = vault.join("projects/shop/handoff.md");
+            let owned =
+                "---\nscope: global\nupdated: 2020-01-01T00:00:00Z\n---\n\nThe owner's plan\n";
+            fs::write(&handoff, owned).unwrap();
+            let writer = Writer::open(&config).unwrap();
+            let file = config.raw_dir().join("claude/2026-11/s1.md");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(
+                &file,
+                "---\nname: s1\ntype: session\nscope: project\nproject: shop\n---\n# s\n\n## user\n\nibex\n",
+            )
+            .unwrap();
+            let key = external_id("claude", "s1");
+            writer
+                .set_checkpoint(CHECKPOINT_SOURCE, &key, "pushed".into(), 1)
+                .unwrap();
+
+            distill_one(&config, &writer, &Finds, &access, ("claude", "s1")).unwrap();
+            // A refused note ends the job, so the queue never runs it again
+            let done = writer.get_checkpoint(DISTILLED, &key).unwrap().unwrap();
+            assert_eq!(done.hash, "pushed");
+            assert!(
+                vault
+                    .join("projects/shop/learnings/gotchas/entries.md")
+                    .exists()
+            );
+            let personal = fs::read_dir(vault.join("personal")).is_ok();
+            assert_eq!(personal, private);
+            let kept = fs::read_to_string(&handoff).unwrap() == owned;
+            assert_eq!(kept, !private);
+        }
+    }
+
+    #[test]
+    fn a_job_of_two_pushers_writes_only_what_both_may() {
+        let queue = Queue::default();
+        queue.push("claude", "s1", Access::all());
+        queue.push("claude", "s1", Access::project("shop"));
+        queue.push("claude", "s1", Access::all());
+        let job = queue.take().unwrap();
+        assert_eq!(job.access, Access::project("shop"));
+        queue.push("claude", "s1", Access::all());
+        queue.requeue(job);
+        assert_eq!(queue.take().unwrap().access, Access::project("shop"));
     }
 
     #[test]
     fn a_session_waits_in_the_queue_once() {
         let queue = Queue::default();
-        assert!(queue.push("claude", "s1"));
-        assert!(!queue.push("claude", "s1"));
-        assert!(queue.push("claude", "s2"));
+        let push = |id: &str| queue.push("claude", id, Access::all());
+        assert!(push("s1"));
+        assert!(!push("s1"));
+        assert!(push("s2"));
         assert_eq!(queue.len(), 2);
     }
 
@@ -601,7 +700,14 @@ mod tests {
             .unwrap();
 
         // NoModel fails the test when the map step runs
-        distill_one(&config, &writer, &NoModel, "screen", "hour-1").unwrap();
+        distill_one(
+            &config,
+            &writer,
+            &NoModel,
+            &Access::all(),
+            ("screen", "hour-1"),
+        )
+        .unwrap();
         assert!(writer.get_checkpoint(DISTILLED, &key).unwrap().is_none());
     }
 }

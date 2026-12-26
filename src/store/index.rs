@@ -15,6 +15,7 @@ use crate::store::catalog::{
 use crate::store::db::{self, ApplyCx, Doc};
 use crate::store::sqlite::Db;
 use crate::store::tasks::Tasks;
+use crate::text::frontmatter::split_and_parse;
 use crate::text::marks::{Unmarked, marked_updated, strip_marks};
 use crate::text::meta::{self, Meta};
 use crate::text::props::Props;
@@ -579,6 +580,20 @@ pub(crate) fn prepare(
         },
         redacted: scanned.rules,
     }
+}
+
+/**
+ * The scope and the project a session file gets from an ingest, read from the whole text the way
+ * `prepare` reads it. A redaction or a stripped mark can move the frontmatter fence, so a shorter
+ * read could name another project than the index does
+ **/
+pub(crate) fn session_place(source: &Source, file: &Path, text: &str) -> (Scope, Option<String>) {
+    let scanned = redact::redact(text);
+    let fields = split_and_parse(&strip_marks(&scanned.text).text).0;
+    (
+        row_scope(source, file, fields.scope.as_deref()),
+        project_for(source, &source.rel(file), fields.project),
+    )
 }
 
 pub(crate) fn project_for(source: &Source, rel: &str, named: Option<String>) -> Option<String> {

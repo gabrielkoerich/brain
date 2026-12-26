@@ -1,17 +1,20 @@
 use std::collections::HashSet;
 use std::fs;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use rusqlite::OptionalExtension;
 
 use super::tail::TailJob;
 use super::{
-    BadPush, CHECKPOINT_SOURCE, Push, PushConflict, PushResult, SKIPPED_HASH, Seen, archive_path,
-    external_id, find_in_raw, valid_agent, valid_id,
+    BadPush, CHECKPOINT_SOURCE, Push, PushConflict, PushResult, SKIPPED_HASH, Seen, all_in_raw,
+    archive_path, external_id, find_in_raw, valid_agent, valid_id,
 };
 use crate::config::{Config, SESSIONS, SessionAgent};
+use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
-use crate::store::index::Tail;
+use crate::store::index::{Tail, session_place};
 use crate::store::sqlite::{Db, open_reader};
 use crate::text::fsio::atomic_write;
 use crate::{
@@ -97,11 +100,76 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
     }])
 }
 
+/// Refuses a caller that may not write the session `text` is, in the place the index gives it
+fn check(config: &Config, access: &Access, file: &Path, text: &str) -> Result<()> {
+    // The owner may write every place, so an owner's push never waits for this parse
+    if access.is_owner() {
+        return Ok(());
+    }
+
+    let source = config
+        .source_named(SESSIONS)
+        .context("no sessions source")?;
+    let (scope, project) = session_place(&source, file, text);
+    if access.allows_write(scope.as_str(), project.as_deref()) {
+        Ok(())
+    } else {
+        Err(AclDeny.into())
+    }
+}
+
+/// Refuses a caller that may not write a session the server already holds, as it is or with
+/// `more` at its end. A file that is not text has no place, so only the owner may touch it
+fn check_grown(
+    config: &Config,
+    access: &Access,
+    (agent, id): (&str, &str),
+    more: &str,
+) -> Result<()> {
+    if access.is_owner() {
+        return Ok(());
+    }
+
+    for file in all_in_raw(config, agent, id) {
+        let text = fs::read_to_string(&file).map_err(|_| AclDeny)?;
+        check(config, access, &file, &text)?;
+        if !more.is_empty() {
+            check(config, access, &file, &format!("{text}{more}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a caller that may not write the stored session. A session the server never got passes
+pub fn check_stored(config: &Config, access: &Access, agent: &str, id: &str) -> Result<()> {
+    if !known_agent(config, agent) || !valid_id(id) {
+        return Ok(());
+    }
+
+    check_grown(config, access, (agent, id), "")
+}
+
+/// Held from the check of the stored session to its replacement, so no other push lands between
+static REPLACING: Mutex<()> = Mutex::new(());
+
+/// The push of a local collector, which has no server and so no grants in front of it
 pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
+    receive_as(config, writer, &Access::all(), req)
+}
+
+/// A push needs write on the session it sends and on the one it replaces, grows or ignores
+pub fn receive_as(
+    config: &Config,
+    writer: &Writer,
+    access: &Access,
+    req: Push,
+) -> Result<PushResult> {
     if !known_agent(config, &req.agent) || !valid_id(&req.id) {
         return Err(BadPush.into());
     }
     if req.ignore {
+        // An ignored session has no text and so no project, only one stored before has
+        check_stored(config, access, &req.agent, &req.id)?;
         writer.queue_checkpoint(
             CHECKPOINT_SOURCE,
             &external_id(&req.agent, &req.id),
@@ -121,7 +189,7 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
             return Err(BadPush.into());
         }
 
-        return receive_append(config, writer, req);
+        return receive_append(config, writer, access, req);
     }
 
     let text = req.text.as_deref().ok_or(BadPush)?;
@@ -132,9 +200,17 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
         scanned.text = owned_frontmatter(agent, &req.id, req.started.as_deref(), &scanned.text);
     }
     let path = archive_path(config, &req.agent, &req.id, req.started.as_deref());
-    let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
+    check(config, access, &path, &scanned.text)?;
+    let same = {
+        let _replacing = REPLACING.lock().unwrap_or_else(PoisonError::into_inner);
+        check_stored(config, access, &req.agent, &req.id)?;
+        let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
+        if !same {
+            atomic_write(&path, scanned.text.as_bytes())?;
+        }
+        same
+    };
     if !same {
-        atomic_write(&path, scanned.text.as_bytes())?;
         // A new head can keep the old end bytes at the old length, so the watcher must not take it as grown
         writer.apply_nowait(Box::new(Rewritten {
             path: format!("{}/{}", SESSIONS, config.sessions_source().rel(&path)),
@@ -232,7 +308,12 @@ impl Apply for Rewritten {
 }
 
 /// Appends the new turns to the stored transcript and indexes only them, in one writer job
-fn receive_append(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
+fn receive_append(
+    config: &Config,
+    writer: &Writer,
+    access: &Access,
+    req: Push,
+) -> Result<PushResult> {
     let text = req.text.as_deref().ok_or(BadPush)?;
     let prev = req
         .prev_hash
@@ -247,6 +328,7 @@ fn receive_append(config: &Config, writer: &Writer, req: Push) -> Result<PushRes
     };
 
     let scanned = redact::redact(text);
+    check_grown(config, access, (&req.agent, &req.id), &scanned.text)?;
     let written = !scanned.text.is_empty();
     writer.apply(Box::new(TailJob {
         source,
