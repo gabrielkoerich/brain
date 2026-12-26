@@ -37,7 +37,7 @@ A note can name its own scope in its frontmatter, as `scope: personal`. A note t
 
 - A known name in another case, such as `scope: Personal`, can only narrow the scope of the folder. `scope: Global` in a private folder stays private.
 - When the frontmatter is broken, brain reads the scope only from a line that holds one known name, with another key or the end of the frontmatter after it. Such a name can only narrow too.
-- Any other scope, such as `scope: Privat`, a list, or a value on the lines below the key, makes the note `personal`, or `finance` when the frontmatter holds that word. When the closing fence is missing, brain looks for the word in the whole note.
+- Any other scope, such as `scope: Privat`, a list, or a value on the lines below the key, makes the note `personal`, or `finance` when the frontmatter holds that word. When the closing fence is missing, brain reads the whole note this way, so a line of text that starts with the word `scope` makes it private too. A line that starts with `#`, a comment or a heading, does not count.
 - A note in a private folder keeps the scope of its folder in all these cases, since `personal` and `finance` are separate grants.
 - In the docs of a repository, a read-only source with a `project`, a word or a list like these belongs to the repository. brain cannot tell it from a private scope, so the note keeps the scope of its folder.
 
