@@ -760,6 +760,7 @@ pub(crate) mod tests {
     use std::os::unix;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::mpsc;
     use std::{str, thread};
 
     use zip::ZipWriter;
@@ -771,6 +772,7 @@ pub(crate) mod tests {
     use crate::read::search::search;
     use crate::store::acl::Acl;
     use crate::store::filters::Filters;
+    use crate::testing::NO_WAIT;
     use crate::upkeep::ingest::Missing;
     use crate::{clock, config, ml::image, upkeep::ingest};
 
@@ -1119,6 +1121,36 @@ read_only = false
         }
         assert_eq!(sizes.len(), bodies.len());
         assert!(sizes.values().all(|count| *count == 20), "{sizes:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_upload_that_blocks_never_holds_up_the_owner() {
+        let tree = Tree::new();
+        let fifo = tree.vault.join("inbox/.uploads/slow.html");
+        fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config = tree.config.clone();
+        thread::spawn(move || store_upload(&config, &client(""), "slow.html", b"x"));
+        // The open returns once the upload reads the pipe, and the read ends when the pipe closes
+        let (tx, opened) = mpsc::channel();
+        thread::spawn(move || tx.send(OpenOptions::new().write(true).open(fifo)));
+        let _pipe = opened
+            .recv_timeout(NO_WAIT)
+            .expect("the upload never read the pipe");
+        let (tx, stored) = mpsc::channel();
+        let config = tree.config.clone();
+        thread::spawn(move || tx.send(store_upload(&config, &Access::all(), "own.md", b"x")));
+        let name = stored
+            .recv_timeout(NO_WAIT)
+            .expect("the owner waits for a client");
+        assert_eq!(name.unwrap(), "own.md");
     }
 
     /// The note that brain files from `text`, sent as `sent.md` by a client with `more` grants
