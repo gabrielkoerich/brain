@@ -266,6 +266,11 @@ fn damaged(block: &str) -> Frontmatter {
     let mut fm = Frontmatter::default();
     let mut lines = block.lines().peekable();
     while let Some(line) = lines.next() {
+        // A comment in YAML, and a heading in a note that opens with a rule
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+
         let (key, value) = key_value(line).unwrap_or_default();
         let named = if key == "scope" {
             Some(value.trim())
@@ -279,18 +284,18 @@ fn damaged(block: &str) -> Frontmatter {
             let ends = lines.peek().is_none_or(|next| {
                 next.starts_with(char::is_alphanumeric) && key_value(next).is_some()
             });
-            let named = if ends && fm.scope.is_none() {
+            fm.scope = Some(if ends && fm.scope.is_none() {
                 format!("scope: {value}")
             } else {
                 UNREAD.to_string()
-            };
-            fm.scope = Some(known_or_unread(named, block));
+            });
         }
         let flag = value.split('#').next().unwrap_or_default();
         if key == "always" && matches!(flag.trim(), "true" | "yes") {
             fm.always = Some(true);
         }
     }
+    fm.scope = fm.scope.map(|named| known_or_unread(named, block));
     fm
 }
 
@@ -523,7 +528,35 @@ fn take_iso_date(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
     use super::*;
+    use crate::testing::NO_WAIT;
+
+    #[test]
+    fn a_comment_in_broken_frontmatter_names_no_scope() {
+        for text in [
+            "---\n\n# Meeting\n\n## Scope\n\nThe finance page\n\n---\n\nmore\n",
+            "---\n\n# Meeting\n\n## Scope\n\nThe finance page\n",
+            "---\ntitle: [\n# scope: personal\n---\n",
+        ] {
+            assert_eq!(split_and_parse(text).0.scope, None, "{text}");
+        }
+        let named = "---\n# mine\nscope: personal\ntitle: [\n---\n";
+        assert!(split_and_parse(named).0.scope.is_some());
+    }
+
+    #[test]
+    fn a_long_note_of_scope_lines_with_no_closing_fence_is_read_in_one_pass() {
+        let (done, read) = mpsc::channel();
+        thread::spawn(move || {
+            let text = format!("---\n\n{}", "scope of a line\n".repeat(100_000));
+            let _ = done.send(split_and_parse(&text).0.scope);
+        });
+        let scope = read.recv_timeout(NO_WAIT).expect("the scan is quadratic");
+        assert_eq!(scope.as_deref(), Some(UNREAD));
+    }
 
     #[test]
     fn unclosed_frontmatter_keeps_the_whole_file() {
