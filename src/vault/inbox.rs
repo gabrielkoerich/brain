@@ -5,18 +5,25 @@ use std::path::{Path, PathBuf};
 use std::{process, str};
 
 use anyhow::{Context, Result, bail};
+use serde_yaml::{Mapping, Value};
 
 use crate::config::{Config, Scope};
 use crate::ml::extract;
+use crate::store::acl::Access;
 use crate::store::db::Writer;
-use crate::store::index::keep_in_inbox;
-use crate::text::frontmatter::{split_and_parse, upsert_rendered, yaml_list, yaml_scalar};
+use crate::store::index::{keep_in_inbox, sha256_hex};
+use crate::text::frontmatter::{
+    Frontmatter, split_and_parse, split_raw, upsert_fields, upsert_rendered, yaml_list, yaml_scalar,
+};
 use crate::vault::label::{self, NEIGHBORS, UNSORTED};
 use crate::{
     clock,
     ml::{audio, image},
     text::redact,
 };
+
+/// `labeled_by` of an upload that gets no labels, since they come from notes its caller may not read
+const UPLOAD: &str = "upload";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stats {
@@ -154,21 +161,120 @@ fn percent_decode(raw: &str) -> Option<String> {
 }
 
 /// Write an uploaded file to `vault/inbox/` and return the stored name.
-/// The same bytes under the same name are stored once, other bytes get a `-2` suffix
-pub(crate) fn store_upload(config: &Config, name: &str, bytes: &[u8]) -> Result<String> {
-    store_upload_claimed(config, name, bytes, |_| Ok(()))
+/// The same bytes under the same name are stored once, other bytes get a `-2` suffix.
+/// The filing runs as brain, so what `access` may not write is taken out here
+pub(crate) fn store_upload(
+    config: &Config,
+    access: &Access,
+    name: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    let name = safe_name(name).context("unsafe file name")?;
+    if access.is_owner() {
+        let stored = store_upload_claimed(config, &name, bytes, |_| Ok(()))?;
+        let file = config.vault.join("inbox").join(&stored);
+        let _ = fs::remove_file(plain_mark(&file, bytes));
+        return Ok(stored);
+    }
+
+    if is_markdown(Path::new(&name)) {
+        let cleaned = str::from_utf8(bytes).map(|text| clean(access, text));
+        let bytes = cleaned.as_deref().map_or(bytes, str::as_bytes);
+        return store_upload_claimed(config, &name, bytes, |_| Ok(()));
+    }
+
+    // The text of any other file is known only once it is filed, so a mark waits beside it
+    let labels = if access.opens_personal() { UPLOAD } else { "" };
+    store_upload_claimed(config, &name, bytes, |dest| {
+        atomic_write(&plain_mark(dest, bytes), labels.as_bytes())
+    })
 }
 
-/// Stores an upload and runs `claim` with its file right before the write
+/// The mark of a file whose text sets no fields. The hash keeps it off another file of that name
+fn plain_mark(file: &Path, bytes: &[u8]) -> PathBuf {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    file.with_file_name(format!(".{name}.{}.plain", &sha256_hex(bytes)[..16]))
+}
+
+/// The fields of an upload its caller may not write, each with the value it gets instead
+fn withheld(access: &Access, fm: &Frontmatter) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    let named = fm.scope.as_deref().and_then(Scope::parse_name);
+    let scope = named.unwrap_or(Scope::Personal);
+    let shared = matches!(scope, Scope::Global | Scope::Project);
+    let project = fm.project.as_deref();
+    let may = access.allows_write(scope.as_str(), project);
+    if shared && !may {
+        out.push(("scope", Scope::Personal.as_str().into()));
+    }
+    if project.is_some() && !may {
+        out.push(("project", Value::Null));
+    }
+    let admin = named.is_some() && access.allows_admin(scope.as_str(), project);
+    if fm.always == Some(true) && !admin {
+        out.push(("always", false.into()));
+    }
+    let labeled = fm.labeled_by.as_deref().is_none_or(|by| by == NEIGHBORS);
+    // A label can come from a note the caller may not read, so a note it may read gets none
+    if labeled && (shared || access.opens_personal()) {
+        out.push(("labeled_by", UPLOAD.into()));
+    }
+    out
+}
+
+/// The text of an upload with the fields its caller may write. Read redacted, as the index reads it
+fn clean(access: &Access, text: &str) -> String {
+    let text = redact::redact(text).text;
+    let fm = split_and_parse(&text).0;
+    if fm.warning.is_some() {
+        return as_body(&fm, &text);
+    }
+
+    let fields = withheld(access, &fm);
+    if fields.is_empty() {
+        return text;
+    }
+
+    let fits = |cleaned: &String| {
+        let read = split_and_parse(&redact::redact(cleaned).text).0;
+        read.warning.is_none() && withheld(access, &read).is_empty()
+    };
+    with_fields(&text, fields)
+        .filter(fits)
+        .unwrap_or_else(|| as_body(&fm, &text))
+}
+
+/// Writes the whole block again, since a line edit misses a quoted key or a `{}` mapping
+fn with_fields(text: &str, fields: Vec<(&'static str, Value)>) -> Option<String> {
+    let (yaml, body) = split_raw(text).unwrap_or(("", text));
+    let map: Option<Mapping> = serde_yaml::from_str(yaml).ok()?;
+    let mut map = map.unwrap_or_default();
+    map.extend(fields.into_iter().map(|(key, value)| (key.into(), value)));
+    let yaml = serde_yaml::to_string(&map).ok()?;
+    Some(format!("---\n{yaml}---\n\n{body}"))
+}
+
+/// A private note with all of `text` as its body, so a block in it sets no field
+fn as_body(fm: &Frontmatter, text: &str) -> String {
+    let named = fm.scope.as_deref().unwrap_or_default().to_lowercase();
+    let scope = if named.contains("finance") {
+        "finance"
+    } else {
+        "personal"
+    };
+    format!("---\nscope: {scope}\nlabeled_by: {UPLOAD}\n---\n\n{text}")
+}
+
+/// Stores an upload under a name `safe_name` gave or that needs no check, and runs `claim` with its
+/// file right before the write
 pub(crate) fn store_upload_claimed(
     config: &Config,
     name: &str,
     bytes: &[u8],
     claim: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<String> {
-    let name = safe_name(name).context("unsafe file name")?;
     let root = config.vault.join("inbox");
-    let dest = unique_path(&root, &name, bytes)?;
+    let dest = unique_path(&root, name, bytes)?;
     if !dest.exists() {
         claim(&dest)?;
         atomic_write(&dest, bytes)?;
@@ -205,24 +311,35 @@ fn ingest_extracted(
     rel: &str,
 ) -> Result<Filed> {
     let bytes = fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    let mark = plain_mark(file, &bytes);
+    let plain = mark.try_exists()?.then(|| fs::read_to_string(&mark));
+    let plain = plain.transpose().context("read the mark of an upload")?;
     // A caption needs Ollama, so a failed image waits in inbox for the next ingest
     let described = if image::is_image(file) {
         Some(image::describe(&config.extract, &bytes)?)
     } else {
         None
     };
-    let markdown = match (&described, extract::kind(file)) {
+    let mut markdown = match (&described, extract::kind(file)) {
         (Some(_), _) => String::new(),
         (None, Some(kind)) => extract::extract_file(kind, file, &bytes, &config.extract)?,
         (None, None) => audio::transcribe(config, file)?,
     };
+    if plain.is_some() {
+        let fm = split_and_parse(&markdown).0;
+        if fm.warning.is_some() || split_raw(&markdown).is_some() {
+            markdown = as_body(&fm, &markdown);
+        }
+    }
     check_frontmatter(&markdown)?;
     let attach_dest = write_unique(&config.vault.join("attachments"), rel, &bytes)?;
     let attach_rel = rel_to(&config.vault, &attach_dest);
-    let markdown = match &described {
-        Some(found) => image::markdown(&title_of(rel), &attach_rel, found),
-        None => markdown,
-    };
+    if let Some(found) = &described {
+        markdown = image::markdown(&title_of(rel), &attach_rel, found);
+    }
+    if let Some(labels) = plain.filter(|labels| !labels.is_empty()) {
+        markdown = upsert_fields(&markdown, &[("labeled_by", &labels)]);
+    }
     let done = file_doc(
         config,
         writer,
@@ -232,6 +349,7 @@ fn ingest_extracted(
         &attach_rel,
     )?;
     fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
+    let _ = fs::remove_file(&mark);
     Ok(done)
 }
 
@@ -319,6 +437,7 @@ fn file_doc(
         fields.push(("label_neighbors", yaml_list(&labels.neighbors)));
     }
     let note = upsert_rendered(markdown, &fields);
+    check_filed(&fm, &scope, &note)?;
 
     // A drop folder keeps its whole path, a topic from the frontmatter or the neighbors is one folder
     let dest_rel = match (&own_topic, &folder) {
@@ -334,6 +453,19 @@ fn file_doc(
         dest: rel_to(&config.vault, &dest),
         review,
     })
+}
+
+/// The added fields can break a block, and a broken one is read line by line. What the index then
+/// finds may not go past what the drop said
+fn check_filed(drop: &Frontmatter, scope: &str, note: &str) -> Result<()> {
+    let filed = split_and_parse(&redact::redact(note).text).0;
+    let rule = filed.always == Some(true) && drop.always != Some(true);
+    let moved = filed.project.is_some() && filed.project != drop.project;
+    let exact = filed.scope.as_deref().and_then(Scope::parse_name);
+    if rule || moved || exact.is_some_and(|exact| exact.as_str() != scope) {
+        bail!("the frontmatter would say more once filed");
+    }
+    Ok(())
 }
 
 /// Broken frontmatter cannot take a scope, so the drop is refused before anything is written

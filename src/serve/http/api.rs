@@ -547,14 +547,17 @@ pub(super) async fn store_inbox(
     let max = state.config.upload.max_bytes;
     let auth = {
         let state = state.clone();
-        spawn_blocking(move || inbox_access(&ui_access(&state, &creds)?))
-            .await
-            .map_err(|err| {
-                eprintln!("inbox: {err}");
-                ApiError::internal()
-            })?
+        spawn_blocking(move || {
+            let access = ui_access(&state, &creds)?;
+            inbox_access(&access).map(|()| access)
+        })
+        .await
+        .map_err(|err| {
+            eprintln!("inbox: {err}");
+            ApiError::internal()
+        })?
     };
-    auth?;
+    let access = auth?;
     let name = name.ok_or_else(ApiError::bad_request)?;
     let too_big = || ApiError(StatusCode::PAYLOAD_TOO_LARGE, "file too large".into());
     let declared = req
@@ -569,12 +572,13 @@ pub(super) async fn store_inbox(
     let bytes = body::to_bytes(req.into_body(), limit)
         .await
         .map_err(|_| too_big())?;
-    let stored =
-        spawn_blocking(move || inbox::store_upload(&state.config, &name, &bytes).map_err(classify))
-            .await
-            .map_err(|err| {
-                eprintln!("inbox: {err}");
-                ApiError::internal()
-            })??;
+    let stored = spawn_blocking(move || {
+        inbox::store_upload(&state.config, &access, &name, &bytes).map_err(classify)
+    })
+    .await
+    .map_err(|err| {
+        eprintln!("inbox: {err}");
+        ApiError::internal()
+    })??;
     Ok(Json(Stored { name: stored }))
 }

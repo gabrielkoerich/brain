@@ -157,6 +157,18 @@ A grant like `{ scope = "project", project = "shop", perm = "admin" }` pushes th
 
 A request outside a client's grants gets `403`, and the server logs it on one line with the client and the method and route, or the MCP tool: `auth: 403 client=agents POST /api/sessions`, `auth: 403 client=agents mcp remember`. The line never holds the token, the query, the body or a tool argument. A valid token whose client has no grant at all, such as one `acl.toml` does not list, gets `401` on the API and MCP.
 
+### Uploads to the inbox
+
+`POST /api/v1/inbox` and the upload on `/ui/inbox` need `write` on `global`. The filing runs later as brain, so the grants the client has at the upload decide what the note may say:
+
+- `always: true` stays only for a client with `admin` on the scope and project the note names. In any other upload it becomes `false`.
+- A note that names a `global` or `project` place the client may not write is filed as `personal`. A `project` the client may not write is removed. `personal` and `finance` stay, since they only narrow who reads the note.
+- A note with broken frontmatter is filed as a private note, with all of its text as the body.
+- Frontmatter that brain finds in the text of another file, such as a Word document, sets no field. brain keeps a hidden mark beside such a file until it is filed.
+- brain picks no topic or tags for a note the client may be able to read, because they can come from notes it may not read. Such a note goes to the topic it names, else to `unsorted`.
+
+An owner's upload, and a file you put in the inbox folder by hand, are filed as they are.
+
 ## The web UI login
 
 Open `/ui` and paste a token. brain checks it as it checks a bearer token and keeps it in a cookie for 30 days. **Log out**, in the account menu at the right of the top bar, clears the cookie. Revoking the token ends every login made with it.
