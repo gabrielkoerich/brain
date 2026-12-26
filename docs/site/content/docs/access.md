@@ -151,7 +151,7 @@ To keep one agent inside one repository, name the project: `{ scope = "project",
 
 `brain collect` and `brain save` push sessions to the server and ask it to distill them. The token needs an `admin` grant on something, and `write` on the scope and project of the session. The same holds for a stored session that a push replaces, grows, ignores or asks to distill. `{ scope = "*", perm = "admin" }` is the simple choice for a collector, since one machine holds sessions of many projects.
 
-The scope and the project come from the frontmatter of the session, read as the index reads it. A session that names no project needs a grant with no `project` or with `project = "*"`. `brain collect` sends no text for a session outside any repository, only its id to skip, and any client that may push can send that.
+The scope and the project come from the frontmatter of the session, read as the index reads it. A session that names no project needs a grant with no `project` or with `project = "*"`. `brain collect` sends no text for a session in a temporary folder, only its id to skip, and any client that may push can send that. A folder that is no repository gives its name as the project.
 
 A grant like `{ scope = "project", project = "shop", perm = "admin" }` pushes the sessions of `shop` and no others. brain writes the learnings of a pushed session with the grants of the client that pushed it, so facts about you, which go to `personal`, are left out for a client with no `write` on `personal`. When two clients push one session before its distill, only what both may write is written. A refused push of a queued session moves to `spool/rejected/` on the client, where the file stays.
 
