@@ -742,6 +742,34 @@ fn memory_req(text: &str, rev: Option<i64>, key: &str) -> MemoryFile {
 }
 
 #[test]
+fn a_memory_file_makes_an_always_rule_only_for_an_admin() {
+    let admin = access("{ scope = \"project\", project = \"shop\", perm = \"admin\" }");
+    for front in [
+        "---\nalways: true\n---\n\n",
+        "---\nalways: \"yes\" # mine\n---\n\n",
+        "---\nalways: true\ntags: [\n\n",
+    ] {
+        let text = format!("{front}a fact\n");
+        for (access, rule) in [(&agent_of_shop(), 0), (&admin, 1)] {
+            let mut tree = Tree::new();
+            let save =
+                |tree: &Tree, key: &str| memory(&tree.writer, access, memory_req(&text, None, key));
+            let landed = save(&tree, "m1").unwrap();
+            assert_eq!(statuses(&tree.config, "fact")[0].2, rule, "{front}");
+            assert!(tree.text(&landed.path).contains("a fact"));
+            tree.reindex();
+            assert_eq!(statuses(&tree.config, "fact")[0].2, rule, "{front}");
+            assert_eq!(save(&tree, "m2").unwrap().status, "unchanged", "{front}");
+        }
+    }
+    // A key that cannot be turned off is refused
+    let tree = Tree::new();
+    let req = memory_req("---\n\"always\": true\n---\n\na fact\n", None, "m1");
+    let err = memory(&tree.writer, &agent_of_shop(), req).unwrap_err();
+    assert!(err.is::<WriteDeny>(), "{err:#}");
+}
+
+#[test]
 fn a_changed_memory_file_waits_in_the_inbox_beside_an_unindexed_hand_edit() {
     for known in [true, false] {
         let tree = Tree::new();

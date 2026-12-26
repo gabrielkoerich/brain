@@ -227,6 +227,10 @@ pub(crate) fn memory_note(encoded: &str, name: &str, repo: &str, text: &str) -> 
     }
 }
 
+fn is_rule(text: &str, note: &MemoryNote) -> bool {
+    parse(&note.rel, text).always == Some(true)
+}
+
 fn is_user(text: &str, file: &Path) -> bool {
     parse(file, text).doc_type.as_deref() == Some("user")
 }
@@ -264,7 +268,15 @@ fn land_memory(
     }
 
     let mut redacted = redact::redact(&note.text);
-    let marked = mark::stamp(&redacted.text, mark::MEMORY);
+    let mut marked = mark::stamp(&redacted.text, mark::MEMORY);
+    // Turned off for a caller that is no admin, so its save still lands
+    if !access.allows_admin(note.scope, Some(&req.project)) && is_rule(&marked, note) {
+        redacted.text = upsert_fields(&redacted.text, &[("always", "false")]);
+        marked = mark::stamp(&redacted.text, mark::MEMORY);
+        if is_rule(&marked, note) {
+            return Err(WriteDeny("always-rule").into());
+        }
+    }
     let file = file_of(config, path)?;
     let existing = load_by_path(&tx, path)?;
     gate(access, existing.as_ref(), &file)?;
