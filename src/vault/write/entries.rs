@@ -87,8 +87,7 @@ fn append_to(
         // The row gives a file that names no scope the one of its folder, which the owner may not mean
         let ours = kept.scope.as_deref() == Some(scope)
             && row.scope == scope
-            && (scope != "project" || project == req.project.as_deref())
-            && access.allows_write(scope, project);
+            && (scope != "project" || project == req.project.as_deref());
         if !ours {
             return Err(AclDeny.into());
         }

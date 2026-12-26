@@ -151,9 +151,7 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     let mut supersede_names = Vec::new();
     let leaves = !blocked && matches.iter().any(|row| row.path == canonical);
     let own = (scope, source_ref.as_str(), req.body.as_str());
-    let held = !leaves
-        && (path_taken(other(cx, db), &canonical)?
-            || holds_other_note(&file_of(config, &canonical)?, own)?);
+    let held = !leaves && holds_other_note(&file_of(config, &canonical)?, own)?;
     let path = if !matches.is_empty() && !blocked {
         for row in &matches {
             let archived = archive_row(&tx, config, row, &now)?;

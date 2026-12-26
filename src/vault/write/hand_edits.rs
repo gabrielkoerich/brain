@@ -1057,10 +1057,12 @@ fn a_learning_keeps_the_frontmatter_the_owner_wrote() {
     let path = "vault/projects/shop/learnings/deploy/entries.md";
     append(&tree, "Deploys fail when the vault is locked", "a1").unwrap();
     tree.replace(path, "status: active", "status: active\npinned: true");
+    tree.replace(path, "title: \"deploy entries\"", "title: Lessons");
     let second = append(&tree, "The nightly job needs a writable folder", "a2").unwrap();
     assert_eq!(second.rev, 3);
     let text = tree.text(path);
     assert!(text.contains("pinned: true\n"), "{text}");
+    assert!(text.contains("title: Lessons\n"), "{text}");
     assert_eq!(text.matches("\n## ").count(), 2, "{text}");
     tree.assert_indexed(path);
 }
@@ -1573,4 +1575,58 @@ fn no_automatic_write_changes_a_note_the_owner_made_a_rule() {
         assert_eq!([HANDOFF, entries].map(|path| tree.text(path)), rules);
         assert_eq!(tree.copies(), 0);
     }
+}
+
+#[test]
+fn a_caller_with_every_grant_never_adds_a_learning_to_a_file_that_is_not_its_topics() {
+    for (scope, project, from, to) in [
+        ("project", Some("shop"), "project: shop", "project: tenor"),
+        ("global", None, "scope: global\n", ""),
+    ] {
+        let tree = Tree::new();
+        let all = Access::all();
+        let first = append_in(
+            &tree,
+            &all,
+            (scope, project),
+            "Deploys fail on a full disk",
+            "a1",
+        );
+        let path = first.unwrap().path;
+        let edited = tree.replace(&path, from, to);
+        let err = append_in(&tree, &all, (scope, project), "Another learning here", "a2");
+        assert!(err.unwrap_err().is::<AclDeny>(), "{scope}");
+        assert_eq!(tree.text(&path), edited);
+    }
+}
+
+#[test]
+fn a_memory_file_never_replaces_an_agents_write_made_since_it_landed() {
+    let tree = Tree::new();
+    let first = land(&tree, "a fact\n", None, "m1").unwrap();
+    // The mark follows an agent's task and the source stays, so only the rev tells of it
+    task::add(
+        &tree.config,
+        &tree.writer,
+        &agent_of_shop(),
+        &first.path,
+        "the agent's task",
+        None,
+        None,
+    )
+    .unwrap();
+    let parked = land(&tree, "a newer fact\n", Some(first.rev), "m2").unwrap();
+    assert_eq!(parked.status, "conflict");
+    assert!(tree.text(&first.path).contains("the agent's task"));
+}
+
+#[test]
+fn a_memory_file_never_replaces_a_note_from_another_source_at_its_path() {
+    let tree = Tree::new();
+    let note = tree.note("fact");
+    assert_eq!(note.path, "vault/projects/shop/memory/fact.md");
+    let before = tree.text(&note.path);
+    let parked = land(&tree, "a newer fact\n", None, "m1").unwrap();
+    assert_eq!(parked.status, "conflict");
+    assert_eq!(tree.text(&note.path), before);
 }
