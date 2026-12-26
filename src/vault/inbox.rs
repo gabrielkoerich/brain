@@ -212,10 +212,11 @@ pub(crate) fn store_upload(
     name: &str,
     bytes: &[u8],
 ) -> Result<String> {
+    // Apart from the lock of the owner's drops, which the writer takes for a capture
+    static CLIENTS: Mutex<()> = Mutex::new(());
     let name = safe_name(name).context("unsafe file name")?;
-    let inbox = config.vault.join("inbox");
     if access.is_owner() {
-        return store_in(&inbox, &name, bytes, |_| Ok(()));
+        return store_upload_claimed(config, &name, bytes, |_| Ok(()));
     }
 
     let from = if access.opens_personal() {
@@ -224,14 +225,15 @@ pub(crate) fn store_upload(
         Sender::Client
     };
     let folder = UPLOADS.iter().find(|(_, who)| *who == from);
-    let root = inbox.join(folder.context("no folder for an upload")?.0);
+    let folder = folder.context("no folder for an upload")?.0;
+    let root = config.vault.join("inbox").join(folder);
     let cleaned = if is_markdown(Path::new(&name)) {
         str::from_utf8(bytes).ok().map(|text| clean(access, text))
     } else {
         None
     };
     let bytes = cleaned.as_deref().map_or(bytes, str::as_bytes);
-    store_in(&root, &name, bytes, |_| Ok(()))
+    store_in(&CLIENTS, &root, &name, bytes, |_| Ok(()))
 }
 
 /// The text of an upload with the fields its caller may write. Read redacted, as the index reads it
@@ -302,18 +304,20 @@ pub(crate) fn store_upload_claimed(
     bytes: &[u8],
     claim: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<String> {
-    store_in(&config.vault.join("inbox"), name, bytes, claim)
+    static OWNER: Mutex<()> = Mutex::new(());
+    store_in(&OWNER, &config.vault.join("inbox"), name, bytes, claim)
 }
 
+/// `one` lets one caller in at a time, since two of one name would pick one path and mix in one
+/// temporary file
 fn store_in(
+    one: &Mutex<()>,
     root: &Path,
     name: &str,
     bytes: &[u8],
     claim: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<String> {
-    // Uploads run at once, and two of one name would pick one path and mix in one temporary file
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
     let dest = unique_path(root, name, bytes)?;
     if !dest.exists() {
         claim(&dest)?;
