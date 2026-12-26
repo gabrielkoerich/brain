@@ -992,7 +992,7 @@ fn a_note_git_restores_gets_the_scope_an_ingest_gives_it() {
 }
 
 #[test]
-fn the_report_counts_a_private_note_and_a_private_one_names_it() {
+fn the_report_names_only_notes_that_are_not_private() {
     let tree = Tree::new();
     let today = parse_day("2026-10-29").unwrap();
     let old = |scope: &str| {
@@ -1008,28 +1008,18 @@ fn the_report_counts_a_private_note_and_a_private_one_names_it() {
         write_note(&tree.vault, rel, &old(scope));
     }
     ingest(&tree.config, &tree.writer).unwrap();
-    // The owner made this one private, and the index has not seen it
+    // The owner made this one private, and the index has not seen it, so an applied run leaves it
     write_note(&tree.vault, "global/plum-late.md", &old("personal"));
 
     for (run_as, hidden) in [(Run::DryRun, 3), (Run::Apply, 2)] {
         let report = run_decay(&tree, run_as, today);
+        // The owner's own answer still names every note
         assert_eq!(report.moves.len(), hidden + 1, "{report:?}");
+        find(&report, "personal/plum-money.md");
         let text = fs::read_to_string(report.path.unwrap()).unwrap();
         assert!(text.contains("vault/global/open.md"), "{text}");
         assert!(!text.contains("plum"), "{text}");
-        assert!(
-            text.contains(&format!("- {hidden} about private")),
-            "{text}"
-        );
-        let private = "inbox/decay-2026-10-29-private.md";
-        let text = fs::read_to_string(tree.vault.join(private)).unwrap();
-        assert_eq!(text.matches("plum").count(), hidden, "{text}");
-        assert!(!text.contains("global/open.md"), "{text}");
-        ingest(&tree.config, &tree.writer).unwrap();
-        assert!(doc_id(&tree.config, private).starts_with("personal:"));
-        write_note(&tree.vault, "global/plum-late.md", &old("global"));
-        ingest(&tree.config, &tree.writer).unwrap();
-        write_note(&tree.vault, "global/plum-late.md", &old("personal"));
+        assert!(text.contains(&format!("- {hidden} about notes")), "{text}");
     }
 }
 

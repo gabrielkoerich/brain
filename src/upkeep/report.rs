@@ -21,11 +21,11 @@ pub(crate) fn is_private(config: &Config, db: Db, path: &str, named: Option<&str
     db == Db::Personal || on_disk.is_none_or(|scope| db_for(scope) == Db::Personal)
 }
 
-/// One line of a report, and whether it is about a private note
-pub(crate) type Line = (bool, String);
+/// A line of a report, `None` for one that names a note that is private or may be
+pub(crate) type Line = Option<String>;
 
 /// Writes the report of a run and returns its path, empty when there is nothing to report. The report
-/// is global, so the lines about private notes go to a private one beside it, which the owner reads
+/// is a global note, so it only counts the hidden lines, which the run itself answers to the owner
 pub(crate) fn write_report(
     config: &Config,
     (title, date): (&str, &str),
@@ -37,28 +37,23 @@ pub(crate) fn write_report(
     }
 
     let name = format!("{}-{date}", title.to_lowercase());
-    let inbox = config.vault.join("inbox");
-    let write = |name: &str, scope: &str, body: &str| -> Result<String> {
-        let path = inbox.join(format!("{name}.md"));
-        let text = format!(
-            "---\nname: {name}\ntitle: {title} {date}\ntype: doc\nscope: {scope}\nstatus: active\n---\n\n# {title} {date}\n\n{}\n\n{body}",
-            mode_line(run)
-        );
-        atomic_write(&path, text.as_bytes())?;
-        Ok(path.display().to_string())
-    };
-    let body = |wanted: bool| -> String {
-        let lines = lines.iter().filter(|(private, _)| *private == wanted);
-        lines.flat_map(|(_, line)| ["- ", line, "\n"]).collect()
-    };
-    let hidden = lines.iter().filter(|(private, _)| *private).count();
-    let mut shown = body(false);
-    if hidden > 0 {
-        let private = format!("{name}-private");
-        write(&private, "personal", &body(true))?;
-        let _ = writeln!(shown, "- {hidden} about private notes, in `{private}.md`");
+    let mut text = format!(
+        "---\nname: {name}\ntitle: {title} {date}\ntype: doc\nscope: global\nstatus: active\n---\n\n# {title} {date}\n\n{}\n\n",
+        mode_line(run)
+    );
+    for line in lines.iter().flatten() {
+        let _ = writeln!(text, "- {line}");
     }
-    write(&name, "global", &shown)
+    let hidden = lines.iter().filter(|line| line.is_none()).count();
+    if hidden > 0 {
+        let _ = writeln!(
+            text,
+            "- {hidden} about notes that are or may be private, which the command prints for the owner"
+        );
+    }
+    let path = config.vault.join("inbox").join(format!("{name}.md"));
+    atomic_write(&path, text.as_bytes())?;
+    Ok(path.display().to_string())
 }
 
 /// The line under a report's heading that says whether the run changed notes

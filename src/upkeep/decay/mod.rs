@@ -172,9 +172,9 @@ fn run_job(writer: &Writer, config: &Config, options: &Options) -> Result<Report
     );
     writer.check_open()?;
     let report = report_path(config, &date);
-    let private: HashSet<String> = planned
+    let open: HashSet<String> = planned
         .iter()
-        .filter(|(fact, _)| fact.private)
+        .filter(|(fact, _)| !fact.private)
         .map(|(fact, _)| fact.path.clone())
         .collect();
     let mut moves = Vec::new();
@@ -203,7 +203,7 @@ fn run_job(writer: &Writer, config: &Config, options: &Options) -> Result<Report
         },
         lines: moves
             .iter()
-            .map(|next| (private.contains(&next.path), next.line()))
+            .map(|next| open.contains(&next.path).then(|| next.line()))
             .collect(),
     }))?;
     Ok(Report {
