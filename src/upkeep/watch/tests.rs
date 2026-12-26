@@ -1621,5 +1621,14 @@ read_only = false
         assert!(!vault.join("inbox/drop-note.md").exists());
         assert!(vault.join("docs/unsorted/drop-note.md").is_file());
         assert!(vault.join("attachments/drop-note.md").is_file());
+
+        // What a client sends lands in a hidden folder, which the watch must see too
+        write(
+            &vault.join("inbox/.uploads/sent.md"),
+            "# Sent\n\nsentword\n",
+        );
+        wait_until(Duration::from_secs(8), || {
+            vault.join("docs/unsorted/sent.md").is_file()
+        });
     });
 }

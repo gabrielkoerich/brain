@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,8 +7,6 @@ use std::{fs, thread};
 
 use anyhow::Result;
 use rusqlite::Connection;
-use zip::ZipWriter;
-use zip::write::FileOptions;
 
 use super::{
     Tree, call, paths_of, post, request, request_with, upload, writable_tree, write, write_acl,
@@ -32,6 +29,7 @@ use crate::store::sqlite::Db;
 use crate::store::vector::hold;
 use crate::testing::{BLOCKED, NO_WAIT};
 use crate::text::redact::private_key;
+use crate::vault::inbox::tests::docx_of;
 use crate::vault::session::{PushResult, Seen, Spool, SpooledWrite};
 use crate::vault::write::{Handoff, Remember};
 use crate::{
@@ -1131,19 +1129,6 @@ fn filed(config: &Config) -> BTreeMap<String, (bool, String, Option<String>)> {
     out
 }
 
-/// A document whose first paragraph reads as frontmatter
-fn docx_of(lines: &[&str]) -> Vec<u8> {
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    let options: FileOptions<'_, '_, ()> = FileOptions::default();
-    zip.start_file("word/document.xml", options).unwrap();
-    let text = lines.join("</w:t><w:br/><w:t>");
-    let xml = format!(
-        "<w:document><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"
-    );
-    zip.write_all(xml.as_bytes()).unwrap();
-    zip.finish().unwrap().into_inner()
-}
-
 #[test]
 fn an_upload_is_filed_with_no_more_than_its_caller_may_write() {
     let tree = Tree::new();
@@ -1253,7 +1238,7 @@ fn an_upload_is_filed_with_no_more_than_its_caller_may_write() {
         b"---\nscope: project\nproject: shop\nalways: true\n---\nx\n",
     );
     send(&owner, "owner.md", format!("{global}owner\n").as_bytes());
-    // The owner sends the file a client sent before, and drops one by hand
+    // The owner sends the file a client sent before, each is filed for its sender, and drops one by hand
     send(&dropper, "both.docx", &rule_docx);
     send(&owner, "both.docx", &rule_docx);
     fs::write(tree.config.vault.join("inbox/hand.docx"), &rule_docx).unwrap();
@@ -1268,6 +1253,7 @@ fn an_upload_is_filed_with_no_more_than_its_caller_may_write() {
         assert_eq!(filed.get(*name), Some(want), "{name}: {filed:?}");
     }
     assert_eq!(filed["rule.docx.md"], at("personal", None));
+    assert_eq!(filed["both.docx-2.md"], at("personal", None));
     assert_eq!(filed["ruler-shop.md"], at("personal", None));
     let rules: Vec<&str> = filed
         .iter()
@@ -1284,10 +1270,9 @@ fn an_upload_is_filed_with_no_more_than_its_caller_may_write() {
             "ruler.md"
         ]
     );
-    let left: Vec<String> = fs::read_dir(tree.config.vault.join("inbox"))
+    let left: Vec<String> = fs::read_dir(tree.config.vault.join("inbox/.uploads"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| !name.starts_with("labeled-"))
         .collect();
     assert!(
         left.iter()
@@ -1361,18 +1346,16 @@ fn a_report_name_belongs_to_brain_and_the_filing_report_is_not_indexed() {
     let server = spawn(tree.config.clone(), writer.clone(), &tree.acl, local).unwrap();
     let base = server.base();
     let inbox = tree.config.vault.join("inbox");
-    for name in [
+    let names = [
         "proposed-always.md",
         "labeled-2026-01-01.md",
-        "%254cabeled-2026-01-02.md",
-        "decay-2026-01-01.md",
-        "consolidate-2026-01-01.md",
-        "lint-2026-01-01.md",
+        "Decay-2026-01-01.md",
         "conflict-1.md",
-    ] {
-        let (status, body) = upload(&base, Some(&dropper), name, b"reportword".to_vec());
+    ];
+    for name in names {
+        let (status, body) = upload(&base, Some(&dropper), name, b"- x, scope global".to_vec());
         assert_eq!(status, 200, "{name} {body}");
-        assert!(body.starts_with(r#"{"name":"upload-"#), "{name} {body}");
+        assert!(!inbox.join(name).exists(), "{name}");
     }
     let (_, body) = upload(&base, Some(&owner), "decay-2026-01-02.md", b"x".to_vec());
     assert_eq!(body, r#"{"name":"decay-2026-01-02.md"}"#);
@@ -1380,12 +1363,12 @@ fn a_report_name_belongs_to_brain_and_the_filing_report_is_not_indexed() {
         let auth = format!("Bearer {token}");
         request_with(&base, None, "/ui/inbox", &[("authorization", &auth)]).1
     };
-    let sent = "upload-proposed-always.md";
-    assert!(page(&owner).contains(sent));
-    assert!(
-        !page(&dropper).contains(sent),
-        "a waiting drop has no scope yet"
-    );
+    for name in names {
+        let waits = format!("<li class=\"path\">{name}</li>");
+        assert!(page(&owner).contains(&waits), "{name}");
+        assert!(!page(&dropper).contains(name), "{name} has no scope yet");
+    }
+    assert!(!page(&dropper).contains("x, scope global"));
 
     write(
         &inbox.join("x, scope global, y.md"),
@@ -1405,6 +1388,10 @@ fn a_report_name_belongs_to_brain_and_the_filing_report_is_not_indexed() {
         )
         .unwrap();
     ingest::ingest(&tree.config, &writer).unwrap();
+    for name in names {
+        let filed = tree.config.vault.join("docs/unsorted").join(name);
+        assert!(filed.is_file(), "{name}");
+    }
     let conn = sqlite::open_reader(&tree.config.index_db()).unwrap();
     let indexed: i64 = conn
         .query_row(

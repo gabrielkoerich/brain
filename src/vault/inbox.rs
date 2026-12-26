@@ -11,7 +11,7 @@ use crate::config::{Config, Scope};
 use crate::ml::extract;
 use crate::store::acl::Access;
 use crate::store::db::Writer;
-use crate::store::index::{keep_in_inbox, sha256_hex};
+use crate::store::index::keep_in_inbox;
 use crate::text::frontmatter::{
     Frontmatter, split_and_parse, split_raw, upsert_fields, upsert_rendered, yaml_list, yaml_scalar,
 };
@@ -24,15 +24,21 @@ use crate::{
 
 /// `labeled_by` of an upload that gets no labels, since they come from notes its caller may not read
 const UPLOAD: &str = "upload";
-/// How the names of the files brain itself writes to the inbox start
-const RESERVED: [&str; 6] = [
-    "conflict-",
-    "consolidate-",
-    "decay-",
-    "labeled-",
-    "lint-",
-    "proposed-always",
+/// The folders of `inbox/` that hold what clients other than the owner sent. An older brain leaves them alone
+pub(crate) const UPLOADS: [(&str, Sender); 2] = [
+    (".uploads", Sender::Client),
+    (".uploads-reader", Sender::Reader),
 ];
+
+/// Who put a file in the inbox. The folder says it, so one rename lands the file with its sender
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sender {
+    Owner,
+    /// A client that reads no private note
+    Client,
+    /// A client that reads some private notes
+    Reader,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stats {
@@ -60,9 +66,29 @@ pub(crate) fn pending(config: &Config) -> Result<bool> {
         return Ok(false);
     }
 
-    Ok(collect(&inbox)?
+    Ok(drops(&inbox)?
         .iter()
-        .any(|file| !keep_in_inbox(&rel_to(&inbox, file))))
+        .any(|(from, rel, _)| *from != Sender::Owner || !keep_in_inbox(rel)))
+}
+
+/// Every file that waits with who sent it and its path in the folder of its sender, the owner's first
+fn drops(inbox: &Path) -> Result<Vec<(Sender, String, PathBuf)>> {
+    let mut out = Vec::new();
+    for (folder, from) in [("", Sender::Owner)].into_iter().chain(UPLOADS) {
+        let root = inbox.join(folder);
+        if !root.is_dir() {
+            continue;
+        }
+
+        let mut files = collect(&root)?;
+        files.sort();
+        out.extend(
+            files
+                .into_iter()
+                .map(|file| (from, rel_to(&root, &file), file)),
+        );
+    }
+    Ok(out)
 }
 
 /// `writer` embeds each document for the vector pass. Without it the labeler uses keywords
@@ -89,13 +115,10 @@ fn drain_with(config: &Config, writer: Option<&Writer>) -> Result<(Stats, Vec<Fi
         return Ok((Stats::default(), Vec::new()));
     }
 
-    let mut files = collect(&inbox)?;
-    files.sort();
     let mut stats = Stats::default();
     let mut filed = Vec::new();
-    for file in files {
-        let rel = rel_to(&inbox, &file);
-        if keep_in_inbox(&rel) {
+    for (from, rel, file) in drops(&inbox)? {
+        if from == Sender::Owner && keep_in_inbox(&rel) {
             stats.kept += 1;
             continue;
         }
@@ -123,7 +146,7 @@ fn drain_with(config: &Config, writer: Option<&Writer>) -> Result<(Stats, Vec<Fi
             continue;
         }
         // One unreadable file leaves itself in inbox, it never stops the drain
-        match ingest_extracted(config, writer, &file, &rel) {
+        match ingest_extracted(config, writer, &file, &rel, from) {
             Ok(done) => {
                 filed.push(done);
                 stats.extracted += 1;
@@ -178,35 +201,26 @@ pub(crate) fn store_upload(
     name: &str,
     bytes: &[u8],
 ) -> Result<String> {
-    let mut name = safe_name(name).context("unsafe file name")?;
+    let name = safe_name(name).context("unsafe file name")?;
+    let inbox = config.vault.join("inbox");
     if access.is_owner() {
-        let stored = store_upload_claimed(config, &name, bytes, |_| Ok(()))?;
-        let file = config.vault.join("inbox").join(&stored);
-        let _ = fs::remove_file(plain_mark(&file, bytes));
-        return Ok(stored);
+        return store_in(&inbox, &name, bytes, |_| Ok(()));
     }
 
-    if is_markdown(Path::new(&name)) {
-        let lower = name.to_lowercase();
-        if RESERVED.iter().any(|start| lower.starts_with(start)) {
-            name = format!("upload-{name}");
-        }
-        let cleaned = str::from_utf8(bytes).map(|text| clean(access, text));
-        let bytes = cleaned.as_deref().map_or(bytes, str::as_bytes);
-        return store_upload_claimed(config, &name, bytes, |_| Ok(()));
-    }
-
-    // The text of any other file is known only once it is filed, so a mark waits beside it
-    let labels = if access.opens_personal() { UPLOAD } else { "" };
-    store_upload_claimed(config, &name, bytes, |dest| {
-        atomic_write(&plain_mark(dest, bytes), labels.as_bytes())
-    })
-}
-
-/// The mark of a file whose text sets no fields. The hash keeps it off another file of that name
-fn plain_mark(file: &Path, bytes: &[u8]) -> PathBuf {
-    let name = file.file_name().unwrap_or_default().to_string_lossy();
-    file.with_file_name(format!(".{name}.{}.plain", &sha256_hex(bytes)[..16]))
+    let from = if access.opens_personal() {
+        Sender::Reader
+    } else {
+        Sender::Client
+    };
+    let folder = UPLOADS.iter().find(|(_, who)| *who == from);
+    let root = inbox.join(folder.context("no folder for an upload")?.0);
+    let cleaned = if is_markdown(Path::new(&name)) {
+        str::from_utf8(bytes).ok().map(|text| clean(access, text))
+    } else {
+        None
+    };
+    let bytes = cleaned.as_deref().map_or(bytes, str::as_bytes);
+    store_in(&root, &name, bytes, |_| Ok(()))
 }
 
 /// The fields of an upload its caller may not write, each with the value it gets instead
@@ -286,13 +300,21 @@ pub(crate) fn store_upload_claimed(
     bytes: &[u8],
     claim: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<String> {
-    let root = config.vault.join("inbox");
-    let dest = unique_path(&root, name, bytes)?;
+    store_in(&config.vault.join("inbox"), name, bytes, claim)
+}
+
+fn store_in(
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+    claim: impl FnOnce(&Path) -> Result<()>,
+) -> Result<String> {
+    let dest = unique_path(root, name, bytes)?;
     if !dest.exists() {
         claim(&dest)?;
         atomic_write(&dest, bytes)?;
     }
-    Ok(rel_to(&root, &dest))
+    Ok(rel_to(root, &dest))
 }
 
 fn ingest_markdown(
@@ -322,11 +344,9 @@ fn ingest_extracted(
     writer: Option<&Writer>,
     file: &Path,
     rel: &str,
+    from: Sender,
 ) -> Result<Filed> {
     let bytes = fs::read(file).with_context(|| format!("read {}", file.display()))?;
-    let mark = plain_mark(file, &bytes);
-    let plain = mark.try_exists()?.then(|| fs::read_to_string(&mark));
-    let plain = plain.transpose().context("read the mark of an upload")?;
     // A caption needs Ollama, so a failed image waits in inbox for the next ingest
     let described = if image::is_image(file) {
         Some(image::describe(&config.extract, &bytes)?)
@@ -338,7 +358,7 @@ fn ingest_extracted(
         (None, Some(kind)) => extract::extract_file(kind, file, &bytes, &config.extract)?,
         (None, None) => audio::transcribe(config, file)?,
     };
-    if plain.is_some() {
+    if from != Sender::Owner {
         let fm = split_and_parse(&markdown).0;
         if fm.warning.is_some() || split_raw(&markdown).is_some() {
             markdown = as_body(&fm, &markdown);
@@ -350,8 +370,8 @@ fn ingest_extracted(
     if let Some(found) = &described {
         markdown = image::markdown(&title_of(rel), &attach_rel, found);
     }
-    if let Some(labels) = plain.filter(|labels| !labels.is_empty()) {
-        markdown = upsert_fields(&markdown, &[("labeled_by", &labels)]);
+    if from == Sender::Reader {
+        markdown = upsert_fields(&markdown, &[("labeled_by", UPLOAD)]);
     }
     let done = file_doc(
         config,
@@ -362,7 +382,6 @@ fn ingest_extracted(
         &attach_rel,
     )?;
     fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
-    let _ = fs::remove_file(&mark);
     Ok(done)
 }
 
@@ -644,7 +663,8 @@ fn remove_empty_dirs(dir: &Path, keep: &Path) -> Result<()> {
         let file_type = entry
             .file_type()
             .with_context(|| format!("stat {}", path.display()))?;
-        if file_type.is_dir() {
+        // An upload can be between the making of its hidden folder and its write
+        if file_type.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
             dirs.push(path);
         }
     }
@@ -688,17 +708,22 @@ fn rel_to(root: &Path, path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::io::Cursor;
     #[cfg(unix)]
     use std::os::unix;
     use std::path::Path;
     use std::process::Command;
     use std::str;
 
+    use zip::ZipWriter;
+    use zip::write::FileOptions;
+
     use super::*;
     use crate::ml::audio::fake::Fake;
     use crate::ml::image::tests::Ollama;
     use crate::read::search::search;
+    use crate::store::acl::Acl;
     use crate::store::filters::Filters;
     use crate::upkeep::ingest::Missing;
     use crate::{clock, config, ml::image, upkeep::ingest};
@@ -707,6 +732,23 @@ mod tests {
     const DOCX: &[u8] = include_bytes!("../../tests/fixtures/extract/sample.docx");
     const PPTX: &[u8] = include_bytes!("../../tests/fixtures/extract/sample.pptx");
     const XLSX: &[u8] = include_bytes!("../../tests/fixtures/extract/sample.xlsx");
+
+    /// A Word file with one paragraph of these lines
+    pub(crate) fn docx_of(lines: &[&str]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options: FileOptions<'_, '_, ()> = FileOptions::default();
+        zip.start_file("word/document.xml", options).unwrap();
+        let text = lines.join("</w:t><w:br/><w:t>");
+        let xml = format!(
+            "<w:document><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"
+        );
+        zip.write_all(xml.as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn rule_docx() -> Vec<u8> {
+        docx_of(&["---", "always: true", "scope: global", "---", "docxword"])
+    }
 
     struct Tree {
         dir: tempfile::TempDir,
@@ -981,6 +1023,49 @@ read_only = false
             let filed = check_filed(&drop, "personal", &note);
             assert_eq!(filed.is_ok(), fits, "{tail}: {filed:?}");
         }
+    }
+
+    /// Write on `global`, and with `more` other grants
+    fn client(more: &str) -> Access {
+        let grants =
+            format!("[client.c]\ngrants = [{{ scope = \"global\", perm = \"write\" }}, {more}]");
+        Acl::parse(&grants).unwrap().access_for("c")
+    }
+
+    /// Every file below `dir`, hidden ones too
+    fn below(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(below(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_renamed_upload_is_still_no_file_of_the_owner() {
+        let tree = Tree::new();
+        let inbox = tree.vault.join("inbox");
+        fs::write(inbox.join("owner.docx"), rule_docx()).unwrap();
+        store_upload(&tree.config, &client(""), "sent.docx", &rule_docx()).unwrap();
+        let sent = below(&inbox)
+            .into_iter()
+            .find(|path| path.ends_with("sent.docx"))
+            .unwrap();
+        fs::rename(&sent, sent.with_file_name("moved.docx")).unwrap();
+        ingest::run(&tree.config).unwrap();
+
+        let owner = fs::read_to_string(tree.vault.join("docs/unsorted/owner.docx.md")).unwrap();
+        assert_eq!(split_and_parse(&owner).0.always, Some(true), "{owner}");
+        let moved = fs::read_to_string(tree.vault.join("docs/unsorted/moved.docx.md")).unwrap();
+        let fields = split_and_parse(&moved).0;
+        assert_eq!(fields.always, None, "{moved}");
+        assert_eq!(fields.scope.as_deref(), Some("personal"), "{moved}");
     }
 
     #[test]

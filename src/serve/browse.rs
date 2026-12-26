@@ -15,6 +15,7 @@ use crate::store::sqlite::{Db, open_granted};
 use crate::text::marks::REVIEW_TYPE;
 use crate::text::operators::DocFilter;
 use crate::text::props::{PropType, Schema};
+use crate::vault::inbox::UPLOADS;
 use crate::{
     read::tree,
     store::index,
@@ -249,6 +250,14 @@ pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
             reports.push(name);
         } else if access.is_owner() && !index::keep_in_inbox(&name) {
             out.waiting.push(name);
+        }
+    }
+    for (folder, _) in UPLOADS.iter().filter(|_| access.is_owner()) {
+        for entry in fs::read_dir(dir.join(folder)).into_iter().flatten() {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                out.waiting.push(name);
+            }
         }
     }
     out.waiting.sort();
