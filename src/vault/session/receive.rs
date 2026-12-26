@@ -1,17 +1,20 @@
 use std::collections::HashSet;
 use std::fs;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use rusqlite::OptionalExtension;
 
 use super::tail::TailJob;
 use super::{
-    BadPush, CHECKPOINT_SOURCE, Push, PushConflict, PushResult, SKIPPED_HASH, Seen, archive_path,
-    external_id, find_in_raw, valid_agent, valid_id,
+    BadPush, CHECKPOINT_SOURCE, Push, PushConflict, PushResult, SKIPPED_HASH, Seen, all_in_raw,
+    archive_path, external_id, find_in_raw, valid_agent, valid_id,
 };
 use crate::config::{Config, SESSIONS, SessionAgent};
+use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
-use crate::store::index::Tail;
+use crate::store::index::{Tail, session_place};
 use crate::store::sqlite::{Db, open_reader};
 use crate::text::fsio::atomic_write;
 use crate::{
@@ -97,11 +100,61 @@ pub fn list_one(config: &Config, external: &str) -> Result<Vec<Seen>> {
     }])
 }
 
+/// Refuses a caller that may not write the session `text` is, in the place the index gives it
+pub(super) fn check(config: &Config, access: &Access, file: &Path, text: &str) -> Result<()> {
+    // The owner may write every place, so an owner's push never waits for this parse
+    if access.is_owner() {
+        return Ok(());
+    }
+
+    let source = config
+        .source_named(SESSIONS)
+        .context("no sessions source")?;
+    let (scope, project) = session_place(&source, file, text);
+    if access.allows_write(scope.as_str(), project.as_deref()) {
+        Ok(())
+    } else {
+        Err(AclDeny.into())
+    }
+}
+
+/// Refuses a caller that may not write the stored session. A session the server never got passes. A
+/// file that is not text has no place, so only the owner may touch it
+pub fn check_stored(config: &Config, access: &Access, agent: &str, id: &str) -> Result<()> {
+    if access.is_owner() || !known_agent(config, agent) || !valid_id(id) {
+        return Ok(());
+    }
+
+    for file in all_in_raw(config, agent, id) {
+        let text = fs::read_to_string(&file).map_err(|_| AclDeny)?;
+        check(config, access, &file, &text)?;
+    }
+    Ok(())
+}
+
+/// Held from the check of the stored session to its replacement, so no other push lands between
+static REPLACING: Mutex<()> = Mutex::new(());
+
+/// The push of a local collector, which has no server and so no grants in front of it
 pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
+    receive_as(config, writer, &Access::all(), req, &|| ())
+}
+
+/// A push needs write on the session it sends and on the one it replaces, grows or ignores. `landing` runs
+/// once the push may land and before its text does
+pub fn receive_as(
+    config: &Config,
+    writer: &Writer,
+    access: &Access,
+    req: Push,
+    landing: &dyn Fn(),
+) -> Result<PushResult> {
     if !known_agent(config, &req.agent) || !valid_id(&req.id) {
         return Err(BadPush.into());
     }
     if req.ignore {
+        // An ignored session has no text and so no project, only one stored before has
+        check_stored(config, access, &req.agent, &req.id)?;
         writer.queue_checkpoint(
             CHECKPOINT_SOURCE,
             &external_id(&req.agent, &req.id),
@@ -114,6 +167,11 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
         });
     }
 
+    // A client that claims it would have its text counted as never sent
+    if req.hash == SKIPPED_HASH {
+        return Err(BadPush.into());
+    }
+
     if req.append {
         // The stored text starts with the server's own frontmatter, so the client's hash of what
         // it sent never matches it. A configured agent sends each session whole
@@ -121,7 +179,7 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
             return Err(BadPush.into());
         }
 
-        return receive_append(config, writer, req);
+        return receive_append(config, writer, access, req, landing);
     }
 
     let text = req.text.as_deref().ok_or(BadPush)?;
@@ -132,9 +190,18 @@ pub fn receive(config: &Config, writer: &Writer, req: Push) -> Result<PushResult
         scanned.text = owned_frontmatter(agent, &req.id, req.started.as_deref(), &scanned.text);
     }
     let path = archive_path(config, &req.agent, &req.id, req.started.as_deref());
-    let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
+    check(config, access, &path, &scanned.text)?;
+    let same = {
+        let _replacing = REPLACING.lock().unwrap_or_else(PoisonError::into_inner);
+        check_stored(config, access, &req.agent, &req.id)?;
+        let same = fs::read(&path).is_ok_and(|old| old == scanned.text.as_bytes());
+        if !same {
+            landing();
+            atomic_write(&path, scanned.text.as_bytes())?;
+        }
+        same
+    };
     if !same {
-        atomic_write(&path, scanned.text.as_bytes())?;
         // A new head can keep the old end bytes at the old length, so the watcher must not take it as grown
         writer.apply_nowait(Box::new(Rewritten {
             path: format!("{}/{}", SESSIONS, config.sessions_source().rel(&path)),
@@ -232,7 +299,13 @@ impl Apply for Rewritten {
 }
 
 /// Appends the new turns to the stored transcript and indexes only them, in one writer job
-fn receive_append(config: &Config, writer: &Writer, req: Push) -> Result<PushResult> {
+fn receive_append(
+    config: &Config,
+    writer: &Writer,
+    access: &Access,
+    req: Push,
+    landing: &dyn Fn(),
+) -> Result<PushResult> {
     let text = req.text.as_deref().ok_or(BadPush)?;
     let prev = req
         .prev_hash
@@ -247,12 +320,17 @@ fn receive_append(config: &Config, writer: &Writer, req: Push) -> Result<PushRes
     };
 
     let scanned = redact::redact(text);
+    // The writer job checks the text it appends to, and this one the copies in other months
+    check_stored(config, access, &req.agent, &req.id)?;
     let written = !scanned.text.is_empty();
+    if written {
+        landing();
+    }
     writer.apply(Box::new(TailJob {
         source,
         file: path.clone(),
         from: prev.len,
-        append: Some((prev, scanned.text)),
+        append: Some((prev, scanned.text, access.clone())),
         handoff: true,
     }))?;
     let rules = if scanned.rules.is_empty() {
@@ -283,19 +361,22 @@ fn receive_append(config: &Config, writer: &Writer, req: Push) -> Result<PushRes
 mod tests {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::Mutex;
-    use std::{fs, slice};
+    use std::path::PathBuf;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    use std::{fs, slice, thread};
 
     use anyhow::Result;
 
-    use super::{BadPush, list_one, list_state, receive};
+    use super::{BadPush, SKIPPED_HASH, list_one, list_state, receive, receive_as};
     use crate::config::{Config, SESSIONS, Scope, SessionAgent};
     use crate::read::search::search_with;
-    use crate::store::acl::Access;
-    use crate::store::db::Writer;
+    use crate::store::acl::{Access, AclDeny};
+    use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer};
     use crate::store::filters::Filters;
     use crate::store::index::Tail;
     use crate::store::sqlite::open_reader;
+    use crate::testing::NO_WAIT;
     use crate::text::marks::CLAUDE;
     use crate::upkeep::ingest::Missing;
     use crate::vault::session::render::month_of;
@@ -311,6 +392,101 @@ mod tests {
         store::index,
         upkeep::ingest,
     };
+
+    /// Replaces a session at its turn in the writer's queue, as a push that lands before an append
+    struct Lands(Mutex<mpsc::Receiver<()>>, PathBuf, String);
+
+    impl Apply for Lands {
+        fn apply(self: Box<Self>, _cx: &ApplyCx<'_>) -> ApplyOut {
+            let _ = self.0.lock().unwrap().recv_timeout(NO_WAIT);
+            fs::write(&self.1, &self.2).unwrap();
+            ApplyOut {
+                result: Err(anyhow::anyhow!("no note")),
+                embeds: Vec::new(),
+                changed: false,
+            }
+        }
+    }
+
+    #[test]
+    fn an_append_is_checked_on_the_text_it_lands_on() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let session = |project: &str| {
+            let front = format!("---\ntype: session\nscope: project\nproject: {project}\n---\n");
+            format!("{front}\n# s1\n\n## user\n\n{}\n", "word ".repeat(2000))
+        };
+        let mut req = Push {
+            agent: CLAUDE.to_string(),
+            id: "s1".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some(session("shop1")),
+            started: Some("2026-10-29T00:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        receive(&tree.config, &writer, req.clone()).unwrap();
+        let file = find_in_raw(&tree.config, CLAUDE, "s1").unwrap();
+        // The same length and the same end, so `prev_hash` holds for both
+        let other = session("tenor");
+        let prev = Tail::of(session("shop1").as_bytes());
+        assert_eq!(prev, Tail::of(other.as_bytes()));
+
+        let (go, wait) = mpsc::channel();
+        writer
+            .apply_nowait(Box::new(Lands(
+                Mutex::new(wait),
+                file.clone(),
+                other.clone(),
+            )))
+            .unwrap();
+        req.append = true;
+        req.prev_hash = Some(prev.to_string());
+        req.text = Some("\n## user\n\nmore\n".into());
+        let result = thread::scope(|scope| {
+            let push = scope.spawn(|| {
+                receive_as(
+                    &tree.config,
+                    &writer,
+                    &Access::project("shop1"),
+                    req,
+                    &|| (),
+                )
+            });
+            // Time for the push to read the old text and wait for the writer
+            thread::sleep(Duration::from_millis(500));
+            go.send(()).unwrap();
+            push.join().unwrap()
+        });
+        assert!(result.unwrap_err().is::<AclDeny>());
+        assert_eq!(fs::read_to_string(&file).unwrap(), other);
+    }
+
+    #[test]
+    fn a_push_with_text_never_takes_the_hash_of_an_ignored_session() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let mut req = Push {
+            agent: CLAUDE.to_string(),
+            id: "s1".to_string(),
+            hash: SKIPPED_HASH.to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some("---\ntype: session\n---\n\nword\n".into()),
+            started: None,
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        let err = receive(&tree.config, &writer, req.clone()).unwrap_err();
+        assert!(err.is::<BadPush>(), "{err:#}");
+        assert!(find_in_raw(&tree.config, CLAUDE, "s1").is_none());
+        req.ignore = true;
+        assert!(receive(&tree.config, &writer, req).unwrap().ignored);
+    }
 
     #[test]
     fn a_configured_agent_is_received_in_the_scope_the_server_sets_and_an_unknown_one_is_refused() {

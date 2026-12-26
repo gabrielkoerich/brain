@@ -117,7 +117,7 @@ A grant names scopes, a project and a permission. [Configuration](@/docs/configu
 |---|---|
 | `read` | Search, get, related notes, context, tasks, query blocks and recent changes |
 | `write` | Everything `read` allows, and remember, edit, forget, handoff and task writes |
-| `admin` | Everything `write` allows, and always-rules: create, approve and edit them. Any `admin` grant also lets a client push sessions |
+| `admin` | Everything `write` allows, and always-rules: create, approve and edit them. A client with any `admin` grant may also [push sessions](#pushing-sessions) it has `write` on |
 
 A client may do what any of its grants allows. brain applies the grants inside the database on every query, so a search never sees a row the token may not read. A tool argument, such as `scope` or `project` in a search, can narrow the results but never widen them.
 
@@ -147,7 +147,13 @@ grants = [
 
 To keep one agent inside one repository, name the project: `{ scope = "project", project = "shop", perm = "write" }`.
 
-`brain collect` and `brain save` push sessions to the server and ask it to distill them, and that needs a token with an `admin` grant. So a client that should save its own sessions needs an `admin` grant, and `{ scope = "*", perm = "admin" }` is the simple choice when your agents should read and write everything.
+### Pushing sessions
+
+`brain collect` and `brain save` push sessions to the server and ask it to distill them. The token needs an `admin` grant on something, and `write` on the scope and project of the session. The same holds for a stored session that a push replaces, grows, ignores or asks to distill. `{ scope = "*", perm = "admin" }` is the simple choice for a collector, since one machine holds sessions of many projects.
+
+The scope and the project come from the frontmatter of the session, read as the index reads it. A session that names no project needs a grant with no `project` or with `project = "*"`. `brain collect` sends no text for a session in a temporary folder, only its id to skip, and any client that may push can send that. A folder that is no repository gives its name as the project.
+
+A grant like `{ scope = "project", project = "shop", perm = "admin" }` pushes the sessions of `shop` and no others. brain writes the learnings of a pushed session with the grants of the client that pushed it, so facts about you, which go to `personal`, are left out for a client with no `write` on `personal`. When several clients push one session, only what all of them may write is written. The server keeps that in memory. A session it stored before its last start gets only the notes of the session's own project, whoever pushes it next. A refused push of a queued session moves to `spool/rejected/` on the client, where the file stays.
 
 A request outside a client's grants gets `403`, and the server logs it on one line with the client and the method and route, or the MCP tool: `auth: 403 client=agents POST /api/sessions`, `auth: 403 client=agents mcp remember`. The line never holds the token, the query, the body or a tool argument. A valid token whose client has no grant at all, such as one `acl.toml` does not list, gets `401` on the API and MCP.
 

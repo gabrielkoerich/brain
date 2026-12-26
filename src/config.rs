@@ -789,6 +789,22 @@ impl Scope {
             _ => None,
         }
     }
+
+    /// The one fewer clients may read. `personal` and `finance` are separate grants and neither
+    /// holds the other, so each of them stays
+    #[must_use]
+    pub fn narrower(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Personal | Self::Finance, _) | (Self::Project, Self::Global) => self,
+            _ => other,
+        }
+    }
+
+    /// A known name in any case, also behind the key that `frontmatter` keeps on one it had to find
+    pub fn parse_loose(named: &str) -> Option<Self> {
+        let named = named.trim().to_lowercase();
+        Self::parse_name(named.strip_prefix("scope:").unwrap_or(&named).trim())
+    }
 }
 
 impl Extract {
@@ -916,6 +932,11 @@ impl Source {
             }
         }
         self.scope
+    }
+
+    /// The docs of a repository, where `scope: api` is a word of that repository and no typing mistake
+    pub fn is_repo(&self) -> bool {
+        self.read_only && !self.ui_writable && self.project.is_some()
     }
 
     pub fn rel(&self, path: impl AsRef<Path>) -> String {

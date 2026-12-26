@@ -118,6 +118,7 @@ impl Distiller for Stub {
         }
         Ok(Learnings {
             gotchas: vec!["The stub gotcha about deploys".into()],
+            facts: vec!["The owner likes ibexes".into()],
             open_threads: vec!["Is the README current?".into()],
             goal: "Ship the background save".into(),
             state: "The queue works".into(),
@@ -307,6 +308,8 @@ fn a_pushed_session_becomes_learnings_and_a_handoff_once() {
     });
     assert_eq!(tree.queued(), json!(0));
     assert_eq!(tree.calls(), 1);
+    // The session is new since the start, so its notes take every grant of the client
+    assert!(tree.vault.join("personal").exists());
 
     // The same content again, by push or by `brain save`, queues nothing
     assert_eq!(tree.push("h1", "first")["written"], json!(false));
@@ -333,6 +336,37 @@ fn a_pushed_session_becomes_learnings_and_a_handoff_once() {
     let text = read(&handoff);
     assert!(text.contains("the agent's own words"), "{text}");
     assert!(!text.contains("Ship the background save"), "{text}");
+}
+
+#[test]
+fn text_whose_pusher_a_restart_forgot_is_distilled_for_its_project_alone() {
+    let tree = tree();
+    // A push that landed before the server started. Its client said that it changed nothing
+    let raw = tree.index.with_file_name("raw/claude/2020-01/sess-1.md");
+    fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    fs::write(raw, "---\ntype: session\n---\n\n## user\n\nleft over\n").unwrap();
+    let index = rusqlite::Connection::open(&tree.index).unwrap();
+    for source in ["sessions", DISTILLED] {
+        index
+            .execute(
+                "INSERT INTO checkpoints (source, external_id, hash, mtime) VALUES (?1, 'claude:sess-1', 'h0', 1)",
+                [source],
+            )
+            .unwrap();
+    }
+    let covered = |hash: &str| {
+        tree.push(hash, hash);
+        eventually("the push was never distilled", || {
+            tree.distilled_hash().as_deref() == Some(hash)
+        });
+    };
+    covered("h1");
+    let gotchas = "projects/alpha/learnings/gotchas/entries.md";
+    assert!(tree.vault.join(gotchas).exists());
+    assert!(!tree.vault.join("personal").exists());
+    // The server never learns who pushed the start of it
+    covered("h2");
+    assert!(!tree.vault.join("personal").exists());
 }
 
 #[test]

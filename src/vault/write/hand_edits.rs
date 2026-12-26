@@ -13,14 +13,17 @@ use super::tests::{Tree, VECTOR_MODEL, edit_req, remember_req, statuses};
 use super::{
     AppendEntries, Approve, Conflict, Edit, Forget, Handoff, HandoffBy, HandoffJob, MemoryFile,
     WriteDeny, Written, append_entries, approve, caught_up, distilled_handoff, edit, finish,
-    forget, handoff, memory, nothing_written, remember, sha256_hex, summary_handoff,
+    forget, handoff, memory, nothing_written, remember, rewrite, sha256_hex, summary_handoff,
 };
 use crate::clock::today;
+use crate::config::Scope;
 use crate::store::acl::{Access, Acl, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer};
+use crate::store::index::index_paths;
 use crate::store::index::tests::prepared;
 use crate::store::sqlite::open_reader;
 use crate::text::entries::Candidate;
+use crate::text::frontmatter::upsert_fields;
 use crate::text::redact::github_token;
 use crate::upkeep::ingest::{Missing, ingest, reindex};
 use crate::upkeep::{consolidate, decay};
@@ -144,8 +147,7 @@ impl Tree {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     dirs.push(path);
-                } else if fs::read_to_string(path)
-                    .unwrap()
+                } else if String::from_utf8_lossy(&fs::read(path).unwrap())
                     .contains("conflict_target")
                 {
                     found += 1;
@@ -740,6 +742,34 @@ fn memory_req(text: &str, rev: Option<i64>, key: &str) -> MemoryFile {
 }
 
 #[test]
+fn a_memory_file_makes_an_always_rule_only_for_an_admin() {
+    let admin = access("{ scope = \"project\", project = \"shop\", perm = \"admin\" }");
+    for front in [
+        "---\nalways: true\n---\n\n",
+        "---\nalways: \"yes\" # mine\n---\n\n",
+        "---\nalways: true\ntags: [\n\n",
+    ] {
+        let text = format!("{front}a fact\n");
+        for (access, rule) in [(&agent_of_shop(), 0), (&admin, 1)] {
+            let mut tree = Tree::new();
+            let save =
+                |tree: &Tree, key: &str| memory(&tree.writer, access, memory_req(&text, None, key));
+            let landed = save(&tree, "m1").unwrap();
+            assert_eq!(statuses(&tree.config, "fact")[0].2, rule, "{front}");
+            assert!(tree.text(&landed.path).contains("a fact"));
+            tree.reindex();
+            assert_eq!(statuses(&tree.config, "fact")[0].2, rule, "{front}");
+            assert_eq!(save(&tree, "m2").unwrap().status, "unchanged", "{front}");
+        }
+    }
+    // A key that cannot be turned off is refused
+    let tree = Tree::new();
+    let req = memory_req("---\n\"always\": true\n---\n\na fact\n", None, "m1");
+    let err = memory(&tree.writer, &agent_of_shop(), req).unwrap_err();
+    assert!(err.is::<WriteDeny>(), "{err:#}");
+}
+
+#[test]
 fn a_changed_memory_file_waits_in_the_inbox_beside_an_unindexed_hand_edit() {
     for known in [true, false] {
         let tree = Tree::new();
@@ -960,9 +990,8 @@ fn a_memory_file_with_the_rev_a_reindex_gave_back_never_replaces_a_hand_edit() {
 #[test]
 fn a_copy_of_a_handoff_that_names_no_scope_brain_knows_is_private() {
     for (from, to) in [
-        ("scope: project", "scope: personal\ntags: [open"),
-        ("scope: project", "scope: Personal"),
         ("scope: project\n", ""),
+        ("scope: project", "scope: Project"),
         ("---\nname: handoff", "--- \nname: handoff"),
         ("---\nname: handoff", "name: handoff"),
     ] {
@@ -973,7 +1002,7 @@ fn a_copy_of_a_handoff_that_names_no_scope_brain_knows_is_private() {
             if indexed {
                 tree.index();
             }
-            // The row holds the wider scope of the folder, and the project's agent still lands
+            // The row may hold the wider scope of the folder, and the project's agent still lands
             let req = handoff_req("second state\n", "h2");
             handoff(&tree.writer, &agent_of_shop(), req).unwrap();
             let [copy] = tree.inbox().try_into().unwrap();
@@ -1197,7 +1226,7 @@ fn a_note_the_owner_gave_to_another_project_or_scope_needs_a_grant_there() {
 fn a_parked_memory_file_keeps_its_own_scope() {
     let tree = Tree::new();
     let first = land(&tree, "a fact\n", None, "m1").unwrap();
-    tree.replace(&first.path, "scope: project", "scope: Personal");
+    tree.replace(&first.path, "scope: project", "scope: global");
     tree.index();
     assert_eq!(tree.rows(&first.path)[0].2, "global");
     let parked = land(&tree, "a newer fact\n", None, "m2").unwrap();
@@ -1652,5 +1681,551 @@ fn remember_never_takes_a_path_the_other_database_holds() {
     );
     for path in &paths {
         assert_eq!(tree.rows(path).len(), 1, "{path}");
+    }
+}
+
+const LIST: &str = "vault/inbox/proposed-always.md";
+
+fn propose_as(tree: &Tree, access: &Access, name: &str) -> Written {
+    let mut req = remember_req(name, &format!("the {name} rule\n"), name);
+    req.propose_always = true;
+    remember(&tree.writer, access, req).unwrap()
+}
+
+fn approve_as(tree: &Tree, access: &Access, id: &str) {
+    let req = Approve {
+        id: id.into(),
+        agent: "claude".into(),
+        session: "sess-1".into(),
+        idempotency_key: String::new(),
+    };
+    approve(&tree.writer, access, req).unwrap();
+}
+
+fn admin_of_shop() -> Access {
+    Acl::parse(
+        "[client.a]\ngrants = [{ scope = \"project\", project = \"shop\", perm = \"admin\" }]\n",
+    )
+    .unwrap()
+    .access_for("a")
+}
+
+#[test]
+fn the_proposal_list_keeps_the_owners_text_and_loses_only_the_line_of_an_approved_note() {
+    for indexed in [true, false] {
+        let mut tree = Tree::new();
+        let one = propose_as(&tree, &agent_of_shop(), "one");
+        assert_eq!(tree.rows(LIST)[0].2, "global");
+        let two = propose_as(&tree, &agent_of_shop(), "two");
+        tree.replace(
+            LIST,
+            &format!("- {} two\n", two.id),
+            &format!(
+                "- {} two, ask about kiwiword first\n\nThe owner's plumword\n\n- not a proposal\n",
+                two.id
+            ),
+        );
+        tree.replace(LIST, "title: \"Proposed always-rules\"", "title: Mine");
+        if indexed {
+            tree.index();
+        }
+        let three = propose_as(&tree, &agent_of_shop(), "three");
+        for id in [&one.id, &three.id] {
+            approve_as(&tree, &admin_of_shop(), id);
+        }
+        approve_as(&tree, &admin_of_shop(), &two.id);
+        let text = tree.text(LIST);
+        for kept in [
+            "two, ask about kiwiword first",
+            "The owner's plumword",
+            "- not a proposal",
+            "title: Mine",
+            "scope: global",
+        ] {
+            assert!(text.contains(kept), "{kept}: {text}");
+        }
+        for gone in [format!("- {} one", one.id), format!("- {} three", three.id)] {
+            assert!(!text.contains(&gone), "{gone}: {text}");
+        }
+        tree.assert_indexed(LIST);
+        assert!(tree.finds("plumword"));
+        tree.reindex();
+        tree.assert_indexed(LIST);
+        assert_eq!(tree.copies(), 0);
+    }
+}
+
+#[test]
+fn a_secret_in_the_proposal_list_is_redacted_before_it_is_stored_or_indexed() {
+    let tree = Tree::new();
+    let one = propose_as(&tree, &agent_of_shop(), "one");
+    let secret = github_token();
+    for approved in [false, true] {
+        tree.replace(
+            LIST,
+            "Proposed always-rules.",
+            &format!("Proposed always-rules.\n- use {secret}"),
+        );
+        if approved {
+            approve_as(&tree, &admin_of_shop(), &one.id);
+        } else {
+            propose_as(&tree, &agent_of_shop(), "two");
+        }
+        assert!(!tree.text(LIST).contains(&secret), "{approved}");
+        assert!(!tree.finds(&secret), "{approved}");
+        tree.assert_indexed(LIST);
+        tree.replace(LIST, "- use ", "- used ");
+    }
+}
+
+#[test]
+fn a_proposal_never_changes_the_place_the_owner_gave_the_list() {
+    for (front, scope, agent_may) in [
+        ("scope: personal\n", "personal", false),
+        ("scope: project\nproject: tenor\n", "project", false),
+        ("scope: project\nproject: shop\n", "project", true),
+        ("scope: global\nproject: tenor\n", "global", false),
+        ("scope: global\nalways: true\n", "global", false),
+        ("", "global", true),
+    ] {
+        for indexed in [true, false] {
+            let tree = Tree::new();
+            let first = propose_as(&tree, &admin_of_shop(), "first");
+            let moved = format!(
+                "---\n{front}status: active\n---\n\n- {} first\n\nplumword\n",
+                first.id
+            );
+            tree.put(LIST, &moved);
+            if indexed {
+                tree.index();
+            }
+            let rows = tree.rows(LIST);
+
+            let note = propose_as(&tree, &admin_of_shop(), "agents");
+            assert_eq!(tree.text(LIST).contains(&note.id), agent_may, "{front}");
+            approve_as(&tree, &admin_of_shop(), &first.id);
+            assert_eq!(tree.text(LIST).contains(&first.id), !agent_may, "{front}");
+            if !agent_may {
+                assert_eq!(tree.text(LIST), moved);
+                assert_eq!(tree.rows(LIST), rows, "the caller made an index write");
+                let kept = tree
+                    .inbox()
+                    .into_iter()
+                    .find(|text| text.contains(&note.id))
+                    .unwrap();
+                assert!(kept.contains("scope: personal\n"), "{kept}");
+            }
+
+            let owners = propose_as(&tree, &Access::all(), "owners");
+            let text = tree.text(LIST);
+            assert!(
+                text.contains(&owners.id) && text.contains("plumword"),
+                "{text}"
+            );
+            assert!(text.contains(front), "{text}");
+            tree.assert_indexed(LIST);
+            assert_eq!(tree.rows(LIST)[0].2, scope);
+        }
+    }
+}
+
+#[test]
+fn a_proposal_list_whose_place_cannot_be_read_is_left_as_it_is() {
+    for text in [
+        &b"---\nscope: personal\n\nplumword\n"[..],
+        b"---\nscope: personal\ntitle: [\n---\n\nplumword\n",
+        b"---\nscope: Privat\n---\n\nplumword\n",
+        b"---\nscope: [personal]\n---\n\nplumword\n",
+        b"---\nscope: personal\n---\n\n\xff\n",
+    ] {
+        let tree = Tree::new();
+        let first = propose_as(&tree, &Access::all(), "first");
+        tree.put(LIST, text);
+        let note = propose_as(&tree, &Access::all(), "second");
+        approve_as(&tree, &Access::all(), &first.id);
+        assert_eq!(fs::read(tree.file(LIST)).unwrap(), text);
+        assert!(!tree.finds("plumword"));
+        assert_eq!(tree.copies(), 1, "{}", note.id);
+    }
+}
+
+#[test]
+fn the_proposal_list_never_names_a_private_note() {
+    let tree = Tree::new();
+    let mut req = remember_req("plumword", "a private rule\n", "p1");
+    req.propose_always = true;
+    req.scope = "personal".into();
+    req.project = None;
+    let note = remember(&tree.writer, &Access::all(), req).unwrap();
+    let text = tree.text(LIST);
+    assert!(text.contains(&format!("- {}\n", note.id)), "{text}");
+    assert!(!text.contains("plumword"), "{text}");
+    tree.assert_indexed(LIST);
+    approve_as(&tree, &Access::all(), &note.id);
+    assert!(!tree.text(LIST).contains(&note.id));
+    tree.assert_indexed(LIST);
+}
+
+/// A scope in a `global` folder, a private folder and a repository
+type Places = [&'static str; 3];
+
+/// The scope each folder gives a note that names none
+const FOLDERS: Places = ["global", "personal", "project"];
+
+/// The scope on main before brain read a wrong scope at all, as a run of that release gave it, the
+/// scope now, and the tops of the files that get them
+const FORMS: &[(Places, Places, &[&str])] = &[
+    (
+        FOLDERS,
+        ["personal", "personal", "personal"],
+        &[
+            "---\nscope: Personal\n---\n",
+            "---\nscope: personal\ntags: [open\n---\n",
+            "---\nname: x\n scope: personal\n---\n",
+            "---\nname: x\nscope personal\n---\n",
+            "---\nscope: personal\n----\n",
+            "--- \nscope: personal\n---\n",
+            "\n---\nscope: personal\n---\n",
+            "tags:\n- one\nscope: personal\n---\n",
+            "---\nscope: personal\nscope: global\n---\n",
+            "---\n\"scope\": personal\ntags: [\n---\n",
+            "---\nscope: personal\nscope: finance\n---\n",
+        ],
+    ),
+    (
+        FOLDERS,
+        ["finance", "personal", "project"],
+        &[
+            "---\nScope: finance\n---\n",
+            "---\nscope: [personal, finance]\n---\n",
+            "---\nscope: global\n  finance\n---\n",
+            "---\nscope: # mine\n  finance\n\n",
+            "---\nscope finance # mine\ntags: [\n---\n",
+            "---\nscope: global\nscope: finance\n---\n",
+            "---\ntitle: [\nscope: global\n  finance\n---\n",
+            "---\ntitle: [\nscope:\n  finance\n---\n",
+            "---\ntitle: [\nscope: \" \"\n  finance\n---\n",
+            "---\nscope: [personal,\n  finance]\ntitle: [\n---\n",
+            "---\nscope: \"personal\n  finance\"\ntitle: [\n---\n",
+        ],
+    ),
+    (
+        FOLDERS,
+        ["project", "personal", "project"],
+        &["---\nscope: PROJECT\nproject: shop\n---\n"],
+    ),
+    (
+        FOLDERS,
+        FOLDERS,
+        &[
+            "---\nscope: Global\n---\n",
+            "---\ntitle: [\nscope: global\n---\n",
+            "",
+            "---\nscope:\n---\n",
+            "---\nscope: \"\"\n---\n",
+            "---\ntitle: [\n---\n",
+            "---\n\nThe scope of this plan is personal\n\n",
+            "Scope: this plan\n\nmore\n\n---\n",
+        ],
+    ),
+    (
+        FOLDERS,
+        ["personal", "personal", "project"],
+        &[
+            "---\nscope: Privat\n---\n",
+            "---\nscope: \"-\"\n---\n",
+            "---\nscope: not global\n---\n",
+            "---\nscope: [personal]\n---\n",
+            "---\nscope: [global, project]\n---\n",
+            "---\nscope: global\n  personal\n---\n",
+            "---\nscope: personal # mine\n\n",
+            "---\nscope personal # mine\ntags: [\n---\n",
+            "---\nscope - personal\ntags: [\n---\n",
+            "---\ntags: [\nscope\n  personal\n---\n",
+            "---\ntitle: [\nscope: global\n  personal\n---\n",
+            "---\ntitle: [\nscope: global\npersonal\n---\n",
+            "---\ntitle: [\nscope:\n  personal\n---\n",
+            "---\nscope:\n- personal\ntitle: [\n---\n",
+            "---\ntitle: [\nscope: -\n  personal\n---\n",
+            "---\nscope: >\n  personal\n\n",
+            "---\ntitle: [\nscope: \"personal\"\n---\n",
+            "---\ntitle: [\nscope: Privat\n---\n",
+            "---\n{scope: personal, tags: [}\n---\n",
+            "---\ntitle: [\nscope:\n---\n",
+            "---\nscope: personal\n- scope\ntags: [\n---\n",
+            "---\nscope:\n- api\n- web\ntitle: [\n---\n",
+            "---\nscope: [api,\n  web]\ntitle: [\n---\n",
+            "---\nscope: api\n---\n",
+        ],
+    ),
+    (
+        FOLDERS,
+        ["finance", "personal", "finance"],
+        &[
+            "---\ntags: [open\nscope: finance\n---\n",
+            "---\n'scope': finance\ntags: [\n---\n",
+            "---\nscope: finance\ntags: [\n- scope\n---\n",
+        ],
+    ),
+    (
+        ["global", "global", "global"],
+        ["global", "global", "global"],
+        &["---\nscope: global\n---\n"],
+    ),
+    (
+        ["project", "project", "project"],
+        ["project", "project", "project"],
+        &["---\nscope: project\n---\n"],
+    ),
+    (
+        ["personal", "personal", "personal"],
+        ["personal", "personal", "personal"],
+        &[
+            "---\nscope: personal\n---\n",
+            "---\n\"scope\": \"personal\"\n---\n",
+        ],
+    ),
+    (
+        ["finance", "finance", "finance"],
+        ["finance", "finance", "finance"],
+        &[
+            "---\nscope: finance\n---\n",
+            "---\nscope:\n  finance\n---\n",
+        ],
+    ),
+];
+
+/// Whether every reader of `now` could read `before`. `personal` and `finance` are separate grants
+fn no_wider(before: &str, now: &str) -> bool {
+    now == before || before == "global" || (before == "project" && now != "global")
+}
+
+#[test]
+fn no_form_of_a_scope_is_read_more_widely_than_before_brain_read_it() {
+    let mut tree = Tree::new();
+    let repo = tree.config.vault.with_file_name("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let mut source = tree.config.source("notes").unwrap().clone();
+    source.name = "repo".into();
+    source.path = repo;
+    source.scope = Scope::Project;
+    source.project = Some("shop".into());
+    tree.config.sources.push(source);
+    let folders = ["vault/notes", "notes", "repo"];
+    let forms: Vec<(&str, Places, Places)> = FORMS
+        .iter()
+        .flat_map(|(before, now, fronts)| fronts.iter().map(|front| (*front, *before, *now)))
+        .collect();
+    for (at, (front, ..)) in forms.iter().enumerate() {
+        for folder in folders {
+            tree.put(&format!("{folder}/n{at}.md"), format!("{front}\nword\n"));
+        }
+    }
+    for reindex in [false, true] {
+        if reindex {
+            tree.reindex();
+        } else {
+            tree.index();
+        }
+        for (at, (front, before, now)) in forms.iter().enumerate() {
+            for (place, folder) in folders.iter().enumerate() {
+                let rows = tree.rows(&format!("{folder}/n{at}.md"));
+                assert_eq!(rows.len(), 1, "{folder} {front}");
+                assert_eq!(rows[0].2, now[place], "{folder} {front}");
+                assert!(no_wider(before[place], &rows[0].2), "{folder} {front}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_word_of_a_repository_is_no_scope_and_a_private_one_still_narrows() {
+    let mut tree = Tree::new();
+    let repo = tree.config.vault.with_file_name("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let mut source = tree.config.source("notes").unwrap().clone();
+    source.name = "repo".into();
+    source.path = repo.clone();
+    source.scope = Scope::Project;
+    source.project = Some("shop".into());
+    tree.config.sources.push(source);
+    for (word, scope) in [
+        ("api", "project"),
+        ("Personal", "personal"),
+        ("Global", "project"),
+    ] {
+        fs::write(
+            repo.join("a.md"),
+            format!("---\nscope: {word}\n---\n\nword\n"),
+        )
+        .unwrap();
+        tree.index();
+        assert_eq!(tree.rows("repo/a.md")[0].2, scope, "{word}");
+    }
+    // A list of packages in broken YAML looks like a scope on the next lines, so it keeps the folder's
+    for (front, scope) in [
+        ("scope:\n- api\n- web\ntitle: [", "project"),
+        ("scope:\n  finance\ntitle: [", "project"),
+        ("scope: [api,\n  web]\ntitle: [", "project"),
+        ("scope: personal\ntitle: [", "personal"),
+    ] {
+        fs::write(repo.join("a.md"), format!("---\n{front}\n---\n\nword\n")).unwrap();
+        tree.index();
+        assert_eq!(tree.rows("repo/a.md")[0].2, scope, "{front}");
+    }
+    // In a source the UI edits, or one that is no repository, a word is the owner's mistake
+    for ui_writable in [true, false] {
+        let source = tree.config.sources.last_mut().unwrap();
+        source.ui_writable = ui_writable;
+        source.project = ui_writable.then(|| "shop".into());
+        fs::write(repo.join("a.md"), "---\nscope: api\n---\n\nword\n").unwrap();
+        tree.index();
+        assert_eq!(tree.rows("repo/a.md")[0].2, "personal", "{ui_writable}");
+        fs::write(repo.join("a.md"), "word\n").unwrap();
+        tree.index();
+    }
+    tree.config.sources.last_mut().unwrap().scope = Scope::Finance;
+    for front in [
+        "scope: Privat",
+        "scope: Personal",
+        "scope:\n  personal\ntitle: [",
+    ] {
+        fs::write(repo.join("a.md"), format!("---\n{front}\n---\n\nword\n")).unwrap();
+        tree.index();
+        assert_eq!(tree.rows("repo/a.md")[0].2, "finance", "{front}");
+    }
+}
+
+#[test]
+fn the_first_pass_after_an_upgrade_corrects_a_row_an_older_release_made() {
+    let tree = Tree::new();
+    let (note, rule) = ("vault/notes/a.md", "vault/notes/b.md");
+    tree.put(note, "---\nscope: Personal\n---\n\nprivate\n");
+    tree.put(rule, "---\nalways: true\ntags: [\n---\n\nA rule\n");
+    tree.index();
+    Connection::open(tree.config.personal_db())
+        .unwrap()
+        .execute("DELETE FROM docs WHERE path = ?1", [note])
+        .unwrap();
+    let hash = sha256_hex(tree.text(note).as_bytes());
+    tree.sql(&format!(
+        "INSERT INTO docs (path, hash, rev, title, type, scope, status, always)
+         VALUES ('{note}', '{hash}', 1, 'a', 'doc', 'global', 'active', 0);
+         UPDATE docs SET always = 0 WHERE path = '{rule}'"
+    ));
+    tree.index();
+    let rows = tree.rows(note);
+    assert_eq!((rows.len(), rows[0].2.as_str()), (1, "personal"));
+    assert_eq!(statuses(&tree.config, "b")[0].2, 1);
+    let prepared_before = prepared(&tree.config.vault);
+    tree.index();
+    assert_eq!(prepared(&tree.config.vault), prepared_before);
+}
+
+#[test]
+fn a_crash_between_the_two_databases_leaves_no_row_a_wider_client_reads() {
+    let note = "vault/notes/a.md";
+    let leave_both = |tree: &Tree| {
+        let hash = sha256_hex(tree.text(note).as_bytes());
+        tree.sql(&format!(
+            "INSERT INTO docs (path, hash, rev, title, type, scope, status, always)
+             VALUES ('{note}', '{hash}', 1, 'a', 'doc', 'global', 'active', 0)"
+        ));
+        assert_eq!(tree.rows(note).len(), 2);
+    };
+    let tree = Tree::new();
+    tree.put(note, "---\nscope: personal\n---\n\nprivate\n");
+    tree.index();
+    leave_both(&tree);
+    tree.index();
+    let rows = tree.rows(note);
+    assert_eq!((rows.len(), rows[0].2.as_str()), (1, "personal"));
+
+    // The same when a write indexes the file
+    leave_both(&tree);
+    let source = tree.config.source("vault").unwrap();
+    let index = Connection::open(tree.config.index_db()).unwrap();
+    let personal = Connection::open(tree.config.personal_db()).unwrap();
+    index_paths(&index, &personal, &tree.config, source, &[tree.file(note)]).unwrap();
+    let rows = tree.rows(note);
+    assert_eq!((rows.len(), rows[0].2.as_str()), (1, "personal"));
+}
+
+#[test]
+fn a_write_meets_the_scope_and_the_rule_a_broken_note_hides() {
+    for indexed in [true, false] {
+        for (from, to) in [
+            ("scope: project", "scope: Personal"),
+            ("scope: project", "scope: personal\ntags: [open"),
+            (
+                "scope: project\nproject: shop",
+                "scope: Project\nproject: tenor",
+            ),
+        ] {
+            let tree = Tree::new();
+            tree.hand_off("first state\n", "h1").unwrap();
+            let moved = tree.replace(HANDOFF, from, to);
+            if indexed {
+                tree.index();
+            }
+            let req = handoff_req("second state\n", "h2");
+            let err = handoff(&tree.writer, &agent_of_shop(), req).unwrap_err();
+            assert!(err.is::<AclDeny>(), "{err:#}");
+            assert_eq!(tree.text(HANDOFF), moved);
+        }
+
+        let tree = Tree::new();
+        let note = tree.note("rule");
+        let broken = "status: active\nalways: true\ntags: [open";
+        let text = tree.replace(&note.path, "status: active", broken);
+        if indexed {
+            tree.index();
+        }
+        let rev = note.rev + 1;
+        let req = edit_req(&note.id, rev, "Note", "the agent's text", "e1");
+        let err = edit(&tree.writer, &agent_of_shop(), req).unwrap_err();
+        assert!(err.is::<WriteDeny>(), "{err:#}");
+        let err = forget(
+            &tree.writer,
+            &agent_of_shop(),
+            forget_req(&note.id, rev, "f1"),
+        );
+        assert!(err.unwrap_err().is::<WriteDeny>());
+        assert_eq!(tree.text(&note.path), text);
+    }
+}
+
+#[test]
+fn a_new_block_above_a_broken_one_keeps_its_scope_and_its_rule() {
+    let tree = Tree::new();
+    let path = "vault/notes/a.md";
+    for (front, scope) in [
+        ("---\nscope: personal\nalways: true\n\n", "personal"),
+        ("---\nscope: project\nalways: true\n\n", "project"),
+        ("--- \nscope: Privat\nalways: true\n---\n\n", "personal"),
+    ] {
+        let old = format!("{front}word\n");
+        for new in [
+            rewrite(&old, &[("status", "stale".into())], None),
+            rewrite(&old, &[("status", "stale".into())], Some("a new body\n")),
+            upsert_fields(&old, &[("status", "stale")]),
+        ] {
+            tree.put(path, &new);
+            tree.index();
+            assert_eq!(tree.rows(path)[0].2, scope, "{new}");
+            let always = if scope == "personal" {
+                &tree.config.personal_db()
+            } else {
+                &tree.config.index_db()
+            };
+            let always: bool = open_reader(always)
+                .unwrap()
+                .query_row("SELECT always FROM docs WHERE path = ?1", [path], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(always, "{new}");
+        }
+        assert!(!upsert_fields(&old, &[("scope", "global")]).contains("scope: \""));
     }
 }

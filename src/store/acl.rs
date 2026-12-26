@@ -51,7 +51,7 @@ impl Perm {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Grant {
     all_scopes: bool,
     scopes: Vec<String>,
@@ -73,6 +73,33 @@ impl Grant {
         self.project.as_deref().is_none_or(|item| item == project)
     }
 
+    fn meet(&self, other: &Self) -> Option<Self> {
+        let project = match (&self.project, &other.project) {
+            (Some(one), Some(two)) if one != two => return None,
+            (one, two) => one.clone().or_else(|| two.clone()),
+        };
+        let scopes: Vec<String> = if self.all_scopes {
+            other.scopes.clone()
+        } else {
+            self.scopes
+                .iter()
+                .filter(|scope| other.covers_scope(scope))
+                .cloned()
+                .collect()
+        };
+        let all_scopes = self.all_scopes && other.all_scopes;
+        (all_scopes || !scopes.is_empty()).then(|| Self {
+            all_scopes,
+            scopes,
+            project,
+            perm: if self.perm.allows(other.perm) {
+                other.perm
+            } else {
+                self.perm
+            },
+        })
+    }
+
     fn opens_index(&self) -> bool {
         self.all_scopes
             || self
@@ -90,7 +117,7 @@ impl Grant {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Access {
     unrestricted: bool,
     grants: Vec<Grant>,
@@ -102,6 +129,45 @@ impl Access {
         Self {
             unrestricted: true,
             grants: Vec::new(),
+        }
+    }
+
+    /// Write on the notes of one project, the least a caller that may push its sessions has
+    pub fn project(project: &str) -> Self {
+        Self {
+            unrestricted: false,
+            grants: vec![Grant {
+                all_scopes: false,
+                scopes: vec!["project".into()],
+                project: Some(project.to_string()),
+                perm: Perm::Write,
+            }],
+        }
+    }
+
+    /// What both callers may do, for one write made from the input of two
+    #[must_use]
+    pub fn meet(&self, other: &Self) -> Self {
+        if self.unrestricted || self == other {
+            return other.clone();
+        }
+        if other.unrestricted {
+            return self.clone();
+        }
+
+        let mut grants = Vec::new();
+        for one in &self.grants {
+            for two in &other.grants {
+                if let Some(grant) = one.meet(two)
+                    && !grants.contains(&grant)
+                {
+                    grants.push(grant);
+                }
+            }
+        }
+        Self {
+            unrestricted: false,
+            grants,
         }
     }
 
@@ -570,6 +636,42 @@ grants = [{ scope = ["global", "project"], project = "*", perm = "write" }]
                     .collect();
                 in_memory.sort();
                 assert_eq!(by_sql, in_memory, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_meet_allows_exactly_what_both_callers_may_do() {
+        let mut all = vec![Access::all(), Access::project("shop")];
+        for grants in [
+            "",
+            r#"{ scope = "*", perm = "admin" }"#,
+            r#"{ scope = "*", project = "shop", perm = "write" }"#,
+            r#"{ scope = ["global", "personal"], perm = "admin" }, { scope = "project", perm = "read" }"#,
+            r#"{ scope = "project", project = "shop", perm = "admin" }, { scope = "project", project = "tenor", perm = "write" }"#,
+        ] {
+            let acl = parse(&format!("[client.c]\ngrants = [{grants}]\n")).unwrap();
+            all.push(acl.access_for("c"));
+        }
+        for one in &all {
+            for two in &all {
+                let both = one.meet(two);
+                for scope in ["global", "project", "personal", "finance"] {
+                    for project in [None, Some("shop"), Some("tenor")] {
+                        for allows in [
+                            Access::allows_row,
+                            Access::allows_write,
+                            Access::allows_admin,
+                        ] {
+                            assert_eq!(
+                                allows(&both, scope, project),
+                                allows(one, scope, project) && allows(two, scope, project),
+                                "{one:?} {two:?} {scope} {project:?}"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(both.meet(two), both.meet(two).meet(two), "it grew");
             }
         }
     }

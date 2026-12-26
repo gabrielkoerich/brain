@@ -10,15 +10,17 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{format_day, parse_day};
-use crate::config::Config;
+use crate::config::{Config, SESSIONS, Source};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
+use crate::store::index::wrong_scope;
 use crate::store::sqlite::Db;
 use crate::text::chunk::count_tokens;
 use crate::text::entries::similarity;
 use crate::text::marks::REVIEW_TYPE;
 use crate::text::props::Schema;
 use crate::text::{meta, props};
-use crate::upkeep::report::{deserialize_path, serialize_path};
+use crate::upkeep::ingest::walk_files;
+use crate::upkeep::report::{deserialize_path, is_private, serialize_path};
 use crate::vault::write::{Planned, body_of, file_of, write_files};
 
 /// Global always-rules stay under this many tokens
@@ -43,6 +45,8 @@ pub enum Kind {
     Orphan,
     /// A tagged note without a key its tag's schema requires
     Schema,
+    /// Frontmatter that names a scope brain does not take as it is
+    Scope,
 }
 
 impl Kind {
@@ -53,6 +57,7 @@ impl Kind {
             Self::Stale => "stale",
             Self::Orphan => "orphan",
             Self::Schema => "schema",
+            Self::Scope => "scope",
         }
     }
 }
@@ -92,6 +97,8 @@ pub struct Options {
 struct ReportJob {
     date: String,
     findings: Vec<Finding>,
+    /// The paths of the private notes, which the global report must not name
+    private: HashSet<String>,
 }
 
 struct Note {
@@ -104,6 +111,8 @@ struct Note {
     project: Option<String>,
     status: String,
     always: bool,
+    /// In the personal database, or private in its file when the index has not seen a change yet
+    private: bool,
     raw: String,
 }
 
@@ -129,11 +138,12 @@ pub fn run(writer: &Writer, config: &Config, options: Options) -> Result<Report>
 /// Reads on read-only connections, so the writer only writes the report
 fn run_job(writer: &Writer, config: &Config, options: Options) -> Result<Report> {
     let date = format_day(options.today);
-    let findings = find(&Readers::open(config)?.cx(config), options)?;
+    let (findings, private) = find(&Readers::open(config)?.cx(config), options)?;
     writer.check_open()?;
     let written = writer.apply(Box::new(ReportJob {
         date: date.clone(),
         findings: findings.clone(),
+        private,
     }))?;
     Ok(Report {
         date,
@@ -147,7 +157,7 @@ impl Apply for ReportJob {
         let result = cx
             .config
             .context("writer has no vault")
-            .and_then(|config| write_report(config, &self.date, &self.findings))
+            .and_then(|config| write_report(config, &self))
             .map(|path| Written {
                 id: "lint".into(),
                 path,
@@ -165,7 +175,8 @@ impl Apply for ReportJob {
     }
 }
 
-fn find(cx: &ApplyCx<'_>, options: Options) -> Result<Vec<Finding>> {
+/// The findings, and the paths of the private notes
+fn find(cx: &ApplyCx<'_>, options: Options) -> Result<(Vec<Finding>, HashSet<String>)> {
     let config = cx.config.context("writer has no vault")?;
     let mut notes = Vec::new();
     load_db(cx.index, Db::Index, config, &mut notes)?;
@@ -177,7 +188,46 @@ fn find(cx: &ApplyCx<'_>, options: Options) -> Result<Vec<Finding>> {
     stale(cx, &notes, options.today, &mut findings)?;
     orphans(cx, &notes, &mut findings)?;
     schemas(&notes, &mut findings);
-    Ok(findings)
+    for note in notes.iter().filter(|n| live(n)) {
+        if let Some((name, rel)) = note.path.split_once('/')
+            && let Some(source) = config.source(name)
+        {
+            findings.extend(scope_of(source, rel, &note.raw));
+        }
+    }
+    let private = notes
+        .into_iter()
+        .filter_map(|note| note.private.then_some(note.path))
+        .collect();
+    Ok((findings, private))
+}
+
+fn scope_of(source: &Source, rel: &str, raw: &str) -> Option<Finding> {
+    let detail = wrong_scope(source, &source.path.join(rel), raw)?;
+    Some(Finding {
+        kind: Kind::Scope,
+        path: format!("{}/{rel}", source.name),
+        detail,
+    })
+}
+
+/// The scope findings of every source, from the files alone. It opens no index and asks no server,
+/// so a new release can list them beside the one that still runs. What it cannot read goes to stderr
+pub fn scopes(config: &Config) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for source in config.sources.iter().filter(|s| s.name != SESSIONS) {
+        let files = walk_files(source, &config.vault).unwrap_or_else(|err| {
+            eprintln!("lint: source {} is not checked: {err:#}", source.name);
+            Vec::new()
+        });
+        for file in files {
+            match fs::read_to_string(&file) {
+                Ok(raw) => findings.extend(scope_of(source, &source.rel(&file), &raw)),
+                Err(err) => eprintln!("lint: {} is not checked: {err}", file.display()),
+            }
+        }
+    }
+    findings
 }
 
 fn load_db(conn: &Connection, db: Db, config: &Config, notes: &mut Vec<Note>) -> Result<()> {
@@ -206,6 +256,7 @@ fn load_db(conn: &Connection, db: Db, config: &Config, notes: &mut Vec<Note>) ->
         };
         let parsed = crate::parse(Path::new(&path), &raw);
         notes.push(Note {
+            private: is_private(config, db, &path, parsed.scope.as_deref()),
             db,
             id,
             path,
@@ -438,8 +489,19 @@ fn conn_of<'a>(cx: &'a ApplyCx<'_>, db: Db) -> &'a Connection {
     }
 }
 
-/// Returns the report's path, empty when there is nothing to report
-fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<String> {
+/// Whether a finding names a private note, as itself or as the other side of a contradiction
+fn names_private(finding: &Finding, private: &HashSet<String>) -> bool {
+    // A path can hold a backtick itself
+    let quoted = finding.detail.split_once('`').map(|(_, rest)| rest);
+    let other = quoted.and_then(|rest| Some(rest.rsplit_once('`')?.0));
+    private.contains(&finding.path)
+        || (finding.kind == Kind::Contradiction && other.is_some_and(|path| private.contains(path)))
+}
+
+/// Returns the report's path, empty when there is nothing to report. The report is a global note, so
+/// it only counts the findings about private ones, which the run itself answers to the owner
+fn write_report(config: &Config, job: &ReportJob) -> Result<String> {
+    let (date, findings) = (&job.date, &job.findings);
     let path = config.vault.join("inbox").join(format!("lint-{date}.md"));
     if findings.is_empty() {
         return Ok(String::new());
@@ -452,6 +514,7 @@ fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<Str
         Kind::Stale,
         Kind::Orphan,
         Kind::Schema,
+        Kind::Scope,
     ] {
         let group: Vec<&Finding> = findings.iter().filter(|f| f.kind == kind).collect();
         if group.is_empty() {
@@ -459,8 +522,24 @@ fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<Str
         }
 
         let _ = write!(body, "## {} ({})\n\n", kind.as_str(), group.len());
-        for finding in group {
+        // The report is global and these notes may be private, so it says only how many there are
+        if kind == Kind::Scope {
+            body.push_str("The owner lists them with `brain lint --scopes`.\n\n");
+            continue;
+        }
+
+        let (hidden, shown): (Vec<&Finding>, Vec<&Finding>) = group
+            .into_iter()
+            .partition(|finding| names_private(finding, &job.private));
+        for finding in shown {
             let _ = writeln!(body, "- `{}`: {}", finding.path, finding.detail);
+        }
+        if !hidden.is_empty() {
+            let _ = writeln!(
+                body,
+                "- {} about private notes, which `brain lint` prints for the owner",
+                hidden.len()
+            );
         }
         body.push('\n');
     }
@@ -550,6 +629,138 @@ mod tests {
         assert!(schema[0].path.ends_with("books/nameless.md"));
         assert_eq!(schema[0].detail, "#book requires author");
         assert!(!report.failed());
+    }
+
+    #[test]
+    fn the_report_counts_a_private_note_and_names_only_the_others() {
+        let (writer, config, vault, _dir) = tree();
+        let rule = |scope: &str, verb: &str, expires: &str| {
+            format!(
+                "---\nscope: {scope}\nexpires: {expires}\n---\n\n{verb} deploy the webapp on Fridays\n"
+            )
+        };
+        put(
+            &vault,
+            "notes/open-one.md",
+            &rule("global", "Always", "2026-01-01"),
+        );
+        put(
+            &vault,
+            "notes/open-two.md",
+            &rule("global", "Never", "2027-01-01"),
+        );
+        put(
+            &vault,
+            "personal/plum-one.md",
+            &rule("personal", "Always", "2026-01-01"),
+        );
+        put(
+            &vault,
+            "personal/plum-two.md",
+            &rule("personal", "Never", "2027-01-01"),
+        );
+        put(
+            &vault,
+            "personal/plum-money.md",
+            "---\nscope: finance\n---\n\nTaxes [[plum-gone]]\n",
+        );
+        put(
+            &vault,
+            "notes/zplum`late.md",
+            &rule("global", "Never", "2026-01-01"),
+        );
+        put(
+            &vault,
+            "personal/plum-back.md",
+            "---\nscope: personal\n---\n\nShort\n",
+        );
+        ingest(&config, &writer).unwrap();
+        // The owner opened this one and made the next one private, and the index has not seen it
+        put(
+            &vault,
+            "personal/plum-back.md",
+            "---\nscope: global\n---\n\nShort\n",
+        );
+        put(
+            &vault,
+            "notes/zplum`late.md",
+            &rule("personal", "Never", "2026-01-01"),
+        );
+
+        let report = run(&writer, &config, options()).unwrap();
+        // The owner's own answer still names every note
+        let named = |kind: Kind, path: &str| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == kind && f.path == path)
+        };
+        assert!(named(Kind::Contradiction, "vault/personal/plum-one.md"));
+        assert!(named(Kind::Contradiction, "vault/notes/open-one.md"));
+        assert!(named(Kind::Stale, "vault/personal/plum-money.md"));
+
+        let text = fs::read_to_string(report.path.unwrap()).unwrap();
+        assert!(!text.contains("plum"), "{text}");
+        assert!(text.contains("opposes `vault/notes/open-two.md`"), "{text}");
+        assert!(
+            text.contains("- `vault/notes/open-one.md`: expired on 2026-01-01"),
+            "{text}"
+        );
+        // open-one against the late note, and the pair of private notes
+        assert!(text.contains("## contradiction (3)"), "{text}");
+        assert_eq!(text.matches("- 2 about private notes").count(), 1, "{text}");
+        assert_eq!(text.matches("- 3 about private notes").count(), 1, "{text}");
+        assert_eq!(text.matches("- 5 about private notes").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_wrong_scope_is_listed_from_the_index_and_from_the_files_alone() {
+        let (writer, config, vault, _dir) = tree();
+        for (name, front) in [
+            ("typo", "scope: Privat"),
+            ("case", "scope: Global"),
+            ("broken", "scope: personal\ntags: ["),
+            ("rule", "always: true\ntags: ["),
+            ("fine", "scope: personal"),
+            ("none", "title: none"),
+        ] {
+            let text = format!("---\n{front}\n---\n\nplumword\n");
+            put(&vault, &format!("notes/{name}.md"), &text);
+        }
+        let wanted = [
+            ("broken", "the frontmatter is broken, so the note is personal and not global as its folder"),
+            ("case", "the scope is not spelled as brain takes it, so the note has the scope of its folder, global"),
+            ("rule", "the frontmatter is broken, and the note is still an always-rule"),
+            ("typo", "the scope is not spelled as brain takes it, so the note is personal and not global as its folder"),
+        ]
+        .map(|(name, detail)| Finding {
+            kind: Kind::Scope,
+            path: format!("vault/notes/{name}.md"),
+            detail: detail.into(),
+        });
+        // Before any pass, as beside an older release
+        assert_eq!(scopes(&config), wanted);
+        let mut unmounted = config.clone();
+        let mut away = config.sources[0].clone();
+        away.path = vault.join("away");
+        unmounted.sources.insert(0, away);
+        assert_eq!(scopes(&unmounted), wanted);
+
+        ingest(&config, &writer).unwrap();
+        let report = run(&writer, &config, options()).unwrap();
+        let mut found: Vec<Finding> = report.findings.clone();
+        found.retain(|f| f.kind == Kind::Scope);
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(found, wanted);
+        let text = fs::read_to_string(report.path.unwrap()).unwrap();
+        assert!(
+            text.contains("## scope (4)\n\nThe owner lists them"),
+            "{text}"
+        );
+        // The report is global, and it names no note for its scope nor quotes one
+        for hidden in ["Privat", "the scope is", "frontmatter is broken"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
     }
 
     #[test]

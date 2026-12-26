@@ -111,7 +111,6 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
     log_event(&tx, "edit", &serde_json::to_string(&written)?)?;
     commit_files(
         tx,
-        None,
         &[Planned {
             path: file,
             bytes: Some(bytes),
@@ -148,7 +147,7 @@ fn park(
     };
     store_key(&tx, parked.key, parked.kind, &written)?;
     log_event(&tx, "conflict", &serde_json::to_string(&written)?)?;
-    commit_files(tx, None, &[note])?;
+    commit_files(tx, &[note])?;
     Ok(ApplyOut {
         result: Ok(written),
         embeds: Vec::new(),
@@ -228,6 +227,10 @@ pub(crate) fn memory_note(encoded: &str, name: &str, repo: &str, text: &str) -> 
     }
 }
 
+fn is_rule(text: &str, note: &MemoryNote) -> bool {
+    parse(&note.rel, text).always == Some(true)
+}
+
 fn is_user(text: &str, file: &Path) -> bool {
     parse(file, text).doc_type.as_deref() == Some("user")
 }
@@ -265,7 +268,15 @@ fn land_memory(
     }
 
     let mut redacted = redact::redact(&note.text);
-    let marked = mark::stamp(&redacted.text, mark::MEMORY);
+    let mut marked = mark::stamp(&redacted.text, mark::MEMORY);
+    // Turned off for a caller that is no admin, so its save still lands
+    if !access.allows_admin(note.scope, Some(&req.project)) && is_rule(&marked, note) {
+        redacted.text = upsert_fields(&redacted.text, &[("always", "false")]);
+        marked = mark::stamp(&redacted.text, mark::MEMORY);
+        if is_rule(&marked, note) {
+            return Err(WriteDeny("always-rule").into());
+        }
+    }
     let file = file_of(config, path)?;
     let existing = load_by_path(&tx, path)?;
     gate(access, existing.as_ref(), &file)?;
@@ -424,7 +435,6 @@ pub(super) fn forget_in(cx: &ApplyCx<'_>, req: &Forget, access: &Access) -> Resu
     log_event(&tx, "forget", &serde_json::to_string(&written)?)?;
     commit_files(
         tx,
-        None,
         &[Planned {
             path: file,
             bytes: Some(bytes),
