@@ -144,8 +144,7 @@ impl Tree {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     dirs.push(path);
-                } else if fs::read_to_string(path)
-                    .unwrap()
+                } else if String::from_utf8_lossy(&fs::read(path).unwrap())
                     .contains("conflict_target")
                 {
                     found += 1;
@@ -1653,4 +1652,186 @@ fn remember_never_takes_a_path_the_other_database_holds() {
     for path in &paths {
         assert_eq!(tree.rows(path).len(), 1, "{path}");
     }
+}
+
+const LIST: &str = "vault/inbox/proposed-always.md";
+
+fn propose_as(tree: &Tree, access: &Access, name: &str) -> Written {
+    let mut req = remember_req(name, &format!("the {name} rule\n"), name);
+    req.propose_always = true;
+    remember(&tree.writer, access, req).unwrap()
+}
+
+fn approve_as(tree: &Tree, access: &Access, id: &str) {
+    let req = Approve {
+        id: id.into(),
+        agent: "claude".into(),
+        session: "sess-1".into(),
+        idempotency_key: String::new(),
+    };
+    approve(&tree.writer, access, req).unwrap();
+}
+
+fn admin_of_shop() -> Access {
+    Acl::parse(
+        "[client.a]\ngrants = [{ scope = \"project\", project = \"shop\", perm = \"admin\" }]\n",
+    )
+    .unwrap()
+    .access_for("a")
+}
+
+#[test]
+fn the_proposal_list_keeps_the_owners_text_and_loses_only_the_line_of_an_approved_note() {
+    for indexed in [true, false] {
+        let mut tree = Tree::new();
+        let one = propose_as(&tree, &agent_of_shop(), "one");
+        assert_eq!(tree.rows(LIST)[0].2, "global");
+        let two = propose_as(&tree, &agent_of_shop(), "two");
+        tree.replace(
+            LIST,
+            &format!("- {} two\n", two.id),
+            &format!(
+                "- {} two, ask about kiwiword first\n\nThe owner's plumword\n\n- not a proposal\n",
+                two.id
+            ),
+        );
+        tree.replace(LIST, "title: \"Proposed always-rules\"", "title: Mine");
+        if indexed {
+            tree.index();
+        }
+        let three = propose_as(&tree, &agent_of_shop(), "three");
+        for id in [&one.id, &three.id] {
+            approve_as(&tree, &admin_of_shop(), id);
+        }
+        approve_as(&tree, &admin_of_shop(), &two.id);
+        let text = tree.text(LIST);
+        for kept in [
+            "two, ask about kiwiword first",
+            "The owner's plumword",
+            "- not a proposal",
+            "title: Mine",
+            "scope: global",
+        ] {
+            assert!(text.contains(kept), "{kept}: {text}");
+        }
+        for gone in [format!("- {} one", one.id), format!("- {} three", three.id)] {
+            assert!(!text.contains(&gone), "{gone}: {text}");
+        }
+        tree.assert_indexed(LIST);
+        assert!(tree.finds("plumword"));
+        tree.reindex();
+        tree.assert_indexed(LIST);
+        assert_eq!(tree.copies(), 0);
+    }
+}
+
+#[test]
+fn a_secret_in_the_proposal_list_is_redacted_before_it_is_stored_or_indexed() {
+    let tree = Tree::new();
+    let one = propose_as(&tree, &agent_of_shop(), "one");
+    let secret = github_token();
+    for approved in [false, true] {
+        tree.replace(
+            LIST,
+            "Proposed always-rules.",
+            &format!("Proposed always-rules.\n- use {secret}"),
+        );
+        if approved {
+            approve_as(&tree, &admin_of_shop(), &one.id);
+        } else {
+            propose_as(&tree, &agent_of_shop(), "two");
+        }
+        assert!(!tree.text(LIST).contains(&secret), "{approved}");
+        assert!(!tree.finds(&secret), "{approved}");
+        tree.assert_indexed(LIST);
+        tree.replace(LIST, "- use ", "- used ");
+    }
+}
+
+#[test]
+fn a_proposal_never_changes_the_place_the_owner_gave_the_list() {
+    for (front, scope, agent_may) in [
+        ("scope: personal\n", "personal", false),
+        ("scope: project\nproject: tenor\n", "project", false),
+        ("scope: project\nproject: shop\n", "project", true),
+        ("scope: global\nproject: tenor\n", "global", false),
+        ("scope: global\nalways: true\n", "global", false),
+        ("", "global", true),
+    ] {
+        for indexed in [true, false] {
+            let tree = Tree::new();
+            let first = propose_as(&tree, &admin_of_shop(), "first");
+            let moved = format!(
+                "---\n{front}status: active\n---\n\n- {} first\n\nplumword\n",
+                first.id
+            );
+            tree.put(LIST, &moved);
+            if indexed {
+                tree.index();
+            }
+            let rows = tree.rows(LIST);
+
+            let note = propose_as(&tree, &admin_of_shop(), "agents");
+            assert_eq!(tree.text(LIST).contains(&note.id), agent_may, "{front}");
+            approve_as(&tree, &admin_of_shop(), &first.id);
+            assert_eq!(tree.text(LIST).contains(&first.id), !agent_may, "{front}");
+            if !agent_may {
+                assert_eq!(tree.text(LIST), moved);
+                assert_eq!(tree.rows(LIST), rows, "the caller made an index write");
+                let kept = tree
+                    .inbox()
+                    .into_iter()
+                    .find(|text| text.contains(&note.id))
+                    .unwrap();
+                assert!(kept.contains("scope: personal\n"), "{kept}");
+            }
+
+            let owners = propose_as(&tree, &Access::all(), "owners");
+            let text = tree.text(LIST);
+            assert!(
+                text.contains(&owners.id) && text.contains("plumword"),
+                "{text}"
+            );
+            assert!(text.contains(front), "{text}");
+            tree.assert_indexed(LIST);
+            assert_eq!(tree.rows(LIST)[0].2, scope);
+        }
+    }
+}
+
+#[test]
+fn a_proposal_list_whose_place_cannot_be_read_is_left_as_it_is() {
+    for text in [
+        &b"---\nscope: personal\n\nplumword\n"[..],
+        b"---\nscope: personal\ntitle: [\n---\n\nplumword\n",
+        b"---\nscope: Privat\n---\n\nplumword\n",
+        b"---\nscope: [personal]\n---\n\nplumword\n",
+        b"---\nscope: personal\n---\n\n\xff\n",
+    ] {
+        let tree = Tree::new();
+        let first = propose_as(&tree, &Access::all(), "first");
+        tree.put(LIST, text);
+        let note = propose_as(&tree, &Access::all(), "second");
+        approve_as(&tree, &Access::all(), &first.id);
+        assert_eq!(fs::read(tree.file(LIST)).unwrap(), text);
+        assert!(!tree.finds("plumword"));
+        assert_eq!(tree.copies(), 1, "{}", note.id);
+    }
+}
+
+#[test]
+fn the_proposal_list_never_names_a_private_note() {
+    let tree = Tree::new();
+    let mut req = remember_req("plumword", "a private rule\n", "p1");
+    req.propose_always = true;
+    req.scope = "personal".into();
+    req.project = None;
+    let note = remember(&tree.writer, &Access::all(), req).unwrap();
+    let text = tree.text(LIST);
+    assert!(text.contains(&format!("- {}\n", note.id)), "{text}");
+    assert!(!text.contains("plumword"), "{text}");
+    tree.assert_indexed(LIST);
+    approve_as(&tree, &Access::all(), &note.id);
+    assert!(!tree.text(LIST).contains(&note.id));
+    tree.assert_indexed(LIST);
 }
