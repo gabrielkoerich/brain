@@ -76,12 +76,15 @@ pub fn index_paths(
         };
         let prep = prepare(source, file, path.clone(), hash, &text, &existing);
         let rows = existing.get(&path).map(Vec::as_slice).unwrap_or_default();
-        if rows.iter().any(|row| {
-            row.db == prep.db
-                && row.hash == prep.doc.hash
-                && row.scope == prep.doc.scope
-                && row.always == prep.doc.always
-        }) {
+        // Two rows are what a crash between the commits of the two databases leaves
+        if rows.len() == 1
+            && rows.iter().all(|row| {
+                row.db == prep.db
+                    && row.hash == prep.doc.hash
+                    && row.scope == prep.doc.scope
+                    && row.always == prep.doc.always
+            })
+        {
             continue;
         }
 

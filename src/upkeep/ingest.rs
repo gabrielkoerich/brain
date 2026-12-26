@@ -764,8 +764,9 @@ fn grown(file: &Path, rows: Option<&Vec<Indexed>>) -> Option<Grew> {
     tail.check(&mut handle).ok().flatten()
 }
 
-/// True when a stored row has this hash, scope and always flag. Only the frontmatter is read for the scope, so
-/// an unchanged file skips redaction, chunking and the task scan
+/// True when the one stored row has this hash, scope and always flag. Only the frontmatter is read for
+/// the scope, so an unchanged file skips redaction, chunking and the task scan. A second row is what a
+/// crash between the commits of the two databases leaves, and it can be the wider one
 fn unchanged(
     source: &Source,
     file: &Path,
@@ -779,12 +780,13 @@ fn unchanged(
     let (fm, _) = frontmatter::split_and_parse(text);
     let scope = row_scope(source, file, fm.scope.as_deref());
     let always = row_always(source, fm.always);
-    rows.iter().any(|row| {
-        row.hash == hash
-            && row.db == db_for(scope)
-            && row.scope == scope.as_str()
-            && row.always == always
-    })
+    rows.len() == 1
+        && rows.iter().all(|row| {
+            row.hash == hash
+                && row.db == db_for(scope)
+                && row.scope == scope.as_str()
+                && row.always == always
+        })
 }
 
 pub(crate) fn walk_files(source: &Source, vault: &Path) -> Result<Vec<PathBuf>> {

@@ -19,6 +19,7 @@ use crate::clock::today;
 use crate::config::Scope;
 use crate::store::acl::{Access, Acl, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer};
+use crate::store::index::index_paths;
 use crate::store::index::tests::prepared;
 use crate::store::sqlite::open_reader;
 use crate::text::entries::Candidate;
@@ -2290,6 +2291,35 @@ fn the_first_pass_after_an_upgrade_corrects_a_row_an_older_release_made() {
     let prepared_before = prepared(&tree.config.vault);
     tree.index();
     assert_eq!(prepared(&tree.config.vault), prepared_before);
+}
+
+#[test]
+fn a_crash_between_the_two_databases_leaves_no_row_a_wider_client_reads() {
+    let note = "vault/notes/a.md";
+    let leave_both = |tree: &Tree| {
+        let hash = sha256_hex(tree.text(note).as_bytes());
+        tree.sql(&format!(
+            "INSERT INTO docs (path, hash, rev, title, type, scope, status, always)
+             VALUES ('{note}', '{hash}', 1, 'a', 'doc', 'global', 'active', 0)"
+        ));
+        assert_eq!(tree.rows(note).len(), 2);
+    };
+    let tree = Tree::new();
+    tree.put(note, "---\nscope: personal\n---\n\nprivate\n");
+    tree.index();
+    leave_both(&tree);
+    tree.index();
+    let rows = tree.rows(note);
+    assert_eq!((rows.len(), rows[0].2.as_str()), (1, "personal"));
+
+    // The same when a write indexes the file
+    leave_both(&tree);
+    let source = tree.config.source("vault").unwrap();
+    let index = Connection::open(tree.config.index_db()).unwrap();
+    let personal = Connection::open(tree.config.personal_db()).unwrap();
+    index_paths(&index, &personal, &tree.config, source, &[tree.file(note)]).unwrap();
+    let rows = tree.rows(note);
+    assert_eq!((rows.len(), rows[0].2.as_str()), (1, "personal"));
 }
 
 #[test]
