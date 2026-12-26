@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::Result;
+use rusqlite::Connection;
 use zip::ZipWriter;
 use zip::write::FileOptions;
 
@@ -1347,6 +1348,82 @@ fn an_upload_shows_its_caller_no_label_of_a_note_it_may_not_read() {
             "{name}: {text}"
         );
     }
+}
+
+#[test]
+fn a_report_name_belongs_to_brain_and_the_filing_report_is_not_indexed() {
+    let tree = Tree::new();
+    write_acl(&tree.acl, DROPPER);
+    let dropper = token::add(&tree.config, "dropper").unwrap();
+    let owner = token::add(&tree.config, "owner").unwrap();
+    let writer = Writer::open(&tree.config).unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let server = spawn(tree.config.clone(), writer.clone(), &tree.acl, local).unwrap();
+    let base = server.base();
+    let inbox = tree.config.vault.join("inbox");
+    for name in [
+        "proposed-always.md",
+        "labeled-2026-01-01.md",
+        "%254cabeled-2026-01-02.md",
+        "decay-2026-01-01.md",
+        "consolidate-2026-01-01.md",
+        "lint-2026-01-01.md",
+        "conflict-1.md",
+    ] {
+        let (status, body) = upload(&base, Some(&dropper), name, b"reportword".to_vec());
+        assert_eq!(status, 200, "{name} {body}");
+        assert!(body.starts_with(r#"{"name":"upload-"#), "{name} {body}");
+    }
+    let (_, body) = upload(&base, Some(&owner), "decay-2026-01-02.md", b"x".to_vec());
+    assert_eq!(body, r#"{"name":"decay-2026-01-02.md"}"#);
+    let page = |token: &str| {
+        let auth = format!("Bearer {token}");
+        request_with(&base, None, "/ui/inbox", &[("authorization", &auth)]).1
+    };
+    let sent = "upload-proposed-always.md";
+    assert!(page(&owner).contains(sent));
+    assert!(
+        !page(&dropper).contains(sent),
+        "a waiting drop has no scope yet"
+    );
+
+    write(
+        &inbox.join("x, scope global, y.md"),
+        "---\nscope: personal\n---\nx\n",
+    );
+    // A row a release before this one made of a report
+    let report = "labeled-2026-01-03.md";
+    write(
+        &inbox.join(report),
+        "# Labeled\n\n- old.md: topic diary, scope personal, confidence 1.00, to docs/diary/old.md\n",
+    );
+    Connection::open(tree.config.index_db())
+        .unwrap()
+        .execute(
+            "INSERT INTO docs (path, hash, rev, title, type, scope, status) VALUES (?1, 'h', 1, 't', 'doc', 'global', 'active')",
+            [format!("vault/inbox/{report}")],
+        )
+        .unwrap();
+    ingest::ingest(&tree.config, &writer).unwrap();
+    let conn = sqlite::open_reader(&tree.config.index_db()).unwrap();
+    let indexed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM docs WHERE path LIKE 'vault/inbox/labeled-%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, 0);
+    let all = page(&owner);
+    assert!(
+        all.contains("scope global, y.md") && all.contains("old.md"),
+        "{all}"
+    );
+    let seen = page(&dropper);
+    assert!(
+        !seen.contains("scope global, y.md") && !seen.contains("old.md"),
+        "{seen}"
+    );
 }
 
 #[test]

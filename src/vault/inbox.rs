@@ -24,6 +24,15 @@ use crate::{
 
 /// `labeled_by` of an upload that gets no labels, since they come from notes its caller may not read
 const UPLOAD: &str = "upload";
+/// How the names of the files brain itself writes to the inbox start
+const RESERVED: [&str; 6] = [
+    "conflict-",
+    "consolidate-",
+    "decay-",
+    "labeled-",
+    "lint-",
+    "proposed-always",
+];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stats {
@@ -169,7 +178,7 @@ pub(crate) fn store_upload(
     name: &str,
     bytes: &[u8],
 ) -> Result<String> {
-    let name = safe_name(name).context("unsafe file name")?;
+    let mut name = safe_name(name).context("unsafe file name")?;
     if access.is_owner() {
         let stored = store_upload_claimed(config, &name, bytes, |_| Ok(()))?;
         let file = config.vault.join("inbox").join(&stored);
@@ -178,6 +187,10 @@ pub(crate) fn store_upload(
     }
 
     if is_markdown(Path::new(&name)) {
+        let lower = name.to_lowercase();
+        if RESERVED.iter().any(|start| lower.starts_with(start)) {
+            name = format!("upload-{name}");
+        }
         let cleaned = str::from_utf8(bytes).map(|text| clean(access, text));
         let bytes = cleaned.as_deref().map_or(bytes, str::as_bytes);
         return store_upload_claimed(config, &name, bytes, |_| Ok(()));

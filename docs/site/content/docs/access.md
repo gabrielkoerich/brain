@@ -166,8 +166,9 @@ A request outside a client's grants gets `403`, and the server logs it on one li
 - A note with broken frontmatter is filed as a private note, with all of its text as the body.
 - Frontmatter that brain finds in the text of another file, such as a Word document, sets no field. brain keeps a hidden mark beside such a file until it is filed.
 - brain picks no topic or tags for a note the client may be able to read, because they can come from notes it may not read. Such a note goes to the topic it names, else to `unsorted`.
+- A Markdown name that starts like one of brain's own inbox files, such as `decay-` or `proposed-always`, gets `upload-` in front. The answer holds the stored name.
 
-An owner's upload, and a file you put in the inbox folder by hand, are filed as they are.
+An owner's upload, and a file you put in the inbox folder by hand, are filed as they are. Only the owner sees the names of the files that wait on `/ui/inbox`. Search does not index `inbox/labeled-<date>.md`, and the page shows a client only the lines whose scope it may read.
 
 ## The web UI login
 

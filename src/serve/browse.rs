@@ -224,7 +224,7 @@ pub(crate) fn reviews(
     Ok((items, older))
 }
 
-/// Files that wait in the vault inbox and where the labeler filed the recent ones
+/// Files that wait in the vault inbox, which have no scope yet and so only the owner sees, and where the labeler filed the recent ones
 pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
     let dir = config.vault.join("inbox");
     let entries = match fs::read_dir(&dir) {
@@ -247,7 +247,7 @@ pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
 
         if name.starts_with("labeled-") && config::is_note_name(&name) {
             reports.push(name);
-        } else if !index::keep_in_inbox(&name) {
+        } else if access.is_owner() && !index::keep_in_inbox(&name) {
             out.waiting.push(name);
         }
     }
@@ -258,7 +258,7 @@ pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
         let mut lines: Vec<_> = text
             .lines()
             .filter_map(|line| line.strip_prefix("- "))
-            .filter(|line| access.allows_row(label_scope(line), None))
+            .filter(|line| label_scopes(line).all(|scope| access.allows_row(scope, None)))
             .map(str::to_string)
             .collect();
         lines.reverse();
@@ -267,12 +267,12 @@ pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
     Ok(out)
 }
 
-/// A report line reads `<file>: topic <t>, scope <s>, ...`
-fn label_scope(line: &str) -> &str {
+/// A report line reads `<file>: topic <t>, scope <s>, ...`. A file name can hold the same words, so
+/// every scope the line names counts
+fn label_scopes(line: &str) -> impl Iterator<Item = &str> {
     line.split(", scope ")
-        .nth(1)
-        .and_then(|rest| rest.split(',').next())
-        .unwrap_or("")
+        .skip(1)
+        .map(|rest| rest.split(',').next().unwrap_or_default())
 }
 
 fn project_rows(
