@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::{Display, Formatter};
 use std::fs::{self, File, OpenOptions};
@@ -97,6 +97,8 @@ struct State {
     rerank_model: Option<String>,
     /// Files the last full pass walked, per source
     walked: BTreeMap<String, u64>,
+    /// Files whose frontmatter names a scope brain does not take as it is
+    wrong_scopes: BTreeSet<String>,
 }
 
 /// A file with a lower share of its chunks embedded by the model in use makes health degraded
@@ -316,6 +318,8 @@ pub struct Findings<'a> {
     pub missing: Option<(Option<&'a [String]>, &'a [SourceMissing])>,
     /// The files the pass walked in each source
     pub walked: &'a [(String, u64)],
+    /// Each file the pass read, and whether its frontmatter names a wrong scope
+    pub scopes: &'a [(String, bool)],
     /// What the pass left unjudged and why, empty when it judged everything
     pub unjudged: Option<&'a [String]>,
 }
@@ -383,6 +387,8 @@ pub struct HealthReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerank_model: Option<String>,
     pub jobs: BTreeMap<String, JobView>,
+    /// Notes whose frontmatter names a scope brain does not take as it is. `brain lint` lists them
+    pub wrong_scopes: usize,
     pub searches: SearchesView,
     /// `simple` when the server started with no acl file, so every valid token has full access,
     /// else `acl`
@@ -522,6 +528,21 @@ impl Jobs {
         let mut state = self.state();
         for (source, files) in walked {
             state.walked.insert(source.clone(), *files);
+        }
+    }
+
+    fn wrong_scopes(&self) -> usize {
+        self.state().wrong_scopes.len()
+    }
+
+    fn set_scopes(&self, scopes: &[(String, bool)]) {
+        let mut state = self.state();
+        for (path, wrong) in scopes {
+            if *wrong {
+                state.wrong_scopes.insert(path.clone());
+            } else {
+                state.wrong_scopes.remove(path);
+            }
         }
     }
 
@@ -723,6 +744,7 @@ impl Jobs {
             self.set_missing(job, checked, missing);
         }
         self.set_walked(findings.walked);
+        self.set_scopes(findings.scopes);
         if let Some(unjudged) = findings.unjudged {
             self.set_unjudged(job, unjudged);
         }
@@ -1076,6 +1098,7 @@ pub fn report(
         rerank: jobs.rerank(),
         rerank_model: jobs.rerank_model(),
         jobs: views,
+        wrong_scopes: jobs.wrong_scopes(),
         searches: jobs.searches(),
         access: "acl",
         token: "required",

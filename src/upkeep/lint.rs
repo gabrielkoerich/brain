@@ -10,14 +10,16 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{format_day, parse_day};
-use crate::config::Config;
+use crate::config::{Config, SESSIONS, Source};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
+use crate::store::index::wrong_scope;
 use crate::store::sqlite::Db;
 use crate::text::chunk::count_tokens;
 use crate::text::entries::similarity;
 use crate::text::marks::REVIEW_TYPE;
 use crate::text::props::Schema;
 use crate::text::{meta, props};
+use crate::upkeep::ingest::walk_files;
 use crate::upkeep::report::{deserialize_path, serialize_path};
 use crate::vault::write::{Planned, body_of, file_of, write_files};
 
@@ -43,6 +45,8 @@ pub enum Kind {
     Orphan,
     /// A tagged note without a key its tag's schema requires
     Schema,
+    /// Frontmatter that names a scope brain does not take as it is
+    Scope,
 }
 
 impl Kind {
@@ -53,6 +57,7 @@ impl Kind {
             Self::Stale => "stale",
             Self::Orphan => "orphan",
             Self::Schema => "schema",
+            Self::Scope => "scope",
         }
     }
 }
@@ -177,7 +182,42 @@ fn find(cx: &ApplyCx<'_>, options: Options) -> Result<Vec<Finding>> {
     stale(cx, &notes, options.today, &mut findings)?;
     orphans(cx, &notes, &mut findings)?;
     schemas(&notes, &mut findings);
+    for note in notes.iter().filter(|n| live(n)) {
+        if let Some((name, rel)) = note.path.split_once('/')
+            && let Some(source) = config.source(name)
+        {
+            findings.extend(scope_of(source, rel, &note.raw));
+        }
+    }
     Ok(findings)
+}
+
+fn scope_of(source: &Source, rel: &str, raw: &str) -> Option<Finding> {
+    let detail = wrong_scope(source, &source.path.join(rel), raw)?;
+    Some(Finding {
+        kind: Kind::Scope,
+        path: format!("{}/{rel}", source.name),
+        detail,
+    })
+}
+
+/// The scope findings of every source, from the files alone. It opens no index and asks no server,
+/// so a new release can list them beside the one that still runs. What it cannot read goes to stderr
+pub fn scopes(config: &Config) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for source in config.sources.iter().filter(|s| s.name != SESSIONS) {
+        let files = walk_files(source, &config.vault).unwrap_or_else(|err| {
+            eprintln!("lint: source {} is not checked: {err:#}", source.name);
+            Vec::new()
+        });
+        for file in files {
+            match fs::read_to_string(&file) {
+                Ok(raw) => findings.extend(scope_of(source, &source.rel(&file), &raw)),
+                Err(err) => eprintln!("lint: {} is not checked: {err}", file.display()),
+            }
+        }
+    }
+    findings
 }
 
 fn load_db(conn: &Connection, db: Db, config: &Config, notes: &mut Vec<Note>) -> Result<()> {
@@ -452,6 +492,7 @@ fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<Str
         Kind::Stale,
         Kind::Orphan,
         Kind::Schema,
+        Kind::Scope,
     ] {
         let group: Vec<&Finding> = findings.iter().filter(|f| f.kind == kind).collect();
         if group.is_empty() {
@@ -459,6 +500,12 @@ fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<Str
         }
 
         let _ = write!(body, "## {} ({})\n\n", kind.as_str(), group.len());
+        // The report is global and these notes may be private, so it says only how many there are
+        if kind == Kind::Scope {
+            body.push_str("The owner lists them with `brain lint --scopes`.\n\n");
+            continue;
+        }
+
         for finding in group {
             let _ = writeln!(body, "- `{}`: {}", finding.path, finding.detail);
         }
@@ -550,6 +597,56 @@ mod tests {
         assert!(schema[0].path.ends_with("books/nameless.md"));
         assert_eq!(schema[0].detail, "#book requires author");
         assert!(!report.failed());
+    }
+
+    #[test]
+    fn a_wrong_scope_is_listed_from_the_index_and_from_the_files_alone() {
+        let (writer, config, vault, _dir) = tree();
+        for (name, front) in [
+            ("typo", "scope: Privat"),
+            ("case", "scope: Global"),
+            ("broken", "scope: personal\ntags: ["),
+            ("rule", "always: true\ntags: ["),
+            ("fine", "scope: personal"),
+            ("none", "title: none"),
+        ] {
+            let text = format!("---\n{front}\n---\n\nplumword\n");
+            put(&vault, &format!("notes/{name}.md"), &text);
+        }
+        let wanted = [
+            ("broken", "the frontmatter is broken, so the note is personal and not global as its folder"),
+            ("case", "the scope is not spelled as brain takes it, so the note has the scope of its folder, global"),
+            ("rule", "the frontmatter is broken, and the note is still an always-rule"),
+            ("typo", "the scope is not spelled as brain takes it, so the note is personal and not global as its folder"),
+        ]
+        .map(|(name, detail)| Finding {
+            kind: Kind::Scope,
+            path: format!("vault/notes/{name}.md"),
+            detail: detail.into(),
+        });
+        // Before any pass, as beside an older release
+        assert_eq!(scopes(&config), wanted);
+        let mut unmounted = config.clone();
+        let mut away = config.sources[0].clone();
+        away.path = vault.join("away");
+        unmounted.sources.insert(0, away);
+        assert_eq!(scopes(&unmounted), wanted);
+
+        ingest(&config, &writer).unwrap();
+        let report = run(&writer, &config, options()).unwrap();
+        let mut found: Vec<Finding> = report.findings.clone();
+        found.retain(|f| f.kind == Kind::Scope);
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(found, wanted);
+        let text = fs::read_to_string(report.path.unwrap()).unwrap();
+        assert!(
+            text.contains("## scope (4)\n\nThe owner lists them"),
+            "{text}"
+        );
+        // The report is global, and it names no note for its scope nor quotes one
+        for hidden in ["Privat", "the scope is", "frontmatter is broken"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
     }
 
     #[test]
