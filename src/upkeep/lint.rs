@@ -500,6 +500,12 @@ fn write_report(config: &Config, date: &str, findings: &[Finding]) -> Result<Str
         }
 
         let _ = write!(body, "## {} ({})\n\n", kind.as_str(), group.len());
+        // The report is global and these notes may be private, so it says only how many there are
+        if kind == Kind::Scope {
+            body.push_str("The owner lists them with `brain lint --scopes`.\n\n");
+            continue;
+        }
+
         for finding in group {
             let _ = writeln!(body, "- `{}`: {}", finding.path, finding.detail);
         }
@@ -633,7 +639,14 @@ mod tests {
         found.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(found, wanted);
         let text = fs::read_to_string(report.path.unwrap()).unwrap();
-        assert!(text.contains("## scope (4)"), "{text}");
+        assert!(
+            text.contains("## scope (4)\n\nThe owner lists them"),
+            "{text}"
+        );
+        // The report is global, and it names no note for its scope nor quotes one
+        for hidden in ["Privat", "the scope is", "frontmatter is broken"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
     }
 
     #[test]

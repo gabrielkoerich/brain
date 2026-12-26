@@ -1657,7 +1657,7 @@ fn remember_never_takes_a_path_the_other_database_holds() {
 }
 
 /// Files with a scope brain does not take as it is, and the scope each gets in a `global` folder
-const WRONG: [(&str, &str); 17] = [
+const WRONG: [(&str, &str); 22] = [
     ("---\nscope: Personal\n---\n\n", "personal"),
     ("---\nScope: finance\n---\n\n", "finance"),
     ("---\nscope: PROJECT\nproject: shop\n---\n\n", "project"),
@@ -1675,6 +1675,11 @@ const WRONG: [(&str, &str); 17] = [
     ("\n---\nscope: personal\n---\n\n", "personal"),
     ("tags:\n- one\nscope: personal\n---\n\n", "personal"),
     ("---\ntitle: [\nscope: global\n---\n\n", "global"),
+    ("---\ntitle: [\nscope:\n  personal\n---\n\n", "personal"),
+    ("---\nscope:\n- personal\ntitle: [\n---\n\n", "personal"),
+    ("---\nscope: >\n  personal\n\n", "personal"),
+    ("---\nscope: [\n  personal\n---\n\n", "personal"),
+    ("---\nscope: # mine\n  finance\n\n", "personal"),
 ];
 
 #[test]

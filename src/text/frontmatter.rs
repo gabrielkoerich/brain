@@ -245,9 +245,13 @@ fn damaged(block: &str) -> Frontmatter {
             .strip_prefix("scope ")
             .is_some_and(|rest| Scope::parse_name(rest.trim()).is_some());
         let (key, value) = key_value(line).unwrap_or_default();
-        if bare || (key == "scope" && !value.trim().is_empty()) {
+        if bare || key == "scope" {
             let scope = fm.scope.get_or_insert_default();
             scope.push_str(line.trim());
+            // The value can be on the next lines, so a line with none counts as an unknown word
+            if !bare && Scope::words(value).next().is_none() {
+                scope.push_str(" unread");
+            }
             scope.push('\n');
         }
         if key == "always" && matches!(value.trim(), "true" | "yes") {
