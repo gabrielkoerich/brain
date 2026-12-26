@@ -1261,6 +1261,18 @@ read_only = false
     }
 
     #[test]
+    fn an_upload_with_a_name_of_a_report_is_pending_on_its_own() {
+        let tree = Tree::new();
+        let config = &tree.config;
+        fs::write(tree.vault.join("inbox/proposed-always.md"), "x").unwrap();
+        assert!(!pending(config).unwrap());
+        store_upload(config, &client(""), "proposed-always.md", b"x").unwrap();
+        assert!(pending(config).unwrap());
+        drain(config, None).unwrap();
+        assert!(!pending(config).unwrap());
+    }
+
+    #[test]
     fn a_scope_the_owner_misspelled_is_replaced_by_the_label_scope() {
         let tree = Tree::labeled();
         write(
