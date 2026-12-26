@@ -613,6 +613,56 @@ mod tests {
     }
 
     #[test]
+    fn both_passes_read_only_the_notes_the_access_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        for (topic, scope) in [
+            ("trading", "personal"),
+            ("shop", "project"),
+            ("markets", "global"),
+        ] {
+            let folder = vault.join("docs").join(topic);
+            fs::create_dir_all(&folder).unwrap();
+            let text = format!("---\nscope: {scope}\n---\nMargin calls on leveraged futures.\n");
+            fs::write(folder.join("futures.md"), text).unwrap();
+        }
+        let config = config::parse(&format!(
+            "vault = \"{0}\"\ndata_dir = \"{1}\"\n[[sources]]\nname = \"vault\"\npath = \"{0}\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = false\n",
+            vault.display(),
+            data.display()
+        ))
+        .unwrap();
+        let embedder = HashEmbedder::new("test-model", 16, Device::Cpu);
+        let writer = Writer::spawn_with(
+            &config.index_db(),
+            &config.personal_db(),
+            Some(Box::new(embedder)),
+            None,
+            None,
+        )
+        .unwrap();
+        ingest::ingest(&config, &writer).unwrap();
+
+        let text = "Margin calls on leveraged futures.";
+        let started = Instant::now();
+        while by_vector(&config, &writer, text, &Access::all())
+            .unwrap()
+            .is_none_or(|found| found.len() < 3)
+        {
+            assert!(started.elapsed() < NO_WAIT, "vectors never loaded");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let global = Access::global();
+        let vectors = by_vector(&config, &writer, text, &global).unwrap().unwrap();
+        for found in [vectors, by_keyword(&config, text, &global).unwrap()] {
+            let paths: Vec<&str> = found.iter().map(|near| near.path.as_str()).collect();
+            assert_eq!(paths, ["vault/docs/markets/futures.md"]);
+        }
+    }
+
+    #[test]
     fn the_labeler_waits_for_a_vector_longer_than_a_search_does() {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("vault");
