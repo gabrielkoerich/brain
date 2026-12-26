@@ -1,9 +1,12 @@
-use std::fmt::Write as _;
-
 use serde_yaml::Value;
 
-use crate::config::{Scope, UNREAD};
+use crate::config::Scope;
 use crate::text::props;
+
+/// The scope of a block that names one brain cannot read. It is no exact name, so it only narrows
+const UNREAD: &str = "scope: unread";
+/// The same, for a block that says `finance` somewhere
+pub(crate) const UNREAD_FINANCE: &str = "scope: unread, finance";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Frontmatter {
@@ -72,10 +75,7 @@ pub(crate) fn carried(content: &str) -> Vec<(&'static str, String)> {
     let fm = split_and_parse(content).0;
     let mut out = Vec::new();
     if fm.warning.is_some() {
-        out.extend(
-            fm.scope
-                .map(|scope| ("scope", yaml_scalar(&scope.replace('\n', " ")))),
-        );
+        out.extend(fm.scope.map(|scope| ("scope", yaml_scalar(&scope))));
         out.extend(fm.always.map(|always| ("always", always.to_string())));
     }
     out
@@ -175,7 +175,10 @@ fn split_frontmatter(content: &str) -> (Frontmatter, String) {
     };
 
     match parse_yaml(yaml) {
-        Ok(fm) => (fm, body.to_string()),
+        Ok(mut fm) => {
+            fm.scope = fm.scope.map(|named| known_or_unread(named, yaml));
+            (fm, body.to_string())
+        }
         Err(message) => (
             Frontmatter {
                 warning: Some(message),
@@ -195,14 +198,14 @@ fn is_rule(line: &str) -> bool {
             .all(|c| matches!(c, '-' | '\u{2013}' | '\u{2014}'))
 }
 
-/// The key and the value of a `key: value` line, however it is indented or quoted
+/// The key and the value of a `key: value` line, however it is indented, quoted or opened
 fn key_value(line: &str) -> Option<(String, &str)> {
     let (key, value) = line.split_once([':', '='])?;
-    let key = key.trim().trim_matches(['"', '\'']).to_lowercase();
+    let key = key.trim_matches(|c: char| !c.is_alphanumeric());
     let word = key
         .chars()
         .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
-    (word && !key.is_empty()).then_some((key, value))
+    (word && !key.is_empty()).then_some((key.to_lowercase(), value))
 }
 
 /**
@@ -232,44 +235,49 @@ fn damaged_block(content: &str) -> Option<&str> {
     fenced.then_some(block)
 }
 
-/// Whether a value holds plain words alone. Anything else, such as `[` or nothing, can go on below it
-fn one_line(value: &str) -> bool {
-    let quoted = ['"', '\''].into_iter().find_map(|quote| {
-        value
-            .strip_prefix(quote)
-            .and_then(|rest| rest.strip_suffix(quote))
-    });
-    let value = quoted.unwrap_or(value);
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+/// A scope brain knows in some case, or names nothing, stays. Any other one becomes `UNREAD`
+fn known_or_unread(named: String, block: &str) -> String {
+    if named.trim().is_empty() || Scope::parse_loose(&named).is_some() {
+        return named;
+    }
+
+    let finance = block
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("finance"));
+    if finance { UNREAD_FINANCE } else { UNREAD }.to_string()
 }
 
 /**
- * What a block that is no YAML still says of who may read the note and of the always-rule. The
- * scope is each line that names one, as it stands. That is never an exact name, so it can narrow
- * the scope of the folder and never widen it
+ * What a block that is no YAML still says of who may read the note and of the always-rule. Its scope
+ * is read only from one line that holds one known name, with a key or the end of the block after it.
+ * Anything else can go on below the line, and is `UNREAD`. The key stays on a scope that is read, so
+ * it is never an exact name and only narrows
  **/
 fn damaged(block: &str) -> Frontmatter {
     let mut fm = Frontmatter::default();
-    for line in block.lines() {
-        let line = line.split(" #").next().unwrap_or(line);
-        let lower = line.trim().to_lowercase();
+    let mut lines = block.lines().peekable();
+    while let Some(line) = lines.next() {
         // The colon itself can be what is missing
-        let bare = lower
-            .strip_prefix("scope ")
-            .is_some_and(|rest| Scope::parse_name(rest.trim()).is_some());
-        let (key, value) = key_value(line).unwrap_or_default();
-        if bare || key == "scope" {
-            let scope = fm.scope.get_or_insert_default();
-            scope.push_str(line.trim());
-            if !bare && !one_line(value.trim()) {
-                let _ = write!(scope, " {UNREAD}");
-            }
-            scope.push('\n');
+        let (key, value) = key_value(line)
+            .or_else(|| {
+                let (key, value) = line.trim().split_once(' ')?;
+                Scope::parse_loose(value)?;
+                Some((key.to_lowercase(), value))
+            })
+            .unwrap_or_default();
+        if key == "scope" {
+            let ends = lines.peek().is_none_or(|next| {
+                next.starts_with(char::is_alphanumeric) && key_value(next).is_some()
+            });
+            let named = if ends && fm.scope.is_none() {
+                format!("scope: {}", value.trim())
+            } else {
+                UNREAD.to_string()
+            };
+            fm.scope = Some(known_or_unread(named, block));
         }
-        if key == "always" && matches!(value.trim(), "true" | "yes") {
+        let flag = value.split('#').next().unwrap_or_default();
+        if key == "always" && matches!(flag.trim(), "true" | "yes") {
             fm.always = Some(true);
         }
     }

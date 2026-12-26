@@ -770,17 +770,6 @@ impl Audio {
     }
 }
 
-/// Stands on a `scope` line of broken frontmatter whose value cannot be read from that line
-pub const UNREAD: &str = "unread";
-
-/// One word of a scope that is no exact name
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Word {
-    Scope(Scope),
-    Unknown,
-    Unread,
-}
-
 impl Scope {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -801,36 +790,20 @@ impl Scope {
         }
     }
 
-    /// The one fewer clients may read, `finance` being the last
+    /// The one fewer clients may read. `personal` and `finance` are separate grants and neither
+    /// holds the other, so each of them stays
     #[must_use]
     pub fn narrower(self, other: Self) -> Self {
-        let rank = |scope| match scope {
-            Self::Global => 0,
-            Self::Project => 1,
-            Self::Personal => 2,
-            Self::Finance => 3,
-        };
-        if rank(other) > rank(self) {
-            other
-        } else {
-            self
+        match (self, other) {
+            (Self::Personal | Self::Finance, _) | (Self::Project, Self::Global) => self,
+            _ => other,
         }
     }
 
-    /**
-     * Reads a scope that is no exact name: each word in it, in any case. Broken frontmatter gives the
-     * line as it stands, so the key itself is no word of it
-     **/
-    pub fn words(named: &str) -> impl Iterator<Item = Word> {
-        named
-            .split(|c: char| !c.is_alphanumeric())
-            .map(str::to_lowercase)
-            .filter(|word| !word.is_empty() && word != "scope")
-            .map(|word| match Self::parse_name(&word) {
-                Some(scope) => Word::Scope(scope),
-                None if word == UNREAD => Word::Unread,
-                None => Word::Unknown,
-            })
+    /// A known name in any case, also behind the key that `frontmatter` keeps on one it had to find
+    pub fn parse_loose(named: &str) -> Option<Self> {
+        let named = named.trim().to_lowercase();
+        Self::parse_name(named.strip_prefix("scope:").unwrap_or(&named).trim())
     }
 }
 

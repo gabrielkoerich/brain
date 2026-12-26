@@ -294,7 +294,7 @@ pub(super) fn gate(access: &Access, row: Option<&Row>, file: &Path) -> Result<()
     // A scope brain does not know narrowed the row, so the row says who may write
     let named = read_note(file)?.is_some_and(|old| {
         let named = split_and_parse(&old).0.scope;
-        named.is_some_and(|named| Scope::words(&named).next().is_some())
+        named.is_some_and(|named| !named.trim().is_empty())
     });
     if named && !access.allows_write(&row.scope, project) {
         return Err(AclDeny.into());

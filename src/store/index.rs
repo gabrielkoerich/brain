@@ -8,14 +8,14 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
-use crate::config::{self, Config, Scope, Source, Word};
+use crate::config::{self, Config, Scope, Source};
 use crate::store::catalog::{
     broken_dst, catalog_for, lookup_target, percent_decode, resolve_links, resolved_dst, stem,
 };
 use crate::store::db::{self, ApplyCx, Doc};
 use crate::store::sqlite::Db;
 use crate::store::tasks::Tasks;
-use crate::text::frontmatter::split_and_parse;
+use crate::text::frontmatter::{UNREAD_FINANCE, split_and_parse};
 use crate::text::marks::{Unmarked, marked_updated, strip_marks};
 use crate::text::meta::{self, Meta};
 use crate::text::props::Props;
@@ -490,24 +490,30 @@ fn drop_doc(
 
 /**
  * A scope the server forces for the file wins. Then the file's own frontmatter, then the source's
- * rules. A name brain does not take as it is can only narrow the scope of the folder: a word that
- * is no scope makes the note personal, and a scope that cannot be read gets the narrowest one. In a
- * repository both can be a word or a list of its own, so there they leave the scope of the folder
+ * rules. A name brain does not take as it is can only narrow the scope of the folder. One that is no
+ * scope, or that cannot be read, is private. In a repository it can be a word or a list of its own,
+ * so there it leaves the scope of the folder
  **/
 pub(crate) fn row_scope(source: &Source, file: &Path, named: Option<&str>) -> Scope {
     if let Some(forced) = source.forced_scope(file) {
         return forced;
     }
 
+    let folder = source.scope_for(file);
     let named = named.unwrap_or_default();
-    Scope::parse_name(named).unwrap_or_else(|| {
-        let folder = source.scope_for(file);
-        Scope::words(named).fold(folder, |scope, word| match word {
-            Word::Scope(word) => scope.narrower(word),
-            Word::Unknown | Word::Unread if source.is_repo() => scope,
-            Word::Unknown => scope.narrower(Scope::Personal),
-            Word::Unread => scope.narrower(Scope::Finance),
-        })
+    if named.trim().is_empty() {
+        return folder;
+    }
+
+    if let Some(exact) = Scope::parse_name(named) {
+        return exact;
+    }
+
+    folder.narrower(match Scope::parse_loose(named) {
+        Some(known) => known,
+        None if source.is_repo() => folder,
+        None if named == UNREAD_FINANCE => Scope::Finance,
+        None => Scope::Personal,
     })
 }
 
@@ -517,7 +523,7 @@ pub(crate) fn wrong_scope(source: &Source, file: &Path, text: &str) -> Option<St
     let fields = split_and_parse(text).0;
     let named = fields.scope.as_deref().unwrap_or_default();
     let broken = fields.warning.is_some();
-    let wrong = Scope::parse_name(named).is_none() && Scope::words(named).next().is_some();
+    let wrong = Scope::parse_name(named).is_none() && !named.trim().is_empty();
     if !wrong {
         return (broken && fields.always == Some(true))
             .then(|| "the frontmatter is broken, and the note is still an always-rule".into());
