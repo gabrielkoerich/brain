@@ -1463,6 +1463,49 @@ mod tests {
     }
 
     #[test]
+    fn the_pusher_is_noted_before_each_text_lands_and_never_for_an_empty_one() {
+        let tree = Tree::new();
+        let writer = Writer::open(&tree.config).unwrap();
+        let whole = Push {
+            agent: CLAUDE.to_string(),
+            id: "s1".to_string(),
+            hash: "h1".to_string(),
+            mtime: 1,
+            ignore: false,
+            text: Some("hello\n".into()),
+            started: Some("2026-10-01T00:00:00Z".into()),
+            rules: Vec::new(),
+            append: false,
+            prev_hash: None,
+        };
+        let append = |stored: &str, text: &str| Push {
+            text: Some(text.into()),
+            append: true,
+            prev_hash: Some(Tail::of(stored.as_bytes()).to_string()),
+            ..whole.clone()
+        };
+        let cases = [
+            (whole.clone(), vec![None]),
+            (
+                append("hello\n", "more\n"),
+                vec![Some("hello\n".to_string())],
+            ),
+            (append("hello\nmore\n", ""), Vec::new()),
+        ];
+        for (req, want) in cases {
+            let noted = Mutex::new(Vec::new());
+            receive_as(&tree.config, &writer, &Access::all(), req, &|| {
+                let stored = find_in_raw(&tree.config, CLAUDE, "s1");
+                let text = stored.map(|file| fs::read_to_string(file).unwrap());
+                noted.lock().unwrap().push(text);
+            })
+            .unwrap();
+            assert_eq!(noted.into_inner().unwrap(), want);
+        }
+        assert_eq!(tree.raw("claude/2026-10/s1.md"), "hello\nmore\n");
+    }
+
+    #[test]
     fn an_append_whose_prev_hash_misses_the_stored_end_is_a_conflict() {
         let tree = Tree::new();
         let writer = Writer::open(&tree.config).unwrap();
