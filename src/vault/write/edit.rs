@@ -126,7 +126,10 @@ fn keep_day(file: &Path, content: String) -> String {
     let holds = frontmatter::split_raw(&content).is_some_and(|(yaml, _)| {
         let lines = yaml.lines().collect::<Vec<_>>();
         lines.iter().enumerate().any(|(at, line)| {
-            let value = line.trim_start().strip_prefix("created:");
+            let value = line
+                .split_once(':')
+                .filter(|(key, _)| key.trim().trim_matches(['"', '\'']) == "created")
+                .map(|(_, value)| value);
             let below = || {
                 lines[at + 1..]
                     .iter()
@@ -134,7 +137,7 @@ fn keep_day(file: &Path, content: String) -> String {
                     .is_some_and(|next| next.starts_with([' ', '\t', '-']))
             };
             value.is_some_and(|value| {
-                line.starts_with(char::is_whitespace) || !value.trim().is_empty() || below()
+                !line.starts_with("created:") || !value.trim().is_empty() || below()
             })
         })
     });
@@ -531,9 +534,13 @@ mod tests {
         let file = dir.path().join("Untitled.md");
         fs::write(&file, "words\n").unwrap();
         for value in ["  when: later", "- later", "\n  # soon\n  when: later"] {
-            let note = format!("---\ncreated:\n{value}\ntags: a\n---\n\nwords\n");
-            assert_eq!(keep_day(&file, note.clone()), note);
+            for key in ["created", "created ", "\"created\"", "'created'"] {
+                let note = format!("---\n{key}:\n{value}\ntags: a\n---\n\nwords\n");
+                assert_eq!(keep_day(&file, note.clone()), note);
+            }
         }
+        let spaced = "---\ncreated :\ntags: a\n---\n\nwords\n";
+        assert_eq!(keep_day(&file, spaced.into()), spaced);
         let empty = keep_day(&file, "---\ncreated:\ntags: a\n---\n\nwords\n".into());
         assert!(!empty.contains("created:\n"), "{empty}");
     }
