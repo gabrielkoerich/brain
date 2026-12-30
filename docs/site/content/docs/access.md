@@ -171,7 +171,7 @@ A request outside a client's grants gets `403`, and the server logs it on one li
 
 An upload waits in `inbox/.uploads`, or in `inbox/.uploads-reader` when the client can read some private notes. An owner's upload, and a file you put in the inbox folder by hand, are filed as they are. If you move a file out of the hidden folder into `inbox/`, brain files it as yours.
 
-Only the owner sees the names of the files that wait on `/ui/inbox`. Search does not index `inbox/labeled-<date>.md`, and the page shows a client only the lines whose scope it may read. A name that is taken gets a `-2` suffix, so the answer to an upload tells the client that a file of that name waits. A file of a type brain cannot read waits in its folder until the owner removes it.
+Only the owner sees the names of the files that wait on `/ui/inbox`. Search does not index `inbox/labeled-<date>.md`, and the page shows a client only the lines whose scope it may read. A name that is taken gets a `-2` suffix, so the answer to an upload, or the `source` of the filed note, tells the client that a file of that name is there. A file of a type brain cannot read waits in its folder until the owner removes it.
 
 ## The web UI login
 
