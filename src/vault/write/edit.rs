@@ -123,7 +123,14 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
 /// into `created`, unless the frontmatter is broken or holds some `created` already
 fn keep_day(file: &Path, content: String) -> String {
     let note = parse(file, &content);
-    let holds = frontmatter::split_raw(&content).is_some_and(|(yaml, _)| yaml.contains("created"));
+    let holds = frontmatter::split_raw(&content).is_some_and(|(yaml, _)| {
+        yaml.lines().any(|line| {
+            let value = line.trim_start().strip_prefix("created:");
+            value.is_some_and(|value| {
+                line.starts_with(char::is_whitespace) || !value.trim().is_empty()
+            })
+        })
+    });
     if !note.undated || holds || !note.warnings.is_empty() {
         return content;
     }
@@ -593,6 +600,27 @@ mod tests {
             assert!(row().1.starts_with("2020-09-13"), "{}", row().1);
             assert_eq!(title_of(&file, &parse(&file, &text)), row().1);
         }
+        // An empty one from a template is filled, and the word elsewhere is no `created`
+        fs::write(
+            &file,
+            "---\ncreated:\nsummary: recreated later\n---\n\nwords\n",
+        )
+        .unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        ingest(&tree.config, &tree.writer).unwrap();
+        let (id, _, rev) = row();
+        let mut req = edit_req(&format!("index:{id}"), rev, "", "plain words", "e8");
+        req.section = None;
+        edit(&tree.writer, &Access::all(), req).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("created: ").count(), 1, "{text}");
+        assert!(text.contains("2020-09-13"), "{text}");
+
         // A `created` of another shape is the owner's, and stays
         fs::write(&file, "---\nmeta:\n  created: long ago\n---\n\nwords\n").unwrap();
         ingest(&tree.config, &tree.writer).unwrap();

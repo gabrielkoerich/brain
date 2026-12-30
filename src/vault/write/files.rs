@@ -846,6 +846,10 @@ pub(super) fn put_section(body: &str, section: &str, text: &str) -> Result<Strin
         .into());
     }
 
+    if bare_heading(section).trim_matches('#').trim().is_empty() {
+        return Err(BadQuery("section is not a heading".into()).into());
+    }
+
     let name = bare_heading(section)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -875,7 +879,7 @@ fn named_heading(body: &str, found: &[Heading], section: &str) -> Option<usize> 
             .position(|heading| offsets.contains(&heading.offset))
     };
     let slug = || {
-        (!bare.is_empty() && section::slugify(bare) == bare)
+        (bare.contains('-') && section::slugify(bare) == bare)
             .then(|| {
                 found
                     .iter()
@@ -915,6 +919,20 @@ fn same_text(left: &str, right: &str) -> bool {
     !right.is_empty() && left.to_lowercase() == right.to_lowercase()
 }
 
+/// Where a markdown parser ends the section. It sees an underlined heading, and a code fence that opens
+/// on a list line, which hides every later heading from the line scan
+fn parsed_end(body: &str, after: usize, level: u8) -> usize {
+    section::headings(body)
+        .into_iter()
+        .filter(|next| next.level <= level && next.range.start >= after)
+        .map(|next| {
+            let line = body[..next.range.start].rfind('\n').map_or(0, |at| at + 1);
+            (line, &body[line..next.range.start])
+        })
+        .find(|(_, before)| before.trim().is_empty())
+        .map_or(body.len(), |(line, _)| line)
+}
+
 fn replace_section(body: &str, found: &[Heading], index: usize, replacement: &str) -> String {
     let heading = &found[index];
     let after_heading = body[heading.offset..]
@@ -924,7 +942,8 @@ fn replace_section(body: &str, found: &[Heading], index: usize, replacement: &st
         .iter()
         .skip(index + 1)
         .find(|next| next.level <= heading.level)
-        .map_or(body.len(), |next| next.offset);
+        .map_or(body.len(), |next| next.offset)
+        .min(parsed_end(body, after_heading, heading.level));
     let middle = replacement.trim_matches('\n');
     let mut out = String::new();
     out.push_str(&body[..after_heading]);
@@ -996,6 +1015,17 @@ mod tests {
         for same in ["## change", " CHANGE ", "Title#Change"] {
             assert_eq!(put(body, same), next, "{same}");
         }
+        // Both hid the end of the section, and the text after it was lost
+        for (old, after) in [
+            ("1. ```sh\n   run\n   ```\n2. done", "## Next\n\nprecious\n"),
+            ("old", "Other\n=====\n\nprecious\n"),
+        ] {
+            let body = format!("## Steps\n\n{old}\n\n{after}");
+            assert_eq!(
+                put(&body, "Steps"),
+                format!("## Steps\n\nnew text\n\n{after}")
+            );
+        }
         // A heading in a quote or a list is text of the section
         for inner in ["> ## Quoted\n> said", "- ## Item\n  more"] {
             let body = format!("## Steps\n\nold\n\n{inner}\n\ntail\n\n## Next\n\nstay\n");
@@ -1030,6 +1060,7 @@ mod tests {
         for (section, heading) in [
             ("C# notes", "## Notes"),
             ("C++", "## C"),
+            ("c", "## C++"),
             ("C#", "## 🎉"),
             ("Zzz#Steps", "# A\n\n## Steps"),
             ("Next steps!", "## Next steps"),
@@ -1047,6 +1078,7 @@ mod tests {
     fn a_place_an_edit_cannot_replace_is_named_and_nothing_is_written_twice() {
         for (section, body) in [
             ("^abc", "one ^abc\n"),
+            ("##", "one\n"),
             ("Setext", "Setext\n------\n\nold\n"),
             ("Quoted", "> ## Quoted\n> said\n"),
         ] {

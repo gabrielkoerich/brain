@@ -214,7 +214,7 @@ pub struct EditArgs {
     pub id: String,
     /// The rev from get, a stale rev fails with a conflict
     pub rev: i64,
-    /// Heading of the section to replace, the whole body when absent. One the note does not have goes to its end
+    /// Heading of the section to replace, the whole body when absent. One the note does not have goes to its end. It takes no ^id
     pub section: Option<String>,
     pub body: String,
     #[serde(default)]
