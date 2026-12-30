@@ -938,10 +938,11 @@ fn replace_section(body: &str, found: &[Heading], index: usize, replacement: &st
     let after_heading = body[heading.offset..]
         .find('\n')
         .map_or(body.len(), |i| heading.offset + i + 1);
+    // An indented `#` line can be a comment in a listed code block, so only the parser can end on one
     let end = found
         .iter()
         .skip(index + 1)
-        .find(|next| next.level <= heading.level)
+        .find(|next| next.level <= heading.level && !body[next.offset..].starts_with(' '))
         .map_or(body.len(), |next| next.offset)
         .min(parsed_end(body, after_heading, heading.level));
     let middle = replacement.trim_matches('\n');
@@ -1019,6 +1020,12 @@ mod tests {
         for (old, after) in [
             ("1. ```sh\n   run\n   ```\n2. done", "## Next\n\nprecious\n"),
             ("old", "Other\n=====\n\nprecious\n"),
+            ("old", "  ## Indented\n\nprecious\n"),
+            // A comment in a listed code block ended the section and left a stray fence
+            (
+                "1. ```sh\n   # install\n   run\n   ```",
+                "## Next\n\nprecious\n",
+            ),
         ] {
             let body = format!("## Steps\n\n{old}\n\n{after}");
             assert_eq!(
@@ -1026,6 +1033,14 @@ mod tests {
                 format!("## Steps\n\nnew text\n\n{after}")
             );
         }
+        // The parser hides a heading in HTML, and its text stays
+        assert_eq!(
+            put(
+                "## Steps\n\n<div>\n## Hidden\n</div>\n\nprecious\n",
+                "Steps"
+            ),
+            "## Steps\n\nnew text\n\n## Hidden\n</div>\n\nprecious\n"
+        );
         // A heading in a quote or a list is text of the section
         for inner in ["> ## Quoted\n> said", "- ## Item\n  more"] {
             let body = format!("## Steps\n\nold\n\n{inner}\n\ntail\n\n## Next\n\nstay\n");

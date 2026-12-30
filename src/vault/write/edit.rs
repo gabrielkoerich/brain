@@ -124,10 +124,17 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
 fn keep_day(file: &Path, content: String) -> String {
     let note = parse(file, &content);
     let holds = frontmatter::split_raw(&content).is_some_and(|(yaml, _)| {
-        yaml.lines().any(|line| {
+        let lines = yaml.lines().collect::<Vec<_>>();
+        lines.iter().enumerate().any(|(at, line)| {
             let value = line.trim_start().strip_prefix("created:");
+            let below = || {
+                lines[at + 1..]
+                    .iter()
+                    .find(|next| !next.trim().is_empty() && !next.trim_start().starts_with('#'))
+                    .is_some_and(|next| next.starts_with([' ', '\t', '-']))
+            };
             value.is_some_and(|value| {
-                line.starts_with(char::is_whitespace) || !value.trim().is_empty()
+                line.starts_with(char::is_whitespace) || !value.trim().is_empty() || below()
             })
         })
     });
@@ -478,6 +485,7 @@ mod tests {
     use crate::store::sqlite;
     use crate::text::frontmatter;
     use crate::upkeep::ingest::ingest;
+    use crate::vault::write::edit::keep_day;
     use crate::vault::write::files::file_of;
     use crate::vault::write::remember::remember;
     use crate::vault::write::tests::{Tree, edit_req, remember_req};
@@ -515,6 +523,19 @@ mod tests {
         req.idempotency_key = "k4".into();
         assert_eq!(edit(&tree.writer, &access, req).unwrap().rev, 3);
         assert_eq!(frontmatter::body(&read()).trim(), "# New\n\nwhole");
+    }
+
+    #[test]
+    fn a_created_with_its_value_on_the_next_lines_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Untitled.md");
+        fs::write(&file, "words\n").unwrap();
+        for value in ["  when: later", "- later", "\n  # soon\n  when: later"] {
+            let note = format!("---\ncreated:\n{value}\ntags: a\n---\n\nwords\n");
+            assert_eq!(keep_day(&file, note.clone()), note);
+        }
+        let empty = keep_day(&file, "---\ncreated:\ntags: a\n---\n\nwords\n".into());
+        assert!(!empty.contains("created:\n"), "{empty}");
     }
 
     #[test]
