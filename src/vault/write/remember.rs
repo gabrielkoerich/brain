@@ -52,12 +52,20 @@ fn named(mut req: Remember) -> Remember {
         .unwrap_or_else(|| title::dated(&clock::today_date(), &title::first_words(&body)));
     let source = if asked.is_empty() { &title } else { &asked };
     let mut name = file_slug(source);
-    let whole = raw.len() <= SLUG_MAX
+    let whole = asked == raw
+        && raw.len() <= SLUG_MAX
         && raw
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || " -_".contains(c));
     if asked.is_empty() || name.is_empty() || !whole {
-        let seed = if raw.is_empty() { &body } else { &raw };
+        // Even a short hash of a secret lets a guess of it be checked, so the text tells such names apart
+        let seed = if asked.is_empty() {
+            body
+        } else if asked == raw {
+            asked.clone()
+        } else {
+            format!("{asked}\n{body}")
+        };
         let hash = sha256_hex(seed.as_bytes());
         if !name.is_empty() {
             name.push('-');
@@ -396,7 +404,7 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::{fs, thread};
 
-    use super::{RememberJob, remember, title_of};
+    use super::{RememberJob, named, remember, title_of};
     use crate::ml::device::Device;
     use crate::ml::embed::reference_vector;
     use crate::read::search::search_with;
@@ -471,6 +479,16 @@ mod tests {
         let (file, title, _) = titled("日本", None, "five six", "k5");
         assert_eq!(title, "日本");
         assert_eq!(file.len(), "12345678.md".len(), "{file}");
+    }
+
+    #[test]
+    fn the_file_name_does_not_depend_on_a_secret_in_the_name() {
+        let other: String = redact::github_token().replace("1A2b", "7Z8y");
+        let name = |secret: &str, body: &str| {
+            named(remember_req(&format!("key {secret}"), body, "k")).name
+        };
+        assert_eq!(name(&redact::github_token(), "one"), name(&other, "one"));
+        assert_ne!(name(&other, "one"), name(&other, "two"));
     }
 
     /// The first of each pair was superseded, since both names made one file name
