@@ -260,14 +260,16 @@ fn clean(access: &Access, text: &str) -> String {
             .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
     };
     map.retain(|key, value| !WITHHELD.contains(&key.as_str()) || (key == "source" && web(value)));
+    // A value written with YAML escapes shows its secret only now, and nothing may change after the checks
+    let mut map = redacted(map);
     // Read again as it is written, since a key with a YAML tag is a plain one from here on
     let fm = split_and_parse(&render(&map, "")).0;
     let named = fm.scope.as_deref().and_then(Scope::parse_name);
     let mut scope = named.unwrap_or(Scope::Personal);
     let mut project = fm.project.as_deref();
     let allowed = access.allows_write(scope.as_str(), project);
-    // The context of a project shows global notes that name it, so those need its grant too
-    if !allowed || (scope == Scope::Global && !access.allows_write("project", project)) {
+    // The context of a project shows any note that names it, so each needs its grant too
+    if !allowed || !access.allows_write("project", project) {
         map.remove("project");
         project = None;
     }
@@ -292,8 +294,21 @@ fn clean(access: &Access, text: &str) -> String {
     {
         map.remove("type");
     }
-    // Again, since a value written with YAML escapes is plain text from here on
-    redact::redact(&render(&map, &body)).text
+    render(&map, &body)
+}
+
+fn redacted(map: Map<String, Value>) -> Map<String, Value> {
+    fn value(held: Value) -> Value {
+        match held {
+            Value::String(text) => redact::redact(&text).text.into(),
+            Value::Array(items) => items.into_iter().map(value).collect(),
+            Value::Object(map) => redacted(map).into(),
+            other => other,
+        }
+    }
+    map.into_iter()
+        .map(|(key, held)| (redact::redact(&key).text, value(held)))
+        .collect()
 }
 
 /// One line for each field, so a later write that replaces a line leaves no rest of the old value

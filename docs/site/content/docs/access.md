@@ -162,7 +162,7 @@ A request outside a client's grants gets `403`, and the server logs it on one li
 `POST /api/v1/inbox` and the upload on `/ui/inbox` need `write` on `global`. The filing runs later as brain, so the grants the client has at the upload decide what the note may say:
 
 - `always: true` stays only for a client with `admin` on the scope and project the note names. brain removes it from any other upload.
-- A note that names a `global` or `project` place the client may not write is filed as `personal`. A `project` the client may not write is removed, also from a `global` note. `personal` and `finance` stay, since they only narrow who reads the note.
+- A note that names a `global` or `project` place the client may not write is filed as `personal`. A `project` the client may not write is removed, whatever the scope of the note. `personal` and `finance` stay, since they only narrow who reads the note.
 - `agent`, `labeled_by`, `metadata`, `pinned`, `status` and `supersedes` are removed, and `source` too unless it is an `http://` or `https://` link. `updated` is the day of the filing. `created` is the day the note or a file name such as `202405011015.md` gives, or the day of the filing when there is none or it is in the future. Other fields stay.
 - `name`, and the types that `brain consolidate` merges (`user`, `feedback`, `project` and `reference`), stay only where the client may write. The types `handoff`, `learning-entry`, `session` and `session-review` are always removed. brain picks a type from the text for a note that lost its own.
 - A note with broken frontmatter, or one whose frontmatter would read differently once filed, is filed as a private note with all of its text as the body.

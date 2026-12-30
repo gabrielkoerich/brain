@@ -1294,6 +1294,14 @@ fn an_upload_never_speaks_for_a_note_its_caller_may_not_write() {
     let long = format!("---\nscope: global\ntopic: {}\n---\nx\n", "a".repeat(300));
     let key = "\\x41KIADAYHPLK3P2M4N5Q7";
     let escaped = format!("---\nscope: global\nk: \"{key}\"\n---\nx\n");
+    // The key opens in the block and ends in the body, where the text after it is a wider block
+    let key = private_key();
+    let (open, rest) = key.split_once('\n').unwrap();
+    let span = format!(
+        "---\nx: \"{}\"\nscope: personal\n---\n{}\"\nscope: global\nalways: true\nproject: tenor\n---\nx\n",
+        open.replace('-', "\\x2d"),
+        rest,
+    );
     let web = "---\nscope: global\nsource: httpowner\n---\nx\n";
     for (token, name, text) in [
         (
@@ -1335,6 +1343,12 @@ fn an_upload_never_speaks_for_a_note_its_caller_may_not_write() {
         (&dropper, "long.md", &long),
         (&dropper, "escaped.md", &escaped),
         (&dropper, "web.md", web),
+        (&dropper, "span.md", &span),
+        (
+            &keeper,
+            "elsewhere.md",
+            "---\nscope: personal\nproject: tenor\ntype: handoff\n---\ny\n",
+        ),
         (
             &keeper,
             "unplaced.md",
@@ -1382,6 +1396,8 @@ fn an_upload_never_speaks_for_a_note_its_caller_may_not_write() {
         "medicine.md",
         "review.md",
         "handoff.md",
+        "elsewhere.md",
+        "span.md",
         "unplaced.md",
     ] {
         let (kind, project, name, _, always, _) = &notes[file];
@@ -1391,6 +1407,8 @@ fn an_upload_never_speaks_for_a_note_its_caller_may_not_write() {
             "{file}"
         );
     }
+    let place = filed(&tree.config);
+    assert_eq!(place["span.md"], (false, "personal".into(), None));
     let (kind, project, name, ..) = &notes["shop.md"];
     assert_eq!(
         (kind.as_str(), project.as_str(), name.as_str()),

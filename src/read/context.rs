@@ -644,7 +644,10 @@ fn handoff_rows(
     let mut args = vec![project.to_string()];
     args.extend(grant.1.clone());
     let mut rows = docs_where(conns, &sql, &args)?;
-    rows.sort_by(|left, right| left.path.cmp(&right.path));
+    rows.sort_by(|left, right| {
+        let key = |row: &DocRow| (row.scope != "project", row.path.clone());
+        key(left).cmp(&key(right))
+    });
     Ok(rows)
 }
 
@@ -1486,6 +1489,13 @@ mod tests {
         ingest::ingest(&config, &writer).unwrap();
         let none = handoff(&config, &writer, "nothing-here", &Access::all()).unwrap();
         assert!(none.is_none(), "a global note is no handoff");
+        write(
+            &config.vault.join("docs/a/shop.md"),
+            "---\ntype: handoff\nscope: personal\nproject: shop\n---\n\nNot its own.\n",
+        );
+        ingest::ingest(&config, &writer).unwrap();
+        let first = handoff(&config, &writer, "shop", &Access::all()).unwrap();
+        assert!(!first.unwrap().body.contains("Not its own"));
         let dotted = handoff(&config, &writer, "shop.v2", &Access::all());
         assert!(
             dotted.is_err_and(|err| err.downcast_ref::<BadQuery>().is_some()),
