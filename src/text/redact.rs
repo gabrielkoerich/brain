@@ -1,6 +1,8 @@
 use std::sync::LazyLock;
 
-use secret_redact::Redactor;
+use secret_redact::{Finding, Redactor};
+
+use crate::text::frontmatter;
 
 /// A scan of one string. `rules` is one id per match, in order
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,18 +31,49 @@ pub fn event_payload(path: &str, rules: &[String]) -> String {
 }
 
 /// The standard rules of `secret-redact` and the brain token, replacing each secret with
-/// `[REDACTED:rule-id]`
+/// `[REDACTED:rule-id]`. The fields of a frontmatter block stay, so a note is read as it was written
 pub fn redact(text: &str) -> Redacted {
     static REDACTOR: LazyLock<Redactor> = LazyLock::new(|| {
         Redactor::standard()
             .with_rule("brain-token", r"\b(brain_[0-9a-f]{64})\b")
             .expect("the brain token pattern compiles")
     });
-    let out = REDACTOR.redact(text);
-    Redacted {
-        rules: out.rules().into_iter().map(str::to_string).collect(),
-        text: out.text,
+    let found = REDACTOR.scan(text);
+    let header = text.len() - frontmatter::body(text).len();
+    let mut out = text.to_string();
+    for finding in found.iter().rev() {
+        out.replace_range(finding.start..finding.end, &cut(text, header, finding));
     }
+    Redacted {
+        rules: found.iter().map(|one| one.rule.to_string()).collect(),
+        text: out,
+    }
+}
+
+/**
+ * What replaces one secret. The private key rule takes any text between its two markers, so a match
+ * that opens in the first `header` bytes can hold other fields and the closing fence. Without them
+ * the block would end at a later line, and text of the body would be read as fields
+ **/
+fn cut(text: &str, header: usize, finding: &Finding) -> String {
+    let label = format!("[REDACTED:{}]", finding.rule);
+    let mut lines = text[finding.start..finding.end].split_inclusive('\n');
+    let first = lines.next().unwrap_or_default();
+    let mut at = finding.start + first.len();
+    let mut fields = String::new();
+    for line in lines {
+        let fence = matches!(line.trim_end(), "---" | "...");
+        if at < header && (fence || line.contains(':')) {
+            fields.push_str(line);
+        }
+        at += line.len();
+    }
+    if fields.is_empty() {
+        return label;
+    }
+
+    let rest = first.find(['"', '\'', '\n']).map_or("", |at| &first[at..]);
+    format!("{label}{rest}{fields}")
 }
 
 #[cfg(test)]
@@ -94,6 +127,41 @@ mod tests {
             serde_json::from_str(&out.payload("vault/global/x.md")).unwrap();
         assert_eq!(payload["path"], "vault/global/x.md");
         assert_eq!(payload["count"], out.count());
+    }
+
+    #[test]
+    fn a_key_that_opens_in_the_frontmatter_takes_no_field_and_no_fence() {
+        let key = private_key();
+        let (open, rest) = key.split_once('\n').unwrap();
+        let (secret, _) = rest.split_once('\n').unwrap();
+        let wider = "always: true\nscope: global\n---\n\nx\n";
+        for (note, want) in [
+            (
+                format!("---\ntitle: \"{open}\"\nscope: personal\n---\n\n{rest}{wider}"),
+                "---\ntitle: \"[REDACTED:private-key]\"\nscope: personal\n---\n",
+            ),
+            (
+                format!("---\r\ntitle: '{open}'\r\nscope: personal\r\n---\r\n{rest}{wider}"),
+                "---\r\ntitle: '[REDACTED:private-key]'\r\nscope: personal\r\n---\r\n",
+            ),
+            (
+                format!(
+                    "---\ntitle: {open}\n{secret}\nscope: personal\nend: PRIVATE KEY-----\n---\nx\n"
+                ),
+                "---\ntitle: [REDACTED:private-key]\nscope: personal\nend: PRIVATE KEY-----\n---\nx\n",
+            ),
+        ] {
+            let out = redact(&note);
+            assert!(out.text.starts_with(want), "{}", out.text);
+            assert_eq!(out.rules, ["private-key"]);
+            assert!(!out.text.contains(secret), "{}", out.text);
+            assert_eq!(redact(&out.text).text, out.text);
+        }
+        // A key in one field is cut whole, with the lines of its own header
+        let held = key.replace('\n', "\n  ");
+        let note = format!("---\nkey: |\n  {held}\nscope: personal\n---\n\nx\n");
+        let want = "---\nkey: |\n  [REDACTED:private-key]\n  \nscope: personal\n---\n\nx\n";
+        assert_eq!(redact(&note).text, want);
     }
 
     #[test]
