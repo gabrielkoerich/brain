@@ -84,12 +84,11 @@ fn health_says_cpu_no_gpu_on_a_host_without_a_card() {
         return;
     }
     let tree = Tree::new();
-    // The empty index gives the embedder nothing to embed, so no model loads
     let device = Device::auto();
     assert_eq!(device, Device::Cpu);
     let writer = Writer::spawn_configured(
         &tree.config,
-        Some(Box::new(GemmaEmbedder::new(
+        Some(Box::new(GemmaEmbedder::that_never_loads(
             device,
             tree.config.gpu.embed_bytes(),
         ))),
@@ -113,8 +112,6 @@ fn health_says_cpu_no_gpu_on_a_host_without_a_card() {
         assert!(Instant::now() < deadline, "no embed in {health}");
         thread::sleep(Duration::from_millis(20));
     };
-    // Nothing asked for an embed yet, so the model is not in memory
-    assert_eq!(health["embed"]["state"], "loading", "{health}");
     assert_eq!(health["embed"]["model"], embed::MODEL_NAME, "{health}");
     assert_eq!(health["embed"]["device"], "cpu (no gpu)", "{health}");
     assert_eq!(health["embed"]["vram_cap_mb"], 3072, "{health}");

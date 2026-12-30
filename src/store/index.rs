@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 use std::{fmt, fs};
 
 use anyhow::{Context, Result};
@@ -19,7 +20,8 @@ use crate::text::frontmatter::{UNREAD_FINANCE, split_and_parse};
 use crate::text::marks::{Unmarked, marked_updated, strip_marks};
 use crate::text::meta::{self, Meta};
 use crate::text::props::Props;
-use crate::{parse, parse_session, text::redact};
+use crate::text::title;
+use crate::{ParsedDoc, clock, parse, parse_session, text::redact};
 
 pub(crate) struct Indexed {
     pub(crate) db: Db,
@@ -607,7 +609,7 @@ pub(crate) fn prepare(
             path: path_key,
             hash,
             rev,
-            title: parsed.title.clone(),
+            title: title_of(file, &parsed),
             doc_type: parsed.doc_type.clone().unwrap_or_else(|| "doc".into()),
             scope: scope.as_str().to_string(),
             project,
@@ -675,7 +677,7 @@ pub(crate) fn db_for(scope: Scope) -> Db {
     }
 }
 
-pub(crate) fn db_chunks(parsed: &crate::ParsedDoc) -> Vec<db::Chunk> {
+pub(crate) fn db_chunks(parsed: &ParsedDoc) -> Vec<db::Chunk> {
     parsed
         .chunks
         .iter()
@@ -715,6 +717,28 @@ pub(crate) fn skip_vault_path(vault: &Path, path: &Path) -> bool {
         .is_some_and(|inside| path.is_file() && !keep_in_inbox(inside))
 }
 
+/// The title of a note. One nobody named and that holds no day gets the file's own
+pub(crate) fn title_of(file: &Path, parsed: &ParsedDoc) -> String {
+    let day = if parsed.undated { file_day(file) } else { None };
+    match day {
+        Some(day) if parsed.body.trim().is_empty() => day,
+        Some(day) => title::dated(&day, &parsed.title),
+        None => parsed.title.clone(),
+    }
+}
+
+/// The older of when the file was made and last written, since a copy or a sync makes it anew
+pub(crate) fn file_day(file: &Path) -> Option<String> {
+    let meta = fs::metadata(file).ok()?;
+    let secs = [meta.created().ok(), meta.modified().ok()]
+        .into_iter()
+        .flatten()
+        .filter_map(|at| at.duration_since(UNIX_EPOCH).ok())
+        .min()?
+        .as_secs();
+    title::day_of(&clock::format_utc(secs))
+}
+
 fn file_stem(path: &Path) -> Option<String> {
     path.file_stem()
         .and_then(|stem| stem.to_str())
@@ -727,8 +751,13 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::fs::{self, File};
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::title_of;
+    use crate::parse;
 
     static PREPARED: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
 
@@ -747,5 +776,27 @@ pub(crate) mod tests {
             .iter()
             .find(|(path, _)| path == root)
             .map_or(0, |(_, count)| *count)
+    }
+
+    #[test]
+    fn a_title_with_no_day_gets_the_older_day_of_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Untitled.md");
+        fs::write(&file, "x").unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let title = |text: &str| title_of(&file, &parse(&file, text));
+        assert_eq!(title("Paint the fence"), "2020-09-13 · Paint the fence");
+        assert_eq!(title(""), "2020-09-13");
+        assert_eq!(
+            title("---\ndate: 2026-12-30\n---\nPaint it"),
+            "2026-12-30 · Paint it"
+        );
+        assert_eq!(title("# Fence\n\nPaint it"), "Fence");
     }
 }

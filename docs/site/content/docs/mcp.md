@@ -154,8 +154,8 @@ With `[context] budget_tokens` set, the profile notes and the entries of the mem
 
 | Tool | What it does | Arguments |
 |---|---|---|
-| `remember` | Write a new note to the vault | `name` (required, the file name slug), `body` (required), `title`, `type` (such as `feedback`, `learning` or `reference`), `scope` (`project` when `project` is set, else `global`), `project`, `topic` (with type `learning`, append to this topic's learnings), `propose_always` (ask the owner to make it an always-rule), `session` |
-| `edit` | Replace one section of a note | `id`, `rev` (from `get`, a stale one fails with a conflict) and `body`, all required. `section` (the heading, the whole body when absent), `force`, `session` |
+| `remember` | Write a new note to the vault | `body` (required), `name` (the file name slug, made from the title or the first words when absent), `title`, `type` (such as `feedback`, `learning` or `reference`), `scope` (`project` when `project` is set, else `global`), `project`, `topic` (with type `learning`, append to this topic's learnings), `propose_always` (ask the owner to make it an always-rule), `session` |
+| `edit` | Replace one section of a note | `id`, `rev` (from `get`, a stale one fails with a conflict) and `body`, all required. `section` (the heading, the whole body when absent, and one the note does not have goes to its end), `force`, `session` |
 | `forget` | Mark a note superseded and record why in the ledger | `id`, `rev` and `reason`, all required. `session` |
 | `handoff` | With `body`, replace the project's handoff note. Without `body`, write nothing and return the current handoff as `get` does, with its `rev`, its `updated` date and the agent in its frontmatter, or `no handoff for project <name>` | `project` (required), `body`, `session` |
 

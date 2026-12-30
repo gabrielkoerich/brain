@@ -187,8 +187,9 @@ pub struct ContextArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct RememberArgs {
-    /// Slug for the file name, such as deploy-on-friday
-    pub name: String,
+    /// Slug for the file name, such as deploy-on-friday. Without one it comes from the title or the first words
+    #[serde(default)]
+    pub name: Option<String>,
     /// Markdown body
     pub body: String,
     pub title: Option<String>,
@@ -213,7 +214,7 @@ pub struct EditArgs {
     pub id: String,
     /// The rev from get, a stale rev fails with a conflict
     pub rev: i64,
-    /// Heading of the section to replace, the whole body when absent
+    /// Heading of the section to replace, the whole body when absent. One the note does not have goes to its end. It takes no ^id
     pub section: Option<String>,
     pub body: String,
     #[serde(default)]
@@ -530,7 +531,7 @@ impl Brain {
                 .to_string()
             });
             let req = Remember {
-                name: args.name,
+                name: args.name.unwrap_or_default(),
                 title: args.title,
                 body: args.body,
                 doc_type: args.doc_type,
@@ -548,7 +549,9 @@ impl Brain {
         .await
     }
 
-    #[tool(description = "Replace one section of a note, with the rev read from get")]
+    #[tool(
+        description = "Replace one section of a note, or its whole body when section is absent, with the rev read from get"
+    )]
     async fn edit(
         &self,
         Extension(parts): Extension<Parts>,
@@ -1018,7 +1021,7 @@ mod tests {
         ("get", &["id"]),
         ("handoff", &["project"]),
         ("related", &["id"]),
-        ("remember", &["body", "name"]),
+        ("remember", &["body"]),
         ("search", &["query"]),
         ("since", &["since"]),
     ];

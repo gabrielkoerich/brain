@@ -17,10 +17,14 @@ use super::{Active, AppendEntries, Planned, Remember, WriteDeny, append_entries,
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::errors::{BadQuery, check_slug};
+use crate::store::index::title_of;
 use crate::text::entries::{Candidate, MERGE_SIMILARITY, similarity};
 use crate::text::frontmatter::split_and_parse;
 use crate::text::marks::REVIEW_TYPE;
-use crate::{clock, text::redact};
+use crate::{
+    clock, parse,
+    text::{redact, title},
+};
 
 struct RememberJob {
     req: Remember,
@@ -28,7 +32,70 @@ struct RememberJob {
     fail_before_commit: bool,
 }
 
+/// Any name becomes a file name. One that lost a character ends in a hash of what was asked, and one
+/// made from the text in the hash of the text, so neither supersedes a note with another name. Secrets
+/// go first, since a cut or lowered one is not found
+fn named(mut req: Remember) -> Remember {
+    let raw = req.name.trim().to_string();
+    let asked = redact::redact(&raw).text;
+    if asked == req.name && check_slug(&asked, "name").is_ok() {
+        return req;
+    }
+
+    let body = redact::redact(&req.body).text;
+    let title = req
+        .title
+        .take()
+        .map(|title| redact::redact(&title).text)
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| (!asked.is_empty()).then(|| asked.clone()))
+        .unwrap_or_else(|| title::dated(&clock::today_date(), &title::first_words(&body)));
+    let source = if asked.is_empty() { &title } else { &asked };
+    let mut name = file_slug(source);
+    let whole = asked == raw
+        && raw.len() <= SLUG_MAX
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " -_".contains(c));
+    if asked.is_empty() || name.is_empty() || !whole {
+        // Even a short hash of a secret lets a guess of it be checked, so the text tells such names apart
+        let seed = if asked.is_empty() {
+            body
+        } else if asked == raw {
+            asked.clone()
+        } else {
+            format!("{asked}\n{body}")
+        };
+        let hash = sha256_hex(seed.as_bytes());
+        if !name.is_empty() {
+            name.push('-');
+        }
+        name.push_str(&hash[..8]);
+    }
+    req.name = name;
+    req.title = Some(title);
+    req
+}
+
+const SLUG_MAX: usize = 80;
+
+fn file_slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    out.trim_matches(['-', '_']).to_string()
+}
+
 pub fn remember(writer: &Writer, access: &Access, req: Remember) -> Result<Written> {
+    let req = named(req);
     if let Some(topic) = &req.topic {
         if req.doc_type.as_deref() != Some("learning") {
             return Err(BadQuery("topic needs type learning".into()).into());
@@ -178,7 +245,7 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
         canonical
     };
 
-    let title = req.title.clone().unwrap_or_else(|| req.name.clone());
+    let title = redact::redact(req.title.as_deref().unwrap_or(&req.name)).text;
     let stored_always = wants_always && !proposed;
     let content = render_note(&NoteText {
         name: &req.name,
@@ -198,6 +265,8 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     let redacted = redact::redact(&content);
     let bytes = redacted.text.as_bytes().to_vec();
     let hash = sha256_hex(&bytes);
+    let file = file_of(config, &path)?;
+    let title = title_of(&file, &parse(&file, &redacted.text));
     let id = insert_doc(
         &tx,
         &NewRow {
@@ -229,7 +298,7 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     };
     let mut embeds = vec![(db, id)];
     planned.push(Planned {
-        path: file_of(config, &path)?,
+        path: file,
         bytes: Some(bytes),
     });
     let listed = proposed && propose(&tx, config, &job.access, (&written.id, req), &mut planned)?;
@@ -335,7 +404,7 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::{fs, thread};
 
-    use super::{RememberJob, remember};
+    use super::{RememberJob, named, remember, title_of};
     use crate::ml::device::Device;
     use crate::ml::embed::reference_vector;
     use crate::read::search::search_with;
@@ -346,7 +415,7 @@ mod tests {
         Tree, VECTOR_DIM, VECTOR_MODEL, edit_req, remember_req, statuses,
     };
     use crate::vault::write::{Approve, Forget, WriteDeny, approve, edit, forget};
-    use crate::{store::sqlite, text::redact};
+    use crate::{clock, parse, store::sqlite, text::redact};
 
     #[test]
     fn a_learning_with_a_topic_appends_an_entry_each_call() {
@@ -368,6 +437,146 @@ mod tests {
             .join("projects/p/learnings/deploy/entries.md");
         let text = fs::read_to_string(path).unwrap();
         assert_eq!(text.matches("\n## ").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_note_with_no_name_or_a_loose_one_is_kept_and_named() {
+        let tree = Tree::new();
+        let access = Access::all();
+        let day = clock::today_date();
+        let words = "Roll back the proxy first and then the app";
+        let titled = |name: &str, title: Option<&str>, body: &str, key: &str| {
+            let mut req = remember_req(name, body, key);
+            req.title = title.map(str::to_string);
+            let written = remember(&tree.writer, &access, req).unwrap();
+            let text = fs::read_to_string(file_of(&tree.config, &written.path).unwrap()).unwrap();
+            let file = written.path.rsplit('/').next().unwrap().to_string();
+            (file, parse("x.md", &text).title, written.superseded)
+        };
+        let (file, title, _) = titled("", None, words, "k1");
+        assert_eq!(
+            title,
+            format!("{day} · Roll back the proxy first and then the")
+        );
+        assert!(
+            file.starts_with(&format!("{day}-roll-back-the-proxy")),
+            "{file}"
+        );
+        // The same first words with another text is another note
+        let more = "Roll back the proxy first and then the cache, the queue, the workers and the disks of each host";
+        let (other, _, superseded) = titled(" ", None, more, "k2");
+        assert_ne!(other, file);
+        assert_eq!(superseded, Vec::<String>::new());
+
+        let (file, title, _) = titled("", Some("Order of a deploy"), "one two", "k3");
+        assert!(file.starts_with("order-of-a-deploy-"), "{file}");
+        assert_eq!(title, "Order of a deploy");
+        let (file, title, _) = titled("../Deploy Order!", None, "three four", "k4");
+        assert!(file.starts_with("deploy-order-"), "{file}");
+        assert_eq!(title, "../Deploy Order!");
+        let (file, _, _) = titled("Deploy Order", None, "seven eight", "k6");
+        assert_eq!(file, "deploy-order.md");
+        let (file, title, _) = titled("日本", None, "five six", "k5");
+        assert_eq!(title, "日本");
+        assert_eq!(file.len(), "12345678.md".len(), "{file}");
+    }
+
+    #[test]
+    fn the_file_name_does_not_depend_on_a_secret_in_the_name() {
+        let other: String = redact::github_token().replace("1A2b", "7Z8y");
+        let name = |secret: &str, body: &str| {
+            named(remember_req(&format!("key {secret}"), body, "k")).name
+        };
+        assert_eq!(name(&redact::github_token(), "one"), name(&other, "one"));
+        assert_ne!(name(&other, "one"), name(&other, "two"));
+    }
+
+    /// The first of each pair was superseded, since both names made one file name
+    #[test]
+    fn two_loose_names_never_share_a_file_name() {
+        let tree = Tree::new();
+        let access = Access::all();
+        let long = "a very long name ".repeat(6);
+        for (at, (one, two)) in [
+            ("会議 2026", "予算 2026"),
+            ("avó", "avô"),
+            ("C++ rules", "C# rules"),
+            (&format!("{long}one"), &format!("{long}two")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let put = |name: &str, body: &str| {
+                let req = remember_req(name, &format!("{body} {at}"), &format!("{body}{at}"));
+                remember(&tree.writer, &access, req).unwrap()
+            };
+            let first = put(one, "alpha beta gamma");
+            let second = put(two, "delta epsilon zeta");
+            assert_eq!(second.superseded, Vec::<String>::new(), "{one} {two}");
+            assert_ne!(first.path, second.path);
+            // The same name still replaces its own note
+            let again = put(one, "eta theta iota");
+            assert_eq!(again.superseded, vec![first.id], "{one}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_says_nothing_has_one_title_before_and_after_a_reindex() {
+        let tree = Tree::new();
+        for (at, name) in ["untitled-3", "2026-12-30-101500"].into_iter().enumerate() {
+            let body = format!("paint the fence number {at}");
+            let req = remember_req(name, &body, &format!("k{at}"));
+            let written = remember(&tree.writer, &Access::all(), req).unwrap();
+            let title = || {
+                sqlite::open_reader(&tree.config.index_db())
+                    .unwrap()
+                    .query_row(
+                        "SELECT title FROM docs WHERE path = ?1",
+                        [&written.path],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap()
+            };
+            let fresh = title();
+            assert!(fresh.ends_with(&format!("· {body}")), "{fresh}");
+            let file = file_of(&tree.config, &written.path).unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            assert_eq!(title_of(&file, &parse(&file, &text)), fresh);
+        }
+    }
+
+    #[test]
+    fn a_secret_never_reaches_the_title_or_the_file_name() {
+        let tree = Tree::new();
+        let secret = redact::github_token();
+        let tail = secret[8..20].to_lowercase();
+        let body = format!("{secret} opens the shop repo");
+        for (at, (name, title, body)) in [
+            ("", None, body.as_str()),
+            ("", Some(secret.as_str()), "one"),
+            ("titled", Some(secret.as_str()), "two"),
+            (&format!("key {secret}"), None, "three"),
+            (&secret, None, "four"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut req = remember_req(name, body, &format!("k{at}"));
+            req.title = title.map(str::to_string);
+            let written = remember(&tree.writer, &Access::all(), req).unwrap();
+            let row: String = sqlite::open_reader(&tree.config.index_db())
+                .unwrap()
+                .query_row(
+                    "SELECT path || ' ' || title || ' ' || name FROM docs WHERE path = ?1",
+                    [&written.path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let text = fs::read_to_string(file_of(&tree.config, &written.path).unwrap()).unwrap();
+            for held in [row, text] {
+                assert!(!held.to_lowercase().contains(&tail), "{at}: {held}");
+            }
+        }
     }
 
     #[test]

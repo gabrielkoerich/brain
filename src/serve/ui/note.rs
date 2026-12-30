@@ -256,7 +256,7 @@ pub(crate) fn new_note(dir: &str, name: &str, templates: &[String], side: &Side)
     let main = format!(
         "<h1>New note</h1><p class=\"path\">{}</p>\
 <form id=\"new\" class=\"bar\" data-dir=\"{}\">\
-<input id=\"name\" type=\"text\" placeholder=\"Note name\" aria-label=\"Note name\" value=\"{}\" required autofocus>\
+<input id=\"name\" type=\"text\" placeholder=\"Note name (optional)\" aria-label=\"Note name\" value=\"{}\" autofocus>\
 {picker}<button type=\"submit\">Create</button>\
 <span id=\"new-status\" class=\"meta\" role=\"status\"></span></form>{NEW}",
         crumbs(dir),

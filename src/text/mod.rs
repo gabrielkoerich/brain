@@ -13,3 +13,4 @@ pub mod props;
 pub mod redact;
 pub(crate) mod scan;
 pub mod section;
+pub(crate) mod title;

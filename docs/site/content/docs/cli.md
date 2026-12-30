@@ -42,8 +42,8 @@ Writes are queued locally and sent in the background, so they never wait for the
 
 | Command | What it does | Example |
 |---|---|---|
-| `remember` | Add a note. A note with the same name supersedes the active one. `--type learning --topic <t>` appends to a topic's learnings | `brain remember --name rollback-order --project shop --body "Roll back the proxy first."` |
-| `edit` | Replace one section with `--section`, or the whole body with `--force`. Needs the `rev` from `get` | `brain edit index:12 --rev 3 --section Steps --body "1. Drain. 2. Deploy."` |
+| `remember` | Add a note. A note with the same name supersedes the active one. Without `--name` it is named after its title or its first words. `--type learning --topic <t>` appends to a topic's learnings | `brain remember --name rollback-order --project shop --body "Roll back the proxy first."` |
+| `edit` | Replace one section with `--section`, or the whole body without it or with `--force`. A section the note does not have goes to its end. Needs the `rev` from `get` | `brain edit index:12 --rev 3 --section Steps --body "1. Drain. 2. Deploy."` |
 | `forget` | Mark a note superseded and record why | `brain forget index:12 --rev 4 --reason "The proxy is gone"` |
 | `handoff` | Replace the project's handoff note with `--body` | `brain handoff --project shop --body "State, next steps, open questions."` |
 | `capture` | Append a timestamped bullet to today's daily note, or with `--inbox` drop a note in the inbox. Needs the owner token | `brain capture --inbox --url https://example.com/post "read later"` |

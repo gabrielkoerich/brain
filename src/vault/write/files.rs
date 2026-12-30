@@ -22,11 +22,11 @@ use crate::text::frontmatter::{carried, split_and_parse, split_raw};
 use crate::text::fsio::atomic_write;
 use crate::text::props::Props;
 use crate::text::redact::Redacted;
-use crate::text::scan::headings;
+use crate::text::scan::{Heading, heading_path_at, headings, parse_atx_heading};
 use crate::{
     LinkKind, parse,
     store::{db, tasks},
-    text::{meta, props},
+    text::{meta, props, section},
 };
 
 pub(super) fn archive_row(
@@ -821,9 +821,119 @@ pub(crate) fn ensure_trailing_nl(body: &str) -> String {
     body
 }
 
-pub(super) fn replace_section(body: &str, section: &str, replacement: &str) -> Option<String> {
+/// The body with the section replaced, or with a new section at its end when it has none of that name
+pub(super) fn put_section(body: &str, section: &str, text: &str) -> Result<String> {
+    let section = section.trim();
+    if section.starts_with('^') {
+        return Err(
+            BadQuery("edit takes a heading, not a ^id. Name the heading above it".into()).into(),
+        );
+    }
+
     let found = headings(body);
-    let index = found.iter().position(|heading| heading.text == section)?;
+    if let Some(index) = named_heading(body, &found, section) {
+        return Ok(replace_section(body, &found, index, text));
+    }
+
+    // Underlined, or in a quote or a list, where the end of its text is not clear
+    if section::headings(body)
+        .iter()
+        .any(|heading| same_text(&heading.text, section))
+    {
+        return Err(BadQuery(format!(
+            "the heading {section:?} is not a plain # heading, so replace the whole body instead"
+        ))
+        .into());
+    }
+
+    if bare_heading(section).trim_matches('#').trim().is_empty() {
+        return Err(BadQuery("section is not a heading".into()).into());
+    }
+
+    let name = bare_heading(section)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = body.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    let _ = write!(out, "## {name}\n\n{}\n", text.trim_matches('\n'));
+    Ok(out)
+}
+
+/**
+ * A match overwrites text, so it is stricter than the one of `get`: the text as written, without its
+ * case, or as a page shows it, then the slug when a slug was asked, then `A#B` with B under A
+ **/
+fn named_heading(body: &str, found: &[Heading], section: &str) -> Option<usize> {
+    let bare = bare_heading(section);
+    let shown = || {
+        let offsets = section::headings(body)
+            .into_iter()
+            .filter(|heading| same_text(&heading.text, bare))
+            .map(|heading| heading.range.start)
+            .collect::<Vec<_>>();
+        found
+            .iter()
+            .position(|heading| offsets.contains(&heading.offset))
+    };
+    let slug = || {
+        (bare.contains('-') && section::slugify(bare) == bare)
+            .then(|| {
+                found
+                    .iter()
+                    .position(|heading| section::slugify(&heading.text) == bare)
+            })
+            .flatten()
+    };
+    let under = || {
+        let (above, last) = bare.rsplit_once('#')?;
+        let above = above.rsplit('#').next().unwrap_or(above).trim();
+        found.iter().position(|heading| {
+            let path = heading_path_at(found, heading.offset);
+            let parents = path.split_last().map_or(&[][..], |(_, parents)| parents);
+            same_text(&heading.text, last.trim())
+                && parents.iter().any(|parent| same_text(parent, above))
+        })
+    };
+    found
+        .iter()
+        .position(|heading| heading.text == section)
+        .or_else(|| {
+            found
+                .iter()
+                .position(|heading| same_text(&heading.text, bare))
+        })
+        .or_else(shown)
+        .or_else(slug)
+        .or_else(under)
+}
+
+/// `## Setup` as `Setup`, and `C#` or `#tag` as they are
+fn bare_heading(section: &str) -> &str {
+    parse_atx_heading(section).map_or(section, |_| section.trim_start_matches('#').trim())
+}
+
+fn same_text(left: &str, right: &str) -> bool {
+    !right.is_empty() && left.to_lowercase() == right.to_lowercase()
+}
+
+/// Where a markdown parser ends the section. It sees an underlined heading, and a code fence that opens
+/// on a list line, which hides every later heading from the line scan
+fn parsed_end(body: &str, after: usize, level: u8) -> usize {
+    section::headings(body)
+        .into_iter()
+        .filter(|next| next.level <= level && next.range.start >= after)
+        .map(|next| {
+            let line = body[..next.range.start].rfind('\n').map_or(0, |at| at + 1);
+            (line, &body[line..next.range.start])
+        })
+        .find(|(_, before)| before.trim().is_empty())
+        .map_or(body.len(), |(line, _)| line)
+}
+
+fn replace_section(body: &str, found: &[Heading], index: usize, replacement: &str) -> String {
     let heading = &found[index];
     let after_heading = body[heading.offset..]
         .find('\n')
@@ -832,7 +942,8 @@ pub(super) fn replace_section(body: &str, section: &str, replacement: &str) -> O
         .iter()
         .skip(index + 1)
         .find(|next| next.level <= heading.level)
-        .map_or(body.len(), |next| next.offset);
+        .map_or(body.len(), |next| next.offset)
+        .min(parsed_end(body, after_heading, heading.level));
     let middle = replacement.trim_matches('\n');
     let mut out = String::new();
     out.push_str(&body[..after_heading]);
@@ -853,7 +964,7 @@ pub(super) fn replace_section(body: &str, section: &str, replacement: &str) -> O
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    Some(out)
+    out
 }
 
 fn is_external_link(target: &str) -> bool {
@@ -886,16 +997,97 @@ pub(super) fn push_archive_and_delete(
 #[cfg(test)]
 mod tests {
 
-    use super::replace_section;
+    use super::put_section;
+    use crate::store::errors::BadQuery;
+
+    fn put(body: &str, section: &str) -> String {
+        put_section(body, section, "\nnew text\n").unwrap()
+    }
 
     #[test]
-    fn replace_section_leaves_the_rest() {
+    fn a_replaced_section_leaves_the_rest() {
         let body = "# Title\n\n## Keep\n\nstay\n\n## Change\n\nold\n";
-        let next = replace_section(body, "Change", "new text").unwrap();
-        assert!(next.contains("## Keep"));
-        assert!(next.contains("stay"));
-        assert!(next.contains("new text"));
-        assert!(!next.contains("old"));
-        assert!(replace_section(body, "Missing", "x").is_none());
+        let next = put(body, "Change");
+        assert_eq!(
+            next,
+            "# Title\n\n## Keep\n\nstay\n\n## Change\n\nnew text\n"
+        );
+        for same in ["## change", " CHANGE ", "Title#Change"] {
+            assert_eq!(put(body, same), next, "{same}");
+        }
+        // Both hid the end of the section, and the text after it was lost
+        for (old, after) in [
+            ("1. ```sh\n   run\n   ```\n2. done", "## Next\n\nprecious\n"),
+            ("old", "Other\n=====\n\nprecious\n"),
+        ] {
+            let body = format!("## Steps\n\n{old}\n\n{after}");
+            assert_eq!(
+                put(&body, "Steps"),
+                format!("## Steps\n\nnew text\n\n{after}")
+            );
+        }
+        // A heading in a quote or a list is text of the section
+        for inner in ["> ## Quoted\n> said", "- ## Item\n  more"] {
+            let body = format!("## Steps\n\nold\n\n{inner}\n\ntail\n\n## Next\n\nstay\n");
+            assert_eq!(
+                put(&body, "Steps"),
+                "## Steps\n\nnew text\n\n## Next\n\nstay\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_heading_is_found_by_its_text_its_slug_or_its_parent() {
+        let body = "# A\n\n## Steps\n\none\n\n# B\n\n## Steps\n\ntwo\n\n## See [the plan](x.md)\n\nthree\n";
+        for (section, gone) in [
+            ("Steps", "one"),
+            ("B#Steps", "two"),
+            ("See [the plan](x.md)", "three"),
+            ("See the plan", "three"),
+            ("see-the-planxmd", "three"),
+        ] {
+            let next = put(body, section);
+            assert_eq!(next.matches("new text").count(), 1, "{section}");
+            for word in ["one", "two", "three"] {
+                assert_eq!(next.contains(word), word != gone, "{section}: {next}");
+            }
+        }
+    }
+
+    /// `get` finds a near name, and an edit of one would lose the text of another section
+    #[test]
+    fn a_near_name_never_replaces_another_section() {
+        for (section, heading) in [
+            ("C# notes", "## Notes"),
+            ("C++", "## C"),
+            ("c", "## C++"),
+            ("C#", "## 🎉"),
+            ("Zzz#Steps", "# A\n\n## Steps"),
+            ("Next steps!", "## Next steps"),
+        ] {
+            let body = format!("{heading}\n\nprecious\n");
+            assert_eq!(
+                put(&body, section),
+                format!("{body}\n## {section}\n\nnew text\n")
+            );
+        }
+        assert_eq!(put("", "### Two\nlines"), "## Two lines\n\nnew text\n");
+    }
+
+    #[test]
+    fn a_place_an_edit_cannot_replace_is_named_and_nothing_is_written_twice() {
+        for (section, body) in [
+            ("^abc", "one ^abc\n"),
+            ("##", "one\n"),
+            ("Setext", "Setext\n------\n\nold\n"),
+            ("Quoted", "> ## Quoted\n> said\n"),
+        ] {
+            assert!(
+                put_section(body, section, "new")
+                    .unwrap_err()
+                    .is::<BadQuery>(),
+                "{section}"
+            );
+        }
     }
 }

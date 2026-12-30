@@ -20,7 +20,7 @@ Each row is one decision, the alternative it replaced and what it costs. Every c
 
 | Decision | Rejected | Cost |
 |---|---|---|
-| A write with a stale `rev` fails with a conflict. Agents append or patch a section, and only the consolidator rewrites a note | Last write wins, which drops a change without a trace | A client must read again and retry |
+| A write with a stale `rev` fails with a conflict. Agents append, patch a section, or replace a body with the `rev` they read, and git keeps the old text | Last write wins, which drops a change without a trace | A client must read again and retry |
 | A write compares the file with the hash in its row first, and indexes the file when they differ, so a hand edit raises the `rev` | Trusting the row until the watcher indexes the edit, which lets a write with a current `rev` replace it. A conflict with no indexing, which gives the client a `rev` it cannot retry with | One more file read and hash on each write |
 | A handoff over a hand edit lands, and the inbox keeps the old text | A conflict, which fails the last call of a session with nobody left to read it | A copy to merge by hand |
 | The frontmatter of a handoff and of a saved memory file holds a hash of the note brain wrote, frontmatter included, which tells a hand edit | The `rev` of the last write in `events`, which a reindex deletes and which decay moves past. It serves only for a note from before the hash. A new column, which a reindex also loses | A hash line in the frontmatter. After the upgrade, an old handoff that decay marked stale gets one copy it did not need |

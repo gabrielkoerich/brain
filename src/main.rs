@@ -198,7 +198,8 @@ enum Command {
     },
     /// Add a note. The same name supersedes the active note
     Remember {
-        #[arg(long)]
+        /// The file name, made from the title or the first words when absent
+        #[arg(long, default_value = "", hide_default_value = true)]
         name: String,
         #[arg(long)]
         title: Option<String>,
@@ -233,7 +234,7 @@ enum Command {
         #[arg(long)]
         wait: bool,
     },
-    /// Replace one section, or the whole body with --force
+    /// Replace one section, or the whole body without --section
     Edit {
         /// Doc id, such as index:12
         id: String,

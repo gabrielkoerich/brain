@@ -11,7 +11,7 @@ Every change must keep these.
 - External sources (a notes folder, a blog, repo docs) are read-only, except sources marked `ui_writable`, which only the owner writes, from the UI or with an owner token through capture, `daily_append` and `note_create`. Nothing else in brain writes to them.
 - Scope and ACL filters run in SQL on every query. The exception is a check on rows already in memory, such as the property types and link targets, which uses `Access::allows_row`, and a test keeps it equal to `Access::sql`. A prompt, a tool argument or a client never widens them. `personal` and `finance` live in `personal.db`, a separate file.
 - Secrets are redacted before anything is stored, chunked or embedded.
-- A write with a stale `rev` fails with a conflict. Nothing overwrites a note silently. Agents append or patch a section, and only the consolidator rewrites a note.
+- A write with a stale `rev` fails with a conflict. Nothing overwrites a note silently. Agents append, patch a section, or replace a body with the `rev` they read.
 - Auto jobs archive, they never delete. Purge needs the owner token and is not exposed over MCP.
 - A dead or missing index returns an error, never an empty result.
 - A migration only goes forward. An older binary refuses a newer index, so the deploy restores the saved index when it rolls back. A new migration commits the previous release's fixture index with `just fixture-index <commit>`, and `tests/index_upgrade.rs` upgrades it.

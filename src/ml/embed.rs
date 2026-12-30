@@ -133,6 +133,14 @@ impl GemmaEmbedder {
         self
     }
 
+    /// Never loads. A real model fetches 300 MB, and a test that ends during its load can crash at exit
+    #[cfg(test)]
+    pub(crate) fn that_never_loads(device: Device, vram_bytes: usize) -> Self {
+        let mut embedder = Self::new(device, vram_bytes);
+        embedder.loader = Box::new(|_, _| bail!("no model in this test"));
+        embedder
+    }
+
     fn stopped(&self) -> bool {
         self.stop
             .as_ref()
