@@ -8,8 +8,8 @@ use rusqlite::{Transaction, params};
 use super::files::{
     body_of, caught_up, check_token, commit_files, commit_indexed, config, doc_id,
     ensure_trailing_nl, ensure_writable, file_of, gate, ledger_body, load_by_path, load_row,
-    log_event, log_ledger, log_redactions, other, parse_doc_id, pick, provenance, read_note,
-    replace_body, replace_section, rewrite, sha256_hex, vault_source, written_from,
+    log_event, log_ledger, log_redactions, other, parse_doc_id, pick, provenance, put_section,
+    read_note, replace_body, rewrite, sha256_hex, vault_source, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
 use super::{Conflict, Edit, Forget, MemoryFile, Planned, Row, WriteDeny, mark};
@@ -17,6 +17,7 @@ use crate::config::{Config, is_note_name};
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, Written};
 use crate::store::errors::{BadQuery, DocMissing, check_slug};
+use crate::store::index::title_of;
 use crate::store::sqlite::Db;
 use crate::text::frontmatter::upsert_fields;
 use crate::{
@@ -73,16 +74,13 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
     let file = file_of(config, &row.path)?;
     let old = fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
     let body = body_of(&old);
-    let new_body = if req.force {
-        ensure_trailing_nl(&req.body)
-    } else {
-        let section = req
-            .section
-            .as_deref()
-            .filter(|section| !section.is_empty())
-            .ok_or_else(|| BadQuery("section is missing".into()))?;
-        replace_section(&body, section, &req.body)
-            .ok_or_else(|| BadQuery("section not found".into()))?
+    let section = req
+        .section
+        .as_deref()
+        .filter(|section| !section.trim().is_empty() && !req.force);
+    let new_body = match section {
+        Some(section) => put_section(&body, section, &req.body),
+        None => ensure_trailing_nl(&req.body),
     };
     let now = clock::now_utc();
     let source_ref = provenance(&req.agent, &req.session);
@@ -97,12 +95,13 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
     );
     let mut redacted = redact::redact(&content);
     redacted.text = mark::restamp(&old, redacted.text);
+    let title = title_of(&file, &parse(&file, &redacted.text));
     let bytes = redacted.text.as_bytes().to_vec();
     let hash = sha256_hex(&bytes);
     let rev = row.rev + 1;
     tx.execute(
-        "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3, agent = ?4, source = ?5 WHERE id = ?6",
-        params![hash, rev, now, req.agent, source_ref, row.id],
+        "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3, agent = ?4, source = ?5, title = ?6 WHERE id = ?7",
+        params![hash, rev, now, req.agent, source_ref, title, row.id],
     )?;
     replace_body(&tx, other(cx, db), db, row.id, &bytes)?;
     let written = written_from(&row, db, rev, Vec::new());
@@ -455,11 +454,77 @@ mod tests {
 
     use crate::store::acl::Access;
     use crate::store::sqlite;
+    use crate::text::frontmatter;
     use crate::upkeep::ingest::ingest;
     use crate::vault::write::files::file_of;
     use crate::vault::write::remember::remember;
     use crate::vault::write::tests::{Tree, edit_req, remember_req};
     use crate::vault::write::{Conflict, Edit, Forget, WriteDeny, edit, forget};
+
+    #[test]
+    fn an_edit_is_never_refused_for_its_section() {
+        let tree = Tree::new();
+        let access = Access::all();
+        let note = remember(
+            &tree.writer,
+            &access,
+            remember_req("plan", "old words", "k1"),
+        )
+        .unwrap();
+        let read = || fs::read_to_string(file_of(&tree.config, &note.path).unwrap()).unwrap();
+        let mut req = edit_req(&note.id, 1, "Steps", "drain it", "k2");
+        assert_eq!(edit(&tree.writer, &access, req.clone()).unwrap().rev, 2);
+        assert!(
+            read().ends_with("old words\n\n## Steps\n\ndrain it\n"),
+            "{}",
+            read()
+        );
+
+        // A stale rev still conflicts, also for the whole body
+        req.section = None;
+        req.body = "# New\n\nwhole".into();
+        req.idempotency_key = "k3".into();
+        assert!(
+            edit(&tree.writer, &access, req.clone())
+                .unwrap_err()
+                .is::<Conflict>()
+        );
+        req.rev = 2;
+        req.idempotency_key = "k4".into();
+        assert_eq!(edit(&tree.writer, &access, req).unwrap().rev, 3);
+        assert_eq!(frontmatter::body(&read()).trim(), "# New\n\nwhole");
+    }
+
+    #[test]
+    fn an_edit_of_a_note_nobody_named_moves_its_title() {
+        let tree = Tree::new();
+        let file = tree.config.vault.join("projects/shop/Untitled.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "---\ncreated: 2026-10-01\n---\n\nfirst words here\n").unwrap();
+        ingest(&tree.config, &tree.writer).unwrap();
+        let row = || {
+            sqlite::open_reader(&tree.config.index_db())
+                .unwrap()
+                .query_row(
+                    "SELECT id, title, rev FROM docs WHERE path LIKE '%Untitled.md'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let (id, title, rev) = row();
+        assert_eq!(title, "2026-10-01 · first words here");
+        let mut req = edit_req(&format!("index:{id}"), rev, "", "other words now", "k1");
+        req.section = None;
+        edit(&tree.writer, &Access::all(), req).unwrap();
+        assert_eq!(row().1, "2026-10-01 · other words now");
+    }
 
     #[test]
     fn two_edits_with_the_same_rev_conflict() {

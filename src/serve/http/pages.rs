@@ -718,7 +718,12 @@ pub(super) async fn ui_create(
     Json(req): Json<CreateReq>,
 ) -> Response {
     ui_write(state, &headers, "ui create", move |state, access| {
-        let path = edit::note_path(&req.dir, &req.name)?;
+        let name = if req.name.trim().is_empty() {
+            edit::unnamed()
+        } else {
+            req.name
+        };
+        let path = edit::note_path(&req.dir, &name)?;
         let new = crate::vault::edit::New {
             template: req.template.as_deref().filter(|path| !path.is_empty()),
             ..Default::default()

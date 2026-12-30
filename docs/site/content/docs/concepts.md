@@ -86,6 +86,8 @@ At the start of a session an agent gets its **context**: the always-rules, the p
 
 Nightly upkeep runs two jobs. Decay scores notes and moves them through `stale` and `archived`. It starts as a dry run that only reports the moves it would make, until you set `[nightly] decay = "apply"`. Consolidate merges duplicates, fixes relative dates and compiles learnings. Upkeep archives and never deletes, and `brain restore` brings a note back.
 
+The title of a note is its `title`, else its `name`, else its first heading, else its file name. A file name that says nothing, such as `Untitled 3`, a time stamp or an id, gives way to the day and the first words of the text, such as `2026-12-30 · Call the accountant about the tax form`. The day comes from `created` or `date`, else from the file name, else from the older of the two dates the file has. brain only shows this title. It writes nothing into the note and does not rename the file.
+
 ## Sessions
 
 `brain collect` reads the session files of Claude Code, Codex, opencode and grok. It removes secrets and writes each session as one markdown file under `raw/` in the data folder, which brain indexes as the `sessions` source in the `project` scope. Sessions are read-only.

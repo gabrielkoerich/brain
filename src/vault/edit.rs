@@ -25,7 +25,7 @@ use crate::{
     LinkKind, clock, parse,
     read::tree,
     store::catalog,
-    text::{frontmatter, section},
+    text::{frontmatter, section, title},
 };
 
 /// The folder deleted notes move to, inside their source
@@ -140,13 +140,14 @@ fn check_rel(rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// The name of a new note nobody named, its time to the second
+pub fn unnamed() -> String {
+    clock::now_utc().replace('T', " ").replace([':', 'Z'], "")
+}
+
 /// Joins a folder and a typed name into a note path, adding `.md` when it is missing
 pub fn note_path(dir: &str, name: &str) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() {
-        return Err(bad("the name is empty"));
-    }
-
     let name = if config::is_note_name(name) {
         name.to_string()
     } else {
@@ -452,6 +453,10 @@ fn initial_text(
         },
     };
     let Some(bytes) = bytes else {
+        // A heading would be its title for good, and the first words make a better one
+        if title::is_placeholder(vars.title) {
+            return Ok(String::new());
+        }
         return Ok(format!("# {}\n\n", vars.title));
     };
     Ok(fill(&String::from_utf8_lossy(&bytes), vars))

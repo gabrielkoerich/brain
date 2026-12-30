@@ -22,10 +22,13 @@ use self::text::links::extract_links;
 pub use self::text::links::{Link, LinkKind};
 use self::text::marks::{summary_ranges, without_summaries};
 use self::text::scan::first_heading_text;
+use self::text::title::{dated, day_of, first_words, is_placeholder};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDoc {
     pub title: String,
+    /// The title is the first words of the text, and the note names no day to go before them
+    pub undated: bool,
     pub body: String,
     /// Bytes of the content before the body, so a chunk offset plus this is an offset in the file
     pub body_offset: usize,
@@ -69,12 +72,26 @@ pub fn parse_session(path: impl AsRef<Path>, content: &str) -> ParsedDoc {
 /// `cut` names the ranges of the body that no chunk and no link is read from
 fn parse_cut(path: &Path, content: &str, cut: fn(&str) -> Vec<Range<usize>>) -> ParsedDoc {
     let (fm, body) = split_and_parse(content);
-    let title = fm
-        .title
-        .clone()
-        .or_else(|| fm.name.clone())
-        .or_else(|| first_heading_text(&body))
-        .unwrap_or_else(|| title_from_path(path));
+    let stem = title_from_path(path);
+    let unnamed = is_placeholder(&stem);
+    // A template fills the file name in, so a title or a heading can repeat a name that says nothing
+    let given = [fm.title.clone(), fm.name.clone(), first_heading_text(&body)]
+        .into_iter()
+        .flatten()
+        .find(|title| !(title.trim().is_empty() || unnamed && *title == stem));
+    let (title, undated) = match given {
+        Some(title) => (title, false),
+        None if unnamed => {
+            let day = [fm.created.as_deref(), fm.date.as_deref(), Some(&stem)]
+                .into_iter()
+                .flatten()
+                .find_map(day_of);
+            let words = first_words(&body);
+            let title = dated(day.as_deref().unwrap_or_default(), &words);
+            (if title.is_empty() { stem } else { title }, day.is_none())
+        }
+        None => (stem, false),
+    };
 
     let summaries = cut(&body);
     let (links, mut chunks) = if summaries.is_empty() {
@@ -103,6 +120,7 @@ fn parse_cut(path: &Path, content: &str, cut: fn(&str) -> Vec<Range<usize>>) -> 
     let body_offset = content.len().saturating_sub(body.len());
     ParsedDoc {
         title,
+        undated,
         body,
         body_offset,
         name: fm.name,
@@ -276,6 +294,47 @@ mod tests {
         assert_eq!(doc.title, "untitled-note");
         assert_eq!(doc.chunks.len(), 1);
         assert_eq!(doc.chunks[0].heading_path, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_note_nobody_named_is_called_by_its_day_and_first_words() {
+        let words = "Call the accountant about the tax form today";
+        for (path, content, title, undated) in [
+            (
+                "notes/Untitled 3.md",
+                format!("---\ncreated: 2026-12-30T10:15:00Z\n---\n\n{words}\n"),
+                "2026-12-30 · Call the accountant about the tax form today",
+                false,
+            ),
+            (
+                "notes/202612301015.md",
+                words.to_string(),
+                "2026-12-30 · Call the accountant about the tax form today",
+                false,
+            ),
+            ("notes/Untitled.md", words.to_string(), words, true),
+            ("notes/Untitled.md", String::new(), "Untitled", true),
+            (
+                "notes/Untitled.md",
+                "---\ntitle: \"\"\n---\n\n# Taxes\n".into(),
+                "Taxes",
+                false,
+            ),
+            (
+                "notes/Untitled 2.md",
+                "---\ntitle: Untitled 2\ndate: 2026-12-30\n---\n\n# Untitled 2\n\nPaint the fence\n".into(),
+                "2026-12-30 · Paint the fence",
+                false,
+            ),
+            ("notes/Taxes.md", words.to_string(), "Taxes", false),
+        ] {
+            let doc = parse(path, &content);
+            assert_eq!(
+                (doc.title.as_str(), doc.undated),
+                (title, undated),
+                "{path}"
+            );
+        }
     }
 
     #[test]

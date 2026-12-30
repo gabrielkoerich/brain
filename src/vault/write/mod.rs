@@ -68,6 +68,8 @@ impl error::Error for WriteDeny {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Remember {
+    /// The file name, made from the title or the first words when it is empty
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub title: Option<String>,

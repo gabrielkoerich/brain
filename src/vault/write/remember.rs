@@ -20,7 +20,10 @@ use crate::store::errors::{BadQuery, check_slug};
 use crate::text::entries::{Candidate, MERGE_SIMILARITY, similarity};
 use crate::text::frontmatter::split_and_parse;
 use crate::text::marks::REVIEW_TYPE;
-use crate::{clock, text::redact};
+use crate::{
+    clock,
+    text::{redact, title},
+};
 
 struct RememberJob {
     req: Remember,
@@ -28,7 +31,51 @@ struct RememberJob {
     fail_before_commit: bool,
 }
 
+/// Any name becomes a file name. One made from the text ends in its hash, so it never supersedes
+/// another note that starts with the same words
+fn named(mut req: Remember) -> Remember {
+    if check_slug(&req.name, "name").is_ok() {
+        return req;
+    }
+
+    let given = req.title.take().filter(|title| !title.trim().is_empty());
+    let asked = req.name.trim().to_string();
+    let slug = file_slug(&asked);
+    if slug.is_empty() {
+        let title = given
+            .or((!asked.is_empty()).then_some(asked))
+            .unwrap_or_else(|| title::dated(&clock::today_date(), &title::first_words(&req.body)));
+        let hash = sha256_hex(req.body.as_bytes());
+        req.name = [file_slug(&title).as_str(), &hash[..8]]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        req.title = Some(title);
+    } else {
+        req.name = slug;
+        req.title = Some(given.unwrap_or(asked));
+    }
+    req
+}
+
+fn file_slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    out.trim_matches(['-', '_']).to_string()
+}
+
 pub fn remember(writer: &Writer, access: &Access, req: Remember) -> Result<Written> {
+    let req = named(req);
     if let Some(topic) = &req.topic {
         if req.doc_type.as_deref() != Some("learning") {
             return Err(BadQuery("topic needs type learning".into()).into());
@@ -346,7 +393,7 @@ mod tests {
         Tree, VECTOR_DIM, VECTOR_MODEL, edit_req, remember_req, statuses,
     };
     use crate::vault::write::{Approve, Forget, WriteDeny, approve, edit, forget};
-    use crate::{store::sqlite, text::redact};
+    use crate::{clock, parse, store::sqlite, text::redact};
 
     #[test]
     fn a_learning_with_a_topic_appends_an_entry_each_call() {
@@ -368,6 +415,48 @@ mod tests {
             .join("projects/p/learnings/deploy/entries.md");
         let text = fs::read_to_string(path).unwrap();
         assert_eq!(text.matches("\n## ").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_note_with_no_name_or_a_loose_one_is_kept_and_named() {
+        let tree = Tree::new();
+        let access = Access::all();
+        let day = clock::today_date();
+        let words = "Roll back the proxy first and then the app";
+        let titled = |name: &str, title: Option<&str>, body: &str, key: &str| {
+            let mut req = remember_req(name, body, key);
+            req.title = title.map(str::to_string);
+            let written = remember(&tree.writer, &access, req).unwrap();
+            let text = fs::read_to_string(file_of(&tree.config, &written.path).unwrap()).unwrap();
+            let file = written.path.rsplit('/').next().unwrap().to_string();
+            (file, parse("x.md", &text).title, written.superseded)
+        };
+        let (file, title, _) = titled("", None, words, "k1");
+        assert_eq!(
+            title,
+            format!("{day} · Roll back the proxy first and then the")
+        );
+        assert!(
+            file.starts_with(&format!("{day}-roll-back-the-proxy")),
+            "{file}"
+        );
+        // The same first words with another text is another note
+        let more = "Roll back the proxy first and then the cache, the queue, the workers and the disks of each host";
+        let (other, _, superseded) = titled(" ", None, more, "k2");
+        assert_ne!(other, file);
+        assert_eq!(superseded, Vec::<String>::new());
+
+        let (file, title, _) = titled("", Some("Order of a deploy"), "one two", "k3");
+        assert!(file.starts_with("order-of-a-deploy-"), "{file}");
+        assert_eq!(title, "Order of a deploy");
+        let (file, title, _) = titled("../Deploy Order!", None, "three four", "k4");
+        assert_eq!(
+            (file.as_str(), title.as_str()),
+            ("deploy-order.md", "../Deploy Order!")
+        );
+        let (file, title, _) = titled("日本", None, "five six", "k5");
+        assert_eq!(title, "日本");
+        assert_eq!(file.len(), "12345678.md".len(), "{file}");
     }
 
     #[test]

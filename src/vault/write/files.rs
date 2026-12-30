@@ -821,9 +821,39 @@ pub(crate) fn ensure_trailing_nl(body: &str) -> String {
     body
 }
 
-pub(super) fn replace_section(body: &str, section: &str, replacement: &str) -> Option<String> {
+/// The body with the section replaced, or with a new section at its end when it has none of that name
+pub(super) fn put_section(body: &str, section: &str, text: &str) -> String {
+    if let Some(next) = replace_section(body, section, text) {
+        return next;
+    }
+
+    let name = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = name.trim_start_matches('#').trim();
+    let mut out = body.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    // A `^id` names a block, which makes no heading
+    if !name.is_empty() && !name.starts_with('^') {
+        let _ = write!(out, "## {name}\n\n");
+    }
+    out.push_str(text.trim_matches('\n'));
+    out.push('\n');
+    out
+}
+
+/// A heading is found as written, else without its case and its `#` marks
+fn replace_section(body: &str, section: &str, replacement: &str) -> Option<String> {
     let found = headings(body);
-    let index = found.iter().position(|heading| heading.text == section)?;
+    let bare = section.trim().trim_start_matches('#').trim().to_lowercase();
+    let index = found
+        .iter()
+        .position(|heading| heading.text == section)
+        .or_else(|| {
+            found
+                .iter()
+                .position(|heading| heading.text.to_lowercase() == bare)
+        })?;
     let heading = &found[index];
     let after_heading = body[heading.offset..]
         .find('\n')
@@ -886,7 +916,7 @@ pub(super) fn push_archive_and_delete(
 #[cfg(test)]
 mod tests {
 
-    use super::replace_section;
+    use super::{put_section, replace_section};
 
     #[test]
     fn replace_section_leaves_the_rest() {
@@ -897,5 +927,19 @@ mod tests {
         assert!(next.contains("new text"));
         assert!(!next.contains("old"));
         assert!(replace_section(body, "Missing", "x").is_none());
+        assert_eq!(replace_section(body, "## change", "new text"), Some(next));
+    }
+
+    #[test]
+    fn a_section_the_note_does_not_have_goes_to_its_end() {
+        let body = "# Title\n\nkept\n";
+        for (section, want) in [
+            ("Steps", "# Title\n\nkept\n\n## Steps\n\nnew\n"),
+            ("### Two\nlines", "# Title\n\nkept\n\n## Two lines\n\nnew\n"),
+            ("^abc123", "# Title\n\nkept\n\nnew\n"),
+        ] {
+            assert_eq!(put_section(body, section, "\nnew\n"), want);
+        }
+        assert_eq!(put_section("", "Steps", "new"), "## Steps\n\nnew\n");
     }
 }

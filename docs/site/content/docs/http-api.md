@@ -105,7 +105,7 @@ Each write body carries `agent`, `session` and `idempotency_key`. A second reque
 
 ### `POST /api/v1/remember`
 
-Write a new note. A note with the same `name` supersedes the active one. `type`, `title`, `project` and `topic` are optional.
+Write a new note. A note with the same `name` supersedes the active one. `name`, `type`, `title`, `project` and `topic` are optional. Without a `name` the file is named after the title, else the day and the first words, and it never supersedes a note by name. A `name` that is no slug becomes one, such as `Deploy order` to `deploy-order`.
 
 ```sh
 curl -H "authorization: Bearer $BRAIN_TOKEN" -H "content-type: application/json" \
@@ -119,7 +119,7 @@ curl -H "authorization: Bearer $BRAIN_TOKEN" -H "content-type: application/json"
 
 ### `POST /api/v1/edit`
 
-Replace one section, or the whole body with `"force": true`. `rev` comes from `GET /api/v1/docs/{id}`, and a stale one answers `409`.
+Replace one section, or the whole body without `section` or with `"force": true`. A section the note does not have goes to its end. `rev` comes from `GET /api/v1/docs/{id}`, and a stale one answers `409`.
 
 ```sh
 curl -H "authorization: Bearer $BRAIN_TOKEN" -H "content-type: application/json" \
