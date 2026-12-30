@@ -288,7 +288,11 @@ fn restore_git(
         bytes: Some(bytes),
     }])?;
     let restored = index_paths(&index, &personal, config, source, &[file]).and_then(|embeds| {
-        let &(db, doc_id) = embeds.first().context("the note has no row")?;
+        // A row that never saw the file go matches it again, so there is nothing to embed
+        let (db, doc_id) = match embeds.first() {
+            Some(&fresh) => fresh,
+            None => row_at(&index, &personal, path)?.context("the note has no row")?,
+        };
         let tx = match db {
             Db::Index => &index,
             Db::Personal => &personal,
@@ -318,6 +322,20 @@ fn restore_git(
         restore_files(&saved);
     }
     restored
+}
+
+fn row_at(index: &Connection, personal: &Connection, path: &str) -> Result<Option<(Db, i64)>> {
+    for (db, conn) in [(Db::Index, index), (Db::Personal, personal)] {
+        let id = conn
+            .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(id) = id {
+            return Ok(Some((db, id)));
+        }
+    }
+    Ok(None)
 }
 
 /// The path of the newest prune of `id`. A purge after it means the owner wanted it gone for good

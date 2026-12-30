@@ -1117,6 +1117,27 @@ fn a_secret_in_a_pruned_file_stays_out_of_the_index_when_git_restores_it() {
     assert_eq!((kept, leaked), (1, 0));
 }
 
+#[test]
+fn restore_reads_git_for_a_deleted_note_the_index_still_holds() {
+    let tree = Tree::new();
+    let day = format_day(today());
+    for scope in ["global", "personal"] {
+        let rel = format!("global/{scope}.md");
+        let text = note(scope, "doc", "active", &day, "", "Kept words.")
+            .replace("scope: global", &format!("scope: {scope}"));
+        write_note(&tree.vault, &rel, &text);
+        ingest(&tree.config, &tree.writer).unwrap();
+        let id = doc_id(&tree.config, &rel);
+        assert_eq!(id.starts_with("personal:"), scope == "personal", "{id}");
+        tree.writer.flush_git().unwrap();
+        fs::remove_file(tree.vault.join(&rel)).unwrap();
+        let written = restore(&tree.writer, &id).unwrap();
+        assert_eq!((written.id, written.status.as_str()), (id, "active"));
+        let back = fs::read_to_string(tree.vault.join(&rel)).unwrap();
+        assert!(back.contains("Kept words."), "{back}");
+    }
+}
+
 fn doc_id(config: &Config, suffix: &str) -> String {
     for (db, path) in [
         (Db::Index, config.index_db()),
