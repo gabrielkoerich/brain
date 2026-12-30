@@ -64,9 +64,10 @@ Restoring a vault and sources without `index.db` loses the tokens, so every clie
 ## Upgrade
 
 1. Copy `index.db` and `personal.db` aside.
-2. Replace the binary or rebuild the image, then restart brain.
+2. Run `brain lint --scopes` with the new binary, on the host that holds the notes. It lists the notes whose scope the new release reads in another way than the frontmatter spells it, and it changes nothing. Mend the ones that agents must keep reading.
+3. Replace the binary or rebuild the image, then restart brain.
 
-A new release can carry a database migration, which runs when brain opens the index. Migrations only go forward. An older binary refuses an index that a newer one migrated, with `index schema N is newer than this binary`. To roll back, stop brain, put the copies from step 1 back and start the older binary.
+A new release can carry a database migration, which runs when brain opens the index. Migrations only go forward. An older binary refuses an index that a newer one migrated, with `index schema N is newer than this binary`. To roll back, stop brain, put the copies from step 1 back and start the older binary. An older binary also refuses to start with a `brain.toml` key it does not know, such as `extra_folders`, so take out the keys you added for the newer release first.
 
 The search models record their name and dimension with each vector. When a release changes the model, brain ignores the old vectors and embeds again in the background, and search uses keywords for the passages that wait.
 
@@ -85,6 +86,7 @@ An index from before passages stored their place in the file gets it once, after
 | `vector_share` | The share of passages that have a vector of the current model |
 | `rerank` | `cuda`, `cpu`, `skipped (gpu busy)`, `off (cuda failed)` or `off (load failed)` |
 | `rerank_model` | The reranker in use, as `[search] reranker` names it |
+| `wrong_scopes` | Notes whose frontmatter names a scope brain does not take as it is, or hides an always-rule. `brain lint` lists them. Docs of a repository do not count |
 | `jobs` | Each background job: its last success, its last error and whether it runs now |
 | `searches` | Counts, such as searches slower than `[search] slow_ms` |
 | `access` | `simple` when the server runs with no `acl.toml`, so every valid token has full access, else `acl`. See [Access](@/docs/access.md#simple-mode) |
@@ -99,7 +101,7 @@ Agents never lose a write because the server is down.
 - `brain remember`, `edit`, `forget` and `handoff` save the write to the spool in the state folder and return. A background sender delivers the spool in order, and retries with a longer wait each time.
 - The MCP bridge does the same for every write tool, and answers the agent at once with `queued, sending to brain in the background (<key>)`. While the server did not answer, a write that was sent first prints `queued locally, brain is unreachable, it is sent when brain is back (<key>)`. A write the server later refuses moves to `spool/rejected/writes/` with a `.reason` file beside it, and the bridge tells the agent on its next tool call.
 - The Claude Code hooks push sessions through the same spool.
-- A spooled edit whose `rev` went stale meanwhile does not overwrite anything. brain parks its body in the vault's `inbox/` as `conflict-<hash>.md`, for you to merge, and the bridge tells the agent on its next tool call.
+- A spooled edit whose `rev` went stale meanwhile, also by an edit you made by hand, does not overwrite anything. brain parks its body in the vault's `inbox/` as `conflict-<hash>.md`, for you to merge, and the bridge tells the agent on its next tool call.
 - Reads fail while the server is down, with a message that says so.
 
 `brain collect --status` prints how many writes wait and the oldest one's time. `brain save` sends the spool now.

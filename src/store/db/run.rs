@@ -614,17 +614,17 @@ fn dispatch(cx: DispatchCx<'_>, cmd: Command) {
             };
             let out = job.apply(&cx);
             keeper.refresh(index, personal);
-            if out.result.is_ok() {
-                if out.changed
-                    && let Some(git) = git.as_mut()
-                {
-                    git.dirty = true;
-                    jobs.mark_dirty();
-                }
-                if let Some((model, dim)) = model {
-                    for (db, id) in out.embeds {
-                        queue.add_doc(pick(index, personal, db), db, id, model, dim);
-                    }
+            if out.result.is_ok()
+                && out.changed
+                && let Some(git) = git.as_mut()
+            {
+                git.dirty = true;
+                jobs.mark_dirty();
+            }
+            // A refused write can still have indexed the hand edit it was refused for
+            if let Some((model, dim)) = model {
+                for (db, id) in out.embeds {
+                    queue.add_doc(pick(index, personal, db), db, id, model, dim);
                 }
             }
             let _ = reply.send(out.result);

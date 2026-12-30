@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -13,9 +13,9 @@ pub(crate) fn bridge(url: Option<String>, project: Option<String>) -> anyhow::Re
         .context("BRAIN_URL is missing, and --url was not given")?;
     let project = project.or_else(project::current);
     let mut bridge = Bridge::new(&base, &brain_token()?, project).with_spool(Spool::from_env());
-    let stdin = io::stdin();
+    // The bridge reads on a thread of its own, which a stdin lock cannot move to
     let stdout = io::stdout();
-    bridge.run(stdin.lock(), stdout.lock())
+    bridge.run(BufReader::new(io::stdin()), stdout.lock())
 }
 
 /**

@@ -1,3 +1,5 @@
+use std::iter;
+
 use anyhow::Result;
 use regex::Regex;
 
@@ -16,6 +18,7 @@ pub struct Day {
     pub date: String,
     pub id: String,
     pub path: String,
+    pub title: String,
 }
 
 /// What a daily note page shows around the note
@@ -24,6 +27,8 @@ pub struct Nav {
     pub date: String,
     pub prev: Option<Day>,
     pub next: Option<Day>,
+    /// Every note of the date, the open one included
+    pub same_day: Vec<Day>,
     pub month: Month,
 }
 
@@ -51,6 +56,14 @@ pub fn source(config: &Config) -> &str {
 
 pub fn folder(config: &Config) -> &str {
     config.daily.folder.trim_matches('/')
+}
+
+/// The daily folder, then the extra folders, which are only read
+pub fn calendar_folders(config: &Config) -> Vec<&str> {
+    let extra = config.daily.extra_folders.iter();
+    iter::once(folder(config))
+        .chain(extra.map(|folder| folder.trim_matches('/')))
+        .collect()
 }
 
 /// Today's date in UTC
@@ -90,9 +103,12 @@ pub fn file_name(config: &Config, date: &str) -> String {
         .replace('*', "daily")
 }
 
-/// The date a file name in the daily folder stands for
+/// The date a file name in a calendar folder stands for
 pub fn date_of_name(config: &Config, name: &str) -> Option<String> {
-    let (pattern, order) = matcher(&config.daily.format);
+    matched_date(&matcher(&config.daily.format), name)
+}
+
+fn matched_date((pattern, order): &(Regex, Vec<usize>), name: &str) -> Option<String> {
     let caps = pattern.captures(name)?;
     let mut parts = ["", "", ""];
     for (group, part) in order.iter().enumerate() {
@@ -102,14 +118,14 @@ pub fn date_of_name(config: &Config, name: &str) -> Option<String> {
     valid_date(&date).then_some(date)
 }
 
-/// The date of a daily note path, None for any other note
+/// The date of a note in one of the calendar folders, None for any other note
 pub fn date_of(config: &Config, path: &str) -> Option<String> {
-    let rest = path.strip_prefix(folder(config))?.strip_prefix('/')?;
-    if rest.contains('/') {
+    let (dir, name) = path.rsplit_once('/')?;
+    if !calendar_folders(config).contains(&dir) {
         return None;
     }
 
-    date_of_name(config, rest)
+    date_of_name(config, name)
 }
 
 /// The format as a regex, and which date part each capture group holds: 0 year, 1 month, 2 day
@@ -144,44 +160,67 @@ fn matcher(format: &str) -> (Regex, Vec<usize>) {
     (pattern, order)
 }
 
-/// Every daily note the viewer can read, by date, then path
-pub fn days(config: &Config, access: &Access) -> Result<Vec<Day>> {
-    let dir = folder(config);
-    if config.source(source(config)).is_none() {
+/// The dated notes in `folders` the viewer can read, by date, then folder in the order given, then path
+fn days(config: &Config, access: &Access, folders: &[&str]) -> Result<Vec<Day>> {
+    let mut dirs = folders.to_vec();
+    dirs.retain(|dir| {
+        let source = dir.split('/').next().unwrap_or_default();
+        config.source(source).is_some()
+    });
+    if dirs.is_empty() {
         return Ok(Vec::new());
     }
 
     let (grants, grant_args) = access.sql();
     let sql = renumber(
-        &format!("SELECT d.id, d.path FROM docs d WHERE d.path >= ?1 AND d.path < ?2{grants}"),
+        &format!(
+            "SELECT d.id, d.path, d.title FROM docs d WHERE d.path >= ?1 AND d.path < ?2{grants}"
+        ),
         3,
     );
+    let format = matcher(&config.daily.format);
     let mut out = Vec::new();
     for (db, conn) in open_dbs(config, access)? {
-        let mut args = vec![format!("{dir}/"), format!("{dir}0")];
-        args.extend(grant_args.iter().cloned());
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, path) = row?;
-            if let Some(date) = date_of(config, &path) {
-                out.push(Day {
-                    date,
-                    id: format!("{db}:{id}"),
-                    path,
-                });
+        for (rank, dir) in dirs.iter().enumerate() {
+            let mut args = vec![format!("{dir}/"), format!("{dir}0")];
+            args.extend(grant_args.iter().cloned());
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, path, title) = row?;
+                let name = path
+                    .strip_prefix(dir)
+                    .and_then(|rest| rest.strip_prefix('/'));
+                if let Some(date) = name.and_then(|name| matched_date(&format, name)) {
+                    let id = format!("{db}:{id}");
+                    out.push((
+                        rank,
+                        Day {
+                            date,
+                            id,
+                            path,
+                            title,
+                        },
+                    ));
+                }
             }
         }
     }
-    out.sort_by(|a, b| (&a.date, &a.path).cmp(&(&b.date, &b.path)));
-    Ok(out)
+    out.sort_by(|(a_rank, a), (b_rank, b)| {
+        (&a.date, a_rank, &a.path).cmp(&(&b.date, b_rank, &b.path))
+    });
+    Ok(out.into_iter().map(|(_, day)| day).collect())
 }
 
-/// The first daily note for `date`
+/// The first note for `date` in the daily folder, never one from an extra folder
 pub fn find(config: &Config, access: &Access, date: &str) -> Result<Option<Day>> {
-    Ok(days(config, access)?
+    Ok(days(config, access, &[folder(config)])?
         .into_iter()
         .find(|day| day.date == date))
 }
@@ -223,7 +262,7 @@ pub fn append(
     edit::append(config, writer, access, &path, text, key)
 }
 
-/// The previous and next daily notes and the month of a daily note, None for any other note
+/// The neighbor days, the notes of the same day and the month of a calendar note, None for any other
 pub fn nav(config: &Config, access: &Access, path: &str) -> Result<Option<Nav>> {
     let Some(date) = date_of(config, path) else {
         return Ok(None);
@@ -231,9 +270,16 @@ pub fn nav(config: &Config, access: &Access, path: &str) -> Result<Option<Nav>> 
     let Some((year, month, _)) = parse_date(&date) else {
         return Ok(None);
     };
-    let days = days(config, access)?;
-    let prev = days.iter().rev().find(|day| day.date < date).cloned();
+    let days = days(config, access, &calendar_folders(config))?;
+    let before = days.iter().rfind(|day| day.date < date);
+    // The first note of that day, the one the grid links to
+    let prev = before.and_then(|last| days.iter().find(|day| day.date == last.date).cloned());
     let next = days.iter().find(|day| day.date > date).cloned();
+    let same_day = days
+        .iter()
+        .filter(|day| day.date == date)
+        .cloned()
+        .collect();
     let prefix = &date[..8];
     let mut notes: Vec<(u32, String)> = Vec::new();
     for day in days.iter().filter(|day| day.date.starts_with(prefix)) {
@@ -256,6 +302,7 @@ pub fn nav(config: &Config, access: &Access, path: &str) -> Result<Option<Nav>> 
         date,
         prev,
         next,
+        same_day,
         month: Month {
             year,
             month,
@@ -355,6 +402,21 @@ mod tests {
     }
 
     #[test]
+    fn an_extra_folder_is_checked_like_the_folder_and_named_once() {
+        for (extra, ok) in [
+            (r#"["vault/journal", "notes/log"]"#, true),
+            (r#"["journal"]"#, false),
+            (r#"["vault/journal", "vault/journal/"]"#, false),
+            (r#"["notes/journal"]"#, false),
+        ] {
+            let parsed = config::parse(&format!(
+                "vault = \"v\"\ndata_dir = \"d\"\nsources = []\n[daily]\nextra_folders = {extra}"
+            ));
+            assert_eq!(parsed.is_ok(), ok, "{extra}: {parsed:?}");
+        }
+    }
+
+    #[test]
     fn the_month_grid_marks_days_with_notes_and_the_links_skip_empty_days() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path(), "");
@@ -380,6 +442,76 @@ mod tests {
         let found = find(&config, &all, "2026-10-07").unwrap().unwrap();
         assert_eq!(found.path, "notes/journal/2026-10-07-later.md");
         assert_eq!(find(&config, &all, "2026-10-08").unwrap(), None);
+    }
+
+    #[test]
+    fn every_note_of_a_day_is_listed_and_the_links_go_to_other_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "");
+        for open in ["2026-10-07-later.md", "2026-10-07-wed.md"] {
+            let nav = nav_for(&config, &format!("notes/journal/{open}"));
+            assert_eq!(
+                paths(&nav.same_day),
+                [
+                    "notes/journal/2026-10-07-later.md",
+                    "notes/journal/2026-10-07-wed.md"
+                ]
+            );
+            assert_eq!(nav.prev.unwrap().date, "2026-10-03");
+            assert_eq!(nav.next.unwrap().date, "2026-11-02");
+        }
+        // The previous link and the grid open the same note of a day
+        let mon = nav_for(&config, "notes/journal/2026-11-02-mon.md");
+        assert_eq!(mon.prev.unwrap().path, "notes/journal/2026-10-07-later.md");
+    }
+
+    #[test]
+    fn extra_folders_join_the_calendar_and_no_write_goes_to_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("vault/journal");
+        fs::create_dir_all(&journal).unwrap();
+        fs::write(journal.join("2026-10-07-daily.md"), "# Own\n").unwrap();
+        fs::write(journal.join("2026-10-09-daily.md"), "# Own\n").unwrap();
+        let mut config = config(
+            dir.path(),
+            "[daily]\nfolder = \"vault/journal\"\nextra_folders = [\"/notes/journal/\"]",
+        );
+        for source in &mut config.sources {
+            source.ui_writable = source.name == "vault";
+        }
+        let all = Access::all();
+
+        // The page of a note in the extra folder has the calendar, and the daily folder comes first
+        let wed = nav_for(&config, "notes/journal/2026-10-07-wed.md");
+        assert_eq!(
+            paths(&wed.same_day),
+            [
+                "vault/journal/2026-10-07-daily.md",
+                "notes/journal/2026-10-07-later.md",
+                "notes/journal/2026-10-07-wed.md"
+            ]
+        );
+        assert_eq!(wed.month.notes[1], (7, wed.same_day[0].id.clone()));
+        let days: Vec<u32> = wed.month.notes.iter().map(|(day, _)| *day).collect();
+        assert_eq!(days, [3, 7, 9]);
+        assert_eq!(wed.prev.unwrap().path, "notes/journal/2026-10-03-sat.md");
+        assert_eq!(wed.next.unwrap().path, "vault/journal/2026-10-09-daily.md");
+
+        // The 3rd has a note only in the extra folder, which capture must leave alone
+        let extra = dir.path().join("notes/journal/2026-10-03-sat.md");
+        let before = fs::read_to_string(&extra).unwrap();
+        assert_eq!(find(&config, &all, "2026-10-03").unwrap(), None);
+        let writer = Writer::open(&config).unwrap();
+        let date = Some("2026-10-03");
+        let saved = append(&config, &writer, &all, date, "- 09:00 mine", None).unwrap();
+        assert_eq!(saved.path, "vault/journal/2026-10-03-daily.md");
+        assert_eq!(fs::read_to_string(&extra).unwrap(), before);
+        let found = find(&config, &all, "2026-10-03").unwrap().unwrap();
+        assert_eq!(found.path, saved.path);
+    }
+
+    fn paths(days: &[Day]) -> Vec<&str> {
+        days.iter().map(|day| day.path.as_str()).collect()
     }
 
     fn nav_for(config: &Config, path: &str) -> Nav {

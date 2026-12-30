@@ -304,6 +304,7 @@ mod tests {
             url_template: None,
             read_only: true,
             ui_writable: false,
+            forced_scopes: Vec::new(),
         }
     }
 

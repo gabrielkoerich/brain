@@ -135,6 +135,8 @@ pub(super) async fn search(
     let limit = params.limit.unwrap_or(10).clamp(1, MAX_LIMIT);
     let detailed = search::detailed(params.detail.as_deref(), limit).map_err(classify)?;
     let filters = Filters {
+        hide_agents: Vec::new(),
+        reviews: false,
         scope: params.scope,
         project: params.project,
         source: params.source,
@@ -448,8 +450,15 @@ pub(super) async fn put_session(
         let access = authed(&state, &token)?;
         collect_access(&access)?;
         let (agent, id) = (req.agent.clone(), req.id.clone());
-        let result = session::receive(&state.config, &state.writer, req).map_err(classify)?;
-        if result.written {
+        let result = session::receive_as(&state.config, &state.writer, &access, req, &|| {
+            state
+                .distill
+                .note_pusher(&state.config, &agent, &id, &access);
+        })
+        .map_err(classify)?;
+        // A configured agent pushes a stream of its own, such as screen text, and no coding session.
+        // Distilling it would write learnings and could replace a project's handoff
+        if result.written && state.config.session_agent(&agent).is_none() {
             state.distill.push(&agent, &id);
         }
 
@@ -484,6 +493,12 @@ pub(super) async fn queue_distill(
     let queued = spawn_blocking(move || {
         let access = authed(&state, &token)?;
         collect_access(&access)?;
+        // Nothing is queued for a configured agent, whose sessions are never distilled
+        if state.config.session_agent(&req.agent).is_some() {
+            return Ok(false);
+        }
+
+        session::check_stored(&state.config, &access, &req.agent, &req.id).map_err(classify)?;
         state
             .distill
             .push_if_new(&state.writer, &req.agent, &req.id)

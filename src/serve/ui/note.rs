@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use axum::response::Html;
 
-use super::day::{day_links, month_grid};
+use super::day::{day_links, day_notes, month_grid};
 use super::session::session_body;
 use super::{
     NoteView, Page, Side, crumbs, doc_link, esc, highlight, layout, project_link, version,
@@ -57,6 +57,7 @@ pub(crate) fn note(note: &Note, view: &NoteView, links: &dyn Links, side: &Side)
     if let Some(nav) = &view.daily {
         main.push_str(&day_links(nav));
         info.push_str(&month_grid(&nav.month, &nav.date));
+        info.push_str(&day_notes(nav, &note.id));
     }
     if session {
         main.push_str(&bad_yaml);

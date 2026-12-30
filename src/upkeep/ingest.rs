@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Config, Source};
 use crate::store::catalog::{self, Snapshot, broken_dst, is_external, resolved_dst};
-use crate::store::db::Writer;
+use crate::store::db::{Apply, ApplyCx, ApplyOut, RowMoved, Writer};
 use crate::store::errors::Unreadable;
 use crate::store::index::{
-    Grew, Indexed, Tail, db_for, doc_hash, indexed_file, prepare, read_text, row_scope, sha256_hex,
-    skip_vault_path,
+    Grew, Indexed, Tail, db_for, doc_hash, index_now, indexed_file, prepare, read_text, row_always,
+    row_scope, sha256_hex, skip_vault_path, wrong_scope,
 };
 use crate::store::jobs::{Findings, Outcome, SourceMissing};
 use crate::store::sqlite::{self, Db, open_reader};
@@ -21,6 +21,7 @@ use crate::text::marks::summary_ranges;
 use crate::upkeep::probe::{Answer, WAIT};
 use crate::vault::compaction;
 use crate::vault::session::TailJob;
+use crate::vault::write::{finish, nothing_written};
 use crate::{
     LinkKind, parse,
     text::{frontmatter, redact},
@@ -247,6 +248,8 @@ struct Pass {
     deferred: Vec<PathBuf>,
     /// Files a full pass walked, per source, which `/health` compares with the rows held
     walked: Vec<(String, u64)>,
+    /// Each file the pass read or found gone, and whether its scope is wrong
+    scopes: Vec<(String, bool)>,
 }
 
 impl Pass {
@@ -266,6 +269,7 @@ impl Pass {
             }
         }
         self.walked.extend(step.walked);
+        self.scopes.extend(step.scopes);
         if let Some(more) = step.unreadable {
             match &mut self.unreadable {
                 Some(known) => known.absorb(more),
@@ -293,6 +297,7 @@ fn report(writer: &Writer, only: Option<&[String]>, result: Result<Pass>) -> Res
         &Findings {
             missing: Some((only, &pass.missing)),
             walked: &pass.walked,
+            scopes: &pass.scopes,
             unjudged: None,
         },
     );
@@ -518,6 +523,7 @@ fn index_only(
         })
         .collect();
     let mut tails = Vec::new();
+    let mut scopes = Vec::new();
     // Session docs whose indexed text holds a compaction summary, for the handoff
     let mut summarized = Vec::new();
     for (source, file) in &plan.files {
@@ -553,6 +559,12 @@ fn index_only(
             stats.skipped += 1;
             continue;
         };
+        if source.name != config::SESSIONS {
+            scopes.push((
+                path_key.clone(),
+                !source.is_repo() && wrong_scope(source, file, &text).is_some(),
+            ));
+        }
         // A session row from before tail hashes holds the file's sha, which still says unchanged
         let rows = existing.get(&path_key);
         if unchanged(source, file, &hash, &text, rows)
@@ -579,7 +591,8 @@ fn index_only(
         if lane.is_some() && source.name == config::SESSIONS && !summary_ranges(&text).is_empty() {
             summarized.push(path_key.clone());
         }
-        to_upsert.push(prepare(source, file, path_key, hash, &text, &existing));
+        let prep = prepare(source, file, path_key, hash, &text, &existing);
+        to_upsert.push((source, file, prep));
     }
 
     for (path, rows) in &existing {
@@ -606,6 +619,7 @@ fn index_only(
             continue;
         }
 
+        scopes.push((path.clone(), false));
         for row in rows {
             delete_and_break(writer, row.db, path)?;
             stats.deleted += 1;
@@ -613,7 +627,7 @@ fn index_only(
     }
 
     let mut upserted = Vec::new();
-    for prep in to_upsert {
+    for (source, file, prep) in to_upsert {
         if let Some(rows) = existing.get(&prep.doc.path) {
             for row in rows {
                 if row.db != prep.db {
@@ -633,7 +647,18 @@ fn index_only(
                 redact::event_payload(&prep.doc.path, &prep.redacted),
             ))
         };
-        let id = writer.upsert_doc_tasks(db, prep.doc, prep.chunks, prep.tasks, event)?;
+        let id = match writer.upsert_doc_tasks(db, prep.doc, prep.chunks, prep.tasks, event) {
+            Ok(id) => id,
+            Err(err) if err.is::<RowMoved>() => {
+                writer.apply(Box::new(FileAgain {
+                    source: source.clone(),
+                    file: file.clone(),
+                }))?;
+                stats.upserted += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         writer.set_meta(db, id, meta)?;
         upserted.push((db, id, path, links));
         stats.upserted += 1;
@@ -677,7 +702,25 @@ fn index_only(
         unreadable: failed.map(|error| Unreadable::new(unreadable, error)),
         deferred: plan.deferred,
         walked,
+        scopes,
     })
+}
+
+/// Reads and indexes one file on the writer, for a file a write changed while the pass held its old text
+struct FileAgain {
+    source: Source,
+    file: PathBuf,
+}
+
+impl Apply for FileAgain {
+    fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
+        finish(
+            index_now(cx, &self.source, &[self.file]).map(|embeds| ApplyOut {
+                embeds,
+                ..nothing_written()
+            }),
+        )
+    }
 }
 
 /// Whether either database holds a doc of the source `name`
@@ -721,8 +764,9 @@ fn grown(file: &Path, rows: Option<&Vec<Indexed>>) -> Option<Grew> {
     tail.check(&mut handle).ok().flatten()
 }
 
-/// True when a stored row has this hash and scope. Only the frontmatter is read for the scope, so
-/// an unchanged file skips redaction, chunking and the task scan
+/// True when the one stored row has this hash, scope and always flag. Only the frontmatter is read for
+/// the scope, so an unchanged file skips redaction, chunking and the task scan. A second row is what a
+/// crash between the commits of the two databases leaves, and it can be the wider one
 fn unchanged(
     source: &Source,
     file: &Path,
@@ -735,11 +779,17 @@ fn unchanged(
     };
     let (fm, _) = frontmatter::split_and_parse(text);
     let scope = row_scope(source, file, fm.scope.as_deref());
-    rows.iter()
-        .any(|row| row.hash == hash && row.db == db_for(scope) && row.scope == scope.as_str())
+    let always = row_always(source, fm.always);
+    rows.len() == 1
+        && rows.iter().all(|row| {
+            row.hash == hash
+                && row.db == db_for(scope)
+                && row.scope == scope.as_str()
+                && row.always == always
+        })
 }
 
-fn walk_files(source: &Source, vault: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn walk_files(source: &Source, vault: &Path) -> Result<Vec<PathBuf>> {
     let root = source.path.as_path();
     let mut out = Vec::new();
     if root.is_file() {
@@ -802,11 +852,12 @@ fn load_existing(
                 scope: row.get(3)?,
                 id: row.get(4)?,
                 linked: row.get(5)?,
+                always: row.get(6)?,
             });
             Ok(())
         };
         let Some((paths, folders)) = only else {
-            let mut stmt = conn.prepare("SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id) FROM docs")?;
+            let mut stmt = conn.prepare("SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id), always FROM docs")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 add(row)?;
@@ -814,7 +865,7 @@ fn load_existing(
             continue;
         };
         let mut exact = conn.prepare(
-            "SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id)
+            "SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id), always
              FROM docs WHERE path = ?1",
         )?;
         for key in paths.iter().chain(folders) {
@@ -824,7 +875,7 @@ fn load_existing(
             }
         }
         let mut below = conn.prepare(
-            "SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id)
+            "SELECT path, hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id), always
              FROM docs WHERE path > ?1 || '/' AND path < ?1 || '0'",
         )?;
         for folder in folders {
@@ -1790,7 +1841,13 @@ scope = "finance"
             kept.len(),
             before.len()
         );
-        let embedded = texts.lock().unwrap().len();
+        // The fixture's personal notes can still embed after the session's first vectors are in
+        let embedded = texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|text| text.contains("Turn ") || text.contains("word"))
+            .count();
         assert_eq!(embedded, after.len() - kept.len());
         assert!(embedded < before.len(), "re-embedded {embedded} chunks");
     }

@@ -216,7 +216,11 @@ fn by_vector(config: &Config, writer: &Writer, text: &str) -> Result<Option<Vec<
         let Some(hits) = vector::knn(
             &path,
             &query,
-            &Filters::default(),
+            // A configured agent's stream never votes, and would only crowd the pool
+            &Filters {
+                hide_agents: config.hidden_agents(),
+                ..Filters::default()
+            },
             &Access::all(),
             CHUNK_POOL,
         )?

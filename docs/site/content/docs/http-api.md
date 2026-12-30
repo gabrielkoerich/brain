@@ -85,7 +85,7 @@ curl -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/docs/index:40?tu
 
 ### `GET /api/v1/context`
 
-The session context of a project: always-rules, the profile, the memory index and the handoff. `project` is required.
+The session context of a project: always-rules, the profile, the memory index, the handoff and two lines of the last session review. `project` is required.
 
 ```sh
 curl -H "authorization: Bearer $BRAIN_TOKEN" "$BRAIN_URL/api/v1/context?project=shop"
@@ -181,12 +181,12 @@ The CLI and the hooks call these under `/api`, and each is served under `/api/v1
 
 | Route | Called by |
 |---|---|
-| `GET` and `POST /api/sessions` | `brain collect` and `brain save`, to list and push sessions. Needs an `admin` grant |
-| `POST /api/distill` | `brain save --session`, to ask for a distill. Needs an `admin` grant |
+| `GET` and `POST /api/sessions` | `brain collect` and `brain save`, to list and push sessions, and a program listed under [`[[session_agents]]`](@/docs/configuration.md#session-agents). Needs an `admin` grant, and a push also needs [`write` on the session](@/docs/access.md#pushing-sessions) |
+| `POST /api/distill` | `brain save --session`, to ask for a distill. Needs an `admin` grant, and `write` on the session |
 | `POST /api/memory` | `brain save`, to land a Claude Code memory file |
 | `GET /api/session-activity` | The session hooks |
 | `POST /api/rules/approve` | `brain rule approve` |
-| `POST /api/admin/decay`, `consolidate`, `lint`, `restore`, `forget-source`, `relink`, `eval` | The upkeep commands, beside a running server. Owner only |
+| `POST /api/admin/decay`, `consolidate`, `lint`, `restore`, `forget-source`, `relink`, `eval` | The upkeep commands, beside a running server. Owner only. `path` in the answer of `decay`, `consolidate` and `lint` is the report file, or `""` when the run had nothing to report and wrote none |
 | `POST /api/admin/purge` | `brain purge`. The body is `{"target": "index:12"}`, which answers what would go. Add `"confirm"` with the id or path that answer named, and `"rev"`, to purge. Owner only, any other token gets 403 |
 
 The web UI lives under `/ui`, and its own routes under `/ui/api` are for the UI's pages. They are not part of the API and have no `/api/v1` twin.

@@ -11,9 +11,25 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::text::marks::{CLAUDE, CODEX, GROK, OPENCODE};
 use crate::text::props::PropType;
 
 pub const SESSIONS: &str = "sessions";
+
+/// Names a configured session agent cannot take: the four agents brain collects, the names brain
+/// signs its own notes with, the eval writers, and the two folders the client's spool keeps beside its agents
+const RESERVED_AGENTS: [&str; 10] = [
+    CLAUDE,
+    CODEX,
+    OPENCODE,
+    GROK,
+    "brain",
+    "compaction",
+    "locomo",
+    "longmemeval",
+    "writes",
+    "rejected",
+];
 
 /// A note's name ends in exactly `.md`, and `NOTE.MD` is not a note
 #[expect(
@@ -61,6 +77,24 @@ pub struct Source {
     /// The owner may edit, create, rename and delete its notes from the web UI
     #[serde(default)]
     pub ui_writable: bool,
+    /// Scopes the server sets and no file can change: a match here wins over the file's own
+    /// frontmatter. Filled from `[[session_agents]]` for the sessions source, never read from the file
+    #[serde(skip)]
+    pub forced_scopes: Vec<ScopeRule>,
+}
+
+/// A session agent beyond the four brain collects itself: a program that pushes its own sessions
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionAgent {
+    /// The agent name a push carries, and its folder under `raw/`
+    pub name: String,
+    /// The scope of every session it pushes. The server sets it, whatever the pushed text says
+    pub scope: Scope,
+    /// Whether its sessions take part in a search that does not name the agent. Off, since such a
+    /// program pushes a stream, and a stream would bury the notes a search is for
+    #[serde(default)]
+    pub search: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -177,6 +211,9 @@ pub struct Config {
     pub mcp: Mcp,
     #[serde(default)]
     pub context: SessionStart,
+    /// Programs that may push sessions of their own, each under its name
+    #[serde(default)]
+    pub session_agents: Vec<SessionAgent>,
     /// Property types that win over the ones inferred from the notes
     #[serde(default)]
     pub properties: BTreeMap<String, PropType>,
@@ -217,10 +254,17 @@ pub enum ToolGroup {
     Query,
     Owner,
     Code,
+    Reviews,
 }
 
 impl ToolGroup {
-    pub const ALL: [Self; 4] = [Self::Tasks, Self::Query, Self::Owner, Self::Code];
+    pub const ALL: [Self; 5] = [
+        Self::Tasks,
+        Self::Query,
+        Self::Owner,
+        Self::Code,
+        Self::Reviews,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -228,6 +272,7 @@ impl ToolGroup {
             Self::Query => "query",
             Self::Owner => "owner",
             Self::Code => "code",
+            Self::Reviews => "reviews",
         }
     }
 }
@@ -480,6 +525,9 @@ pub struct Daily {
     /// `<source>/<folder>`, the notes directly inside it are the daily notes
     #[serde(default = "default_daily_folder")]
     pub folder: String,
+    /// More `<source>/<folder>` entries the calendar shows, capture never writes to them
+    #[serde(default)]
+    pub extra_folders: Vec<String>,
     /// A file name with `YYYY`, `MM` and `DD`. `*` matches any text and is `daily` in a new note
     #[serde(default = "default_daily_format")]
     pub format: String,
@@ -492,6 +540,7 @@ impl Default for Daily {
     fn default() -> Self {
         Self {
             folder: default_daily_folder(),
+            extra_folders: Vec::new(),
             format: default_daily_format(),
             template: None,
         }
@@ -740,6 +789,22 @@ impl Scope {
             _ => None,
         }
     }
+
+    /// The one fewer clients may read. `personal` and `finance` are separate grants and neither
+    /// holds the other, so each of them stays
+    #[must_use]
+    pub fn narrower(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Personal | Self::Finance, _) | (Self::Project, Self::Global) => self,
+            _ => other,
+        }
+    }
+
+    /// A known name in any case, also behind the key that `frontmatter` keeps on one it had to find
+    pub fn parse_loose(named: &str) -> Option<Self> {
+        let named = named.trim().to_lowercase();
+        Self::parse_name(named.strip_prefix("scope:").unwrap_or(&named).trim())
+    }
 }
 
 impl Extract {
@@ -773,6 +838,20 @@ impl Extract {
 }
 
 impl Config {
+    /// The configured agents a search leaves out unless it names them
+    pub fn hidden_agents(&self) -> Vec<String> {
+        self.session_agents
+            .iter()
+            .filter(|agent| !agent.search)
+            .map(|agent| agent.name.clone())
+            .collect()
+    }
+
+    /// The configured agent of that name. None for the four built-in agents and for any other name
+    pub fn session_agent(&self, name: &str) -> Option<&SessionAgent> {
+        self.session_agents.iter().find(|agent| agent.name == name)
+    }
+
     pub fn source(&self, name: &str) -> Option<&Source> {
         self.sources.iter().find(|source| source.name == name)
     }
@@ -800,7 +879,19 @@ impl Config {
             url_template: None,
             read_only: true,
             ui_writable: false,
+            forced_scopes: self.agent_scopes(),
         }
+    }
+
+    /// One rule per configured agent, for its folder under `raw/`
+    fn agent_scopes(&self) -> Vec<ScopeRule> {
+        self.session_agents
+            .iter()
+            .map(|agent| ScopeRule {
+                glob: format!("{}/**", agent.name),
+                scope: agent.scope,
+            })
+            .collect()
     }
 
     pub fn source_named(&self, name: &str) -> Option<Source> {
@@ -824,6 +915,15 @@ impl Config {
 }
 
 impl Source {
+    /// The scope the server set for this file, which its frontmatter cannot change
+    pub fn forced_scope(&self, path: impl AsRef<Path>) -> Option<Scope> {
+        let rel = self.rel(path);
+        self.forced_scopes
+            .iter()
+            .find(|rule| glob_matches(&rule.glob, &rel))
+            .map(|rule| rule.scope)
+    }
+
     pub fn scope_for(&self, path: impl AsRef<Path>) -> Scope {
         let rel = self.rel(path);
         for rule in &self.scope_rules {
@@ -832,6 +932,11 @@ impl Source {
             }
         }
         self.scope
+    }
+
+    /// The docs of a repository, where `scope: api` is a word of that repository and no typing mistake
+    pub fn is_repo(&self) -> bool {
+        self.read_only && !self.ui_writable && self.project.is_some()
     }
 
     pub fn rel(&self, path: impl AsRef<Path>) -> String {
@@ -854,6 +959,13 @@ pub fn load(path: impl AsRef<Path>) -> Result<Config> {
 pub fn parse(text: &str) -> Result<Config> {
     let mut config: Config = toml::from_str(text)?;
     config.validate()?;
+    // A sessions source the owner wrote out holds the same forced scopes as the built-in one
+    let forced = config.agent_scopes();
+    for source in &mut config.sources {
+        if source.name == SESSIONS {
+            source.forced_scopes.clone_from(&forced);
+        }
+    }
     config.extract.lock_under(&config.data_dir);
     Ok(config)
 }
@@ -903,6 +1015,25 @@ impl Config {
                 }
             }
         }
+        for (i, agent) in self.session_agents.iter().enumerate() {
+            let name = agent.name.as_str();
+            let slug = !name.is_empty()
+                && name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                });
+            if !slug {
+                bail!("session agent {name:?}: a name is lower case letters, digits, - and _");
+            }
+            if RESERVED_AGENTS.contains(&name) {
+                bail!("session agent {name} is a name brain uses itself");
+            }
+            if self.session_agents[..i]
+                .iter()
+                .any(|other| other.name == name)
+            {
+                bail!("duplicate session agent {name}");
+            }
+        }
         if self.distill.model.trim().is_empty() {
             bail!("distill model is missing");
         }
@@ -915,6 +1046,17 @@ impl Config {
         let daily = &self.daily;
         if !daily.folder.trim_matches('/').contains('/') {
             bail!("daily folder must be <source>/<folder>");
+        }
+        let mut seen = vec![daily.folder.trim_matches('/')];
+        for folder in &daily.extra_folders {
+            let folder = folder.trim_matches('/');
+            if !folder.contains('/') {
+                bail!("daily extra_folders {folder:?} must be <source>/<folder>");
+            }
+            if seen.contains(&folder) {
+                bail!("daily extra_folders names {folder} twice, or it is the daily folder");
+            }
+            seen.push(folder);
         }
         let format = &daily.format;
         if ["YYYY", "MM", "DD"]
@@ -1121,7 +1263,7 @@ sources = []
         let message = err(&format!("{base}[mcp]\ntools = [\"tasks\", \"notes\"]\n"));
         assert!(message.contains("notes"), "{message}");
         assert!(
-            message.contains("`tasks`, `query`, `owner`, `code`"),
+            message.contains("`tasks`, `query`, `owner`, `code`, `reviews`"),
             "{message}"
         );
     }
@@ -1176,6 +1318,55 @@ sources = []
         }
         let message = err(&format!("{base}[search]\nreranker = 3\n"));
         assert!(message.contains("reranker"), "{message}");
+    }
+
+    #[test]
+    fn a_session_agent_has_a_slug_name_no_reserved_one_and_no_twin() {
+        let with = |table: &str| format!("{SAMPLE}\n{table}\n");
+        let cfg = parse(&with(
+            "[[session_agents]]\nname = \"screen\"\nscope = \"personal\"",
+        ))
+        .unwrap();
+        assert_eq!(cfg.session_agent("screen").unwrap().scope, Scope::Personal);
+        assert!(cfg.session_agent("claude").is_none());
+        assert_eq!(parse(SAMPLE).unwrap().session_agents.len(), 0);
+
+        for (name, why) in [
+            ("claude", "uses itself"),
+            ("writes", "uses itself"),
+            ("locomo", "uses itself"),
+            ("Screen", "lower case"),
+            ("my/agent", "lower case"),
+            ("", "lower case"),
+        ] {
+            let message = err(&with(&format!(
+                "[[session_agents]]\nname = \"{name}\"\nscope = \"personal\""
+            )));
+            assert!(message.contains(why), "{name}: {message}");
+        }
+        // A sessions source the owner wrote out gets the same forced scopes as the built-in one
+        let own = with(
+            "[[sources]]\nname = \"sessions\"\npath = \"/srv/data/brain/raw\"\nglob = \"**/*.md\"\nscope = \"project\"\nread_only = true\n\n[[session_agents]]\nname = \"screen\"\nscope = \"personal\"",
+        );
+        let own = parse(&own).unwrap();
+        for source in [own.source(SESSIONS).unwrap().clone(), cfg.sessions_source()] {
+            assert_eq!(
+                source.forced_scope(source.path.join("screen/2026-12/a.md")),
+                Some(Scope::Personal)
+            );
+            assert_eq!(
+                source.forced_scope(source.path.join("claude/2026-12/a.md")),
+                None
+            );
+            assert_eq!(
+                source.forced_scope(source.path.join("screenshots/a.md")),
+                None
+            );
+        }
+
+        let twice = "[[session_agents]]\nname = \"screen\"\nscope = \"personal\"\n[[session_agents]]\nname = \"screen\"\nscope = \"global\"";
+        assert!(err(&with(twice)).contains("duplicate session agent screen"));
+        assert!(err(&with("[[session_agents]]\nname = \"screen\"")).contains("scope"));
     }
 
     #[test]

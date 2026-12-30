@@ -279,9 +279,12 @@ fn a_file_that_cannot_be_read_retries_and_does_not_hold_back_the_others() {
     fs::create_dir_all(dir.path().join("unmounted")).unwrap();
     let writer = Writer::open(&config).unwrap();
     run_watcher(&config, &writer, || {
+        // Locked before it enters the vault, so a pass never reads it first
+        let outside = dir.path().join("locked.md");
+        write(&outside, "# Locked\n\nlockedword\n");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o000)).unwrap();
         let locked = vault.join("locked.md");
-        write(&locked, "# Locked\n\nlockedword\n");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::rename(&outside, &locked).unwrap();
         if fs::read(&locked).is_ok() {
             // Running as root, so the mode does not block the read
             return;

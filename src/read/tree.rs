@@ -309,10 +309,13 @@ mod tests {
             .map(|n| format!("vault/dir{}/note{n}.md", n % 50))
             .collect();
         add_docs(&config, &paths);
-        let roots = build(&config, &Access::all(), "").unwrap();
-        let html = ui::tree(&roots, &[], &Side::default()).0;
+        let side = Side {
+            tree: build(&config, &Access::all(), "").unwrap(),
+            ..Side::default()
+        };
+        let html = ui::tree(&side).0;
         assert!(html.contains("vault"));
-        assert_eq!(roots[0].count, 5001);
+        assert_eq!(side.tree[0].count, 5001);
     }
 
     #[test]

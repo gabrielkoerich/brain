@@ -96,6 +96,65 @@
     }
   });
 
+  const notes = document.querySelector(".side .notes button");
+  const tree = document.getElementById("side-tree");
+  if (notes && tree) {
+    // The width where app.css turns the left column into a drawer
+    const phone = window.matchMedia("(max-width: 719px)");
+    notes.addEventListener("click", () => {
+      notes.setAttribute("aria-expanded", String(notes.getAttribute("aria-expanded") !== "true"));
+    });
+
+    // In the drawer a folder opens in place, from the left column of the page it links to
+    let latest = null;
+    const here = tree.querySelector("a[aria-current]")?.getAttribute("href");
+    // A link picked during a folder's request wins, since leaving the page can fail that request
+    document.addEventListener("click", (event) => {
+      if (event.target.closest("a")) {
+        latest = null;
+      }
+    }, true);
+    tree.addEventListener("click", async (event) => {
+      const link = event.target.closest("a[data-dir]");
+      if (!link || !phone.matches || !body.classList.contains("nav-open")) {
+        return;
+      }
+
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+
+      event.preventDefault();
+      latest = link;
+      let fresh = null;
+      try {
+        const res = await fetch(link.href);
+        const page = new DOMParser().parseFromString(await res.text(), "text/html");
+        fresh = page.getElementById("side-tree");
+      } catch (err) {
+        fresh = null;
+      }
+      if (latest !== link || !body.classList.contains("nav-open")) {
+        return;
+      }
+
+      if (!fresh) {
+        location.href = link.href;
+        return;
+      }
+
+      // The reader may be typing in the search box by now
+      const active = document.activeElement;
+      const follow = active === body || tree.contains(active);
+      tree.replaceChildren(...fresh.childNodes);
+      const links = [...tree.querySelectorAll("a")];
+      links.find((item) => item.getAttribute("href") === here)?.setAttribute("aria-current", "page");
+      if (follow) {
+        links.find((item) => item.dataset.dir === link.dataset.dir)?.focus();
+      }
+    });
+  }
+
   const main = document.querySelector("main[data-doc]");
   if (main) {
     let recent = [];

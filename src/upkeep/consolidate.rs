@@ -18,10 +18,12 @@ use crate::store::jobs::Run;
 use crate::store::sqlite::Db;
 use crate::text::entries::{MERGE_SIMILARITY, parse_entries, similarity};
 use crate::text::frontmatter::{split_raw, upsert_fields};
+use crate::text::marks::REVIEW_TYPE;
+use crate::upkeep::report::{Line, deserialize_path, is_private, serialize_path, write_report};
 use crate::vault::write::{
     NewRow, NoteText, Planned, body_of, doc_id, ensure_trailing_nl, ensure_writable, file_of,
-    insert_doc, join_doc, log_event, log_ledger, render_note, replace_body, restore, sha256_hex,
-    vault_source, write_files, yaml_quote,
+    insert_doc, join_doc, log_event, log_ledger, render_note, replace_body, restamp, restore,
+    sha256_hex, vault_source, write_files, yaml_quote,
 };
 use crate::{clock, text::redact};
 
@@ -45,13 +47,32 @@ pub struct Change {
     pub kind: String,
     pub path: String,
     pub detail: String,
+    /// The paths of the other notes the change names or is made from
+    #[serde(skip)]
+    others: Vec<String>,
+}
+
+impl Change {
+    fn line(&self) -> String {
+        format!("{} `{}`: {}", self.kind, self.path, self.detail)
+    }
+
+    fn names_only(&self, open: &HashSet<String>) -> bool {
+        open.contains(&self.path) && self.others.iter().all(|path| open.contains(path))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub date: String,
     pub dry_run: bool,
-    pub path: String,
+    /// `None` when the run had nothing to report, so it wrote no file
+    #[serde(
+        default,
+        serialize_with = "serialize_path",
+        deserialize_with = "deserialize_path"
+    )]
+    pub path: Option<String>,
     pub changes: Vec<Change>,
 }
 
@@ -66,6 +87,7 @@ struct ReportJob {
     date: String,
     run: Run,
     changes: Vec<Change>,
+    lines: Vec<Line>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +118,8 @@ struct Note {
     superseded: bool,
     /// The index in the plan of the note this one is superseded into
     kept_by: Option<usize>,
+    /// In the personal database, or private in its file when the index has not seen a change yet
+    private: bool,
 }
 
 impl Note {
@@ -154,6 +178,7 @@ fn run_batched(
     let closing = writer.closing_flag();
     let (notes, mut changes) = plan(&Readers::open(config)?.cx(config), &date, &closing)?;
     writer.check_open()?;
+    let mut open = open_paths(config, &notes)?;
     let report = report_path(config, &date);
     if !options.dry_run {
         for groups in batches(notes, batch) {
@@ -169,10 +194,13 @@ fn run_batched(
                 .unwrap_or_else(PoisonError::into_inner)
                 .drain(..)
             {
+                // The change can be the owner making it private
+                open.remove(&path);
                 changes.push(Change {
                     kind: "skip".into(),
                     path,
                     detail: "changed since the plan, left for the next run".into(),
+                    others: Vec::new(),
                 });
             }
             after_batch();
@@ -185,14 +213,32 @@ fn run_batched(
         } else {
             Run::Apply
         },
+        lines: changes
+            .iter()
+            .map(|change| change.names_only(&open).then(|| change.line()))
+            .collect(),
         changes: changes.clone(),
     }))?;
     Ok(Report {
         date,
         dry_run: options.dry_run,
-        path: written.path,
+        path: (!changes.is_empty()).then_some(written.path),
         changes,
     })
+}
+
+/// The notes a global report may name. A new note over a file the plan did not load is not one
+fn open_paths(config: &Config, notes: &[Note]) -> Result<HashSet<String>> {
+    let mut open = HashSet::new();
+    for note in notes.iter().filter(|note| !note.private) {
+        if note.doc_id.is_some() || !file_of(config, &note.path)?.try_exists()? {
+            open.insert(note.path.clone());
+        }
+    }
+    for note in notes.iter().filter(|note| note.private) {
+        open.remove(&note.path);
+    }
+    Ok(open)
 }
 
 /// The dirty notes in groups joined by supersedes, packed into batches of about `size` notes
@@ -296,7 +342,7 @@ impl Apply for ReportJob {
                 log_event(&tx, "consolidate", &serde_json::to_string(&self.changes)?)?;
                 tx.commit()?;
             }
-            let path = write_report(config, &self.date, self.run, &self.changes)?;
+            let path = write_report(config, ("Consolidate", &self.date), self.run, &self.lines)?;
             Ok(job_written(path, self.run))
         })();
         ApplyOut {
@@ -385,6 +431,7 @@ fn load_db(conn: &Connection, db: Db, config: &Config, notes: &mut Vec<Note>) ->
             .or(created.as_deref())
             .and_then(parse_day);
         notes.push(Note {
+            private: is_private(config, db, &path, parsed.scope.as_deref()),
             db,
             doc_id: Some(id),
             path,
@@ -519,6 +566,7 @@ fn promote(
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+                others: group.iter().map(|&at| notes[at].path.clone()).collect(),
             });
             notes.push(note);
             notes.len() - 1
@@ -578,6 +626,7 @@ fn global_copy(config: &Config, notes: &[Note], source: usize, date: &str) -> Re
         dirty: true,
         superseded: false,
         kept_by: None,
+        private: from.private,
     })
 }
 
@@ -648,6 +697,7 @@ fn propose(notes: &[Note], group: &[usize], changes: &mut Vec<Change>) {
         kind: "propose".into(),
         path: paths[0].to_string(),
         detail: format!("merge needs the owner: {}", paths.join(", ")),
+        others: paths.iter().map(ToString::to_string).collect(),
     });
 }
 
@@ -665,6 +715,7 @@ fn supersede_into(
 
     let keeper_name = notes[keeper].link_name();
     let keeper_owner = notes[keeper].owner();
+    let keeper_path = notes[keeper].path.clone();
     let mut names = Vec::new();
     for &at in losers {
         let note = &mut notes[at];
@@ -682,6 +733,7 @@ fn supersede_into(
             kind: "supersede".into(),
             path: note.path.clone(),
             detail: format!("{why} {keeper_name}"),
+            others: vec![keeper_path.clone()],
         });
     }
     let note = &mut notes[keeper];
@@ -734,7 +786,8 @@ fn absolute_dates_pass(notes: &mut [Note], changes: &mut Vec<Change>) {
             continue;
         }
 
-        if note.path.contains("/inbox/") {
+        // A review stays as its agent wrote it, and a rewrite would block the agent's next update
+        if note.path.contains("/inbox/") || note.doc_type == REVIEW_TYPE {
             continue;
         }
 
@@ -755,6 +808,7 @@ fn absolute_dates_pass(notes: &mut [Note], changes: &mut Vec<Change>) {
             kind: "date".into(),
             path: note.path.clone(),
             detail: format!("relative dates set from {}", format_day(anchor)),
+            others: Vec::new(),
         });
     }
 }
@@ -967,6 +1021,7 @@ fn cap_indexes(notes: &mut Vec<Note>, changes: &mut Vec<Change>) {
                 new_body.lines().count(),
                 moved.len()
             ),
+            others: Vec::new(),
         });
         if moved.is_empty() {
             continue;
@@ -1094,6 +1149,7 @@ fn compile_learnings(notes: &mut Vec<Note>, date: &str, changes: &mut Vec<Change
             kind: "compile".into(),
             path: path.clone(),
             detail: format!("from {}", entries.path),
+            others: vec![entries.path.clone()],
         });
         if let Some(other) = existing {
             let note = &mut notes[other];
@@ -1191,8 +1247,11 @@ fn commit(cx: &ApplyCx<'_>, config: &Config, groups: &[Vec<Note>]) -> Result<Com
     for note in notes {
         let tx = pick_tx(note.db, &index_tx, &personal_tx);
 
-        let redacted = redact::redact(&note.raw);
-        let bytes = redacted.text.into_bytes();
+        let mut text = redact::redact(&note.raw).text;
+        if note.doc_id.is_some() {
+            text = restamp(&fs::read_to_string(file_of(config, &note.path)?)?, text);
+        }
+        let bytes = text.into_bytes();
         let hash = sha256_hex(&bytes);
         let id = match note.doc_id {
             Some(id) => {
@@ -1263,17 +1322,20 @@ fn commit(cx: &ApplyCx<'_>, config: &Config, groups: &[Vec<Note>]) -> Result<Com
     Ok((embeds, skipped))
 }
 
-/// A note with a row still has the plan's rev and file, and a new note's path is still free
+/// A note with a row still has the plan's rev and file, and the row was made from that file. A new
+/// note's path is still free
 fn as_planned(conn: &Connection, config: &Config, note: &Note) -> Result<bool> {
     let file = file_of(config, &note.path)?;
     let Some(id) = note.doc_id else {
         return Ok(!file.exists());
     };
-    let rev: Option<i64> = conn
-        .query_row("SELECT rev FROM docs WHERE id = ?1", [id], |row| row.get(0))
+    let row: Option<(i64, String)> = conn
+        .query_row("SELECT rev, hash FROM docs WHERE id = ?1", [id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()?;
     let seen = fs::read(&file).is_ok_and(|bytes| sha256_hex(&bytes) == note.seen);
-    Ok(rev == Some(note.rev) && seen)
+    Ok(row.is_some_and(|(rev, hash)| rev == note.rev && hash == note.seen) && seen)
 }
 
 fn pick_tx<'a>(
@@ -1285,36 +1347,6 @@ fn pick_tx<'a>(
         Db::Index => index,
         Db::Personal => personal,
     }
-}
-
-fn write_report(config: &Config, date: &str, run: Run, changes: &[Change]) -> Result<String> {
-    let path = config
-        .vault
-        .join("inbox")
-        .join(format!("consolidate-{date}.md"));
-    let mut body = format!("# Consolidate {date}\n\n");
-    body.push_str(match run {
-        Run::DryRun => "Dry run. No note was changed.\n\n",
-        Run::Apply => "Applied.\n\n",
-    });
-    if changes.is_empty() {
-        body.push_str("No changes.\n");
-    }
-    for change in changes {
-        let _ = writeln!(
-            body,
-            "- {} `{}`: {}",
-            change.kind, change.path, change.detail
-        );
-    }
-    let text = format!(
-        "---\nname: consolidate-{date}\ntitle: Consolidate {date}\ntype: doc\nscope: global\nstatus: active\n---\n\n{body}"
-    );
-    write_files(&[Planned {
-        path: path.clone(),
-        bytes: Some(text.into_bytes()),
-    }])?;
-    Ok(path.display().to_string())
 }
 
 #[cfg(test)]
@@ -1385,6 +1417,66 @@ mod tests {
             dry_run: run == Run::DryRun,
             today: parse_day("2026-10-29").unwrap(),
         }
+    }
+
+    #[test]
+    fn the_report_names_only_notes_that_are_not_private() {
+        let tree = tree();
+        let same = |scope: &str| {
+            format!("---\ntype: doc\nscope: {scope}\nupdated: 2026-10-01\n---\n\nDone yesterday.\n")
+        };
+        let rule = |scope: &str| {
+            format!("---\ntype: feedback\nscope: {scope}\n---\n\nUse trash and never rm.\n")
+        };
+        let entries =
+            |scope: &str| format!("---\ntype: learning-entry\nscope: {scope}\n---\n\nOne entry.\n");
+        put(&tree, "global/open.md", &same("global"));
+        put(&tree, "personal/plum-day.md", &same("personal"));
+        put(&tree, "personal/plum-one.md", &rule("personal"));
+        put(&tree, "personal/plum-two.md", &rule("Personal"));
+        put(&tree, "global/use-trash.md", &rule("global"));
+        put(&tree, "global/plum-late.md", &rule("global"));
+        for topic in ["open", "plum-topic", "plum-readme"] {
+            let rel = format!("global/learnings/{topic}/entries.md");
+            put(&tree, &rel, &entries("global"));
+        }
+        // A shared note that is compiled from one the owner makes private below
+        let compiled = "global/learnings/plum-topic/README.md";
+        put(
+            &tree,
+            compiled,
+            "---\ntype: learning\nscope: global\n---\n\nOld.\n",
+        );
+        ingest(&tree.config, &tree.writer).unwrap();
+        // The owner made these private, or wrote one that is not text, and the index has not seen it
+        put(&tree, "global/plum-late.md", &rule("personal"));
+        let topic = "global/learnings/plum-topic/entries.md";
+        put(&tree, topic, &entries("personal"));
+        let readme = tree.vault.join("global/learnings/plum-readme/README.md");
+        fs::write(&readme, b"\xff").unwrap();
+
+        for run_as in [Run::DryRun, Run::Apply] {
+            let report = run(&tree.writer, &tree.config, options(run_as)).unwrap();
+            // The owner's own answer still names every note
+            for name in [
+                "plum-day",
+                "plum-one",
+                "plum-late",
+                "plum-topic",
+                "plum-readme",
+            ] {
+                let named = |c: &Change| c.line().contains(name);
+                assert!(report.changes.iter().any(named), "{name}: {report:?}");
+            }
+            let text = fs::read_to_string(report.path.unwrap()).unwrap();
+            assert!(text.contains("`vault/global/open.md`"), "{text}");
+            assert!(text.contains("learnings/open/README.md"), "{text}");
+            assert!(!text.contains("plum"), "{text}");
+            let hidden = report.changes.len() - 2;
+            assert!(text.contains(&format!("- {hidden} about notes")), "{text}");
+        }
+        assert_eq!(read(&tree, "global/plum-late.md"), rule("personal"));
+        assert_eq!(fs::read(&readme).unwrap(), b"\xff");
     }
 
     #[test]
@@ -1744,5 +1836,70 @@ mod tests {
             "{:?}",
             again.changes
         );
+    }
+
+    #[test]
+    fn a_run_with_no_changes_writes_no_report_and_keeps_an_earlier_one() {
+        let tree = tree();
+        let report_file = tree.vault.join("inbox/consolidate-2026-10-29.md");
+
+        for run_as in [Run::DryRun, Run::Apply] {
+            let report = run(&tree.writer, &tree.config, options(run_as)).unwrap();
+            assert!(report.changes.is_empty(), "{report:?}");
+            assert_eq!(report.path, None);
+            assert!(!report_file.exists(), "{run_as:?} wrote an empty report");
+        }
+        let (jobs, _) = tree.writer.jobs().snapshot(0);
+        assert!(
+            jobs["consolidate"].last_ok.is_some(),
+            "the run left no record"
+        );
+        let events: i64 = sqlite::open_reader(&tree.config.index_db())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind = 'consolidate'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "an applied run logs its event");
+
+        let earlier = "# Consolidate 2026-10-29\n\nApplied.\n\n- merge `a`: into b\n";
+        put(&tree, "inbox/consolidate-2026-10-29.md", earlier);
+        run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
+        assert_eq!(read(&tree, "inbox/consolidate-2026-10-29.md"), earlier);
+    }
+
+    #[test]
+    fn a_note_with_an_unindexed_hand_edit_waits_for_the_next_run() {
+        let tree = tree();
+        let body = "Use trash and never rm to delete files.";
+        for project in ["shop", "webapp"] {
+            let rel = format!("projects/{project}/memory/use-trash.md");
+            put(&tree, &rel, &rule("use-trash", project, "2026-09-01", body));
+        }
+        ingest(&tree.config, &tree.writer).unwrap();
+        let edited = rule("use-trash", "shop", "2026-09-01", body)
+            .replace("scope: project", "scope: personal");
+        put(&tree, "projects/shop/memory/use-trash.md", &edited);
+
+        let report = run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
+        let skipped = report.changes.iter().filter(|c| c.kind == "skip").count();
+        assert_eq!(skipped, 3, "{report:?}");
+        assert_eq!(read(&tree, "projects/shop/memory/use-trash.md"), edited);
+        assert!(!tree.vault.join("global/use-trash.md").exists());
+    }
+
+    #[test]
+    fn a_run_with_no_changes_leaves_the_dry_run_report_of_the_day() {
+        let tree = tree();
+        let dry_run =
+            "# Consolidate 2026-10-29\n\nDry run. No note was changed.\n\n- merge `a`: into b\n";
+        put(&tree, "inbox/consolidate-2026-10-29.md", dry_run);
+
+        let report = run(&tree.writer, &tree.config, options(Run::Apply)).unwrap();
+
+        assert_eq!(report.path, None);
+        assert_eq!(read(&tree, "inbox/consolidate-2026-10-29.md"), dry_run);
     }
 }

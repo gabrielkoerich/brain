@@ -22,7 +22,7 @@ use brain::{
     clock, config,
     read::hook,
     serve::{http, token},
-    upkeep::{consolidate, decay, distill, ingest, lint},
+    upkeep::{consolidate, decay, distill, export, ingest, lint},
     vault::{import, purge, reduce, session, write},
 };
 use clap::Subcommand;
@@ -556,15 +556,22 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
             };
             let mode = if report.dry_run { "dry run" } else { "applied" };
             println!(
-                "consolidate {mode}: {} changes, report {}",
+                "consolidate {mode}: {} changes, {}",
                 report.changes.len(),
-                report.path
+                report_note(report.path.as_deref())
             );
             for change in &report.changes {
                 println!("{} {}: {}", change.kind, change.path, change.detail);
             }
         }
-        Command::Lint { on } => {
+        Command::Lint { scopes: true, .. } => {
+            let findings = lint::scopes(&config);
+            println!("lint: {} findings, no report", findings.len());
+            for finding in &findings {
+                println!("scope {}: {}", finding.path, finding.detail);
+            }
+        }
+        Command::Lint { on, .. } => {
             let today = match on {
                 Some(text) => clock::parse_day(&text)
                     .with_context(|| format!("--on {text} is not YYYY-MM-DD"))?,
@@ -581,9 +588,9 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
                 }
             };
             println!(
-                "lint: {} findings, report {}",
+                "lint: {} findings, {}",
                 report.findings.len(),
-                report.path
+                report_note(report.path.as_deref())
             );
             for finding in &report.findings {
                 println!(
@@ -631,6 +638,21 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
         | Command::Source { .. }
         | Command::Models { .. }
         | Command::Code { .. } => unreachable!(),
+        Command::Export {
+            out,
+            valid_percent,
+            max_bytes,
+            skip_projects,
+        } => {
+            let opts = export::Options {
+                out,
+                valid_percent: usize::from(valid_percent),
+                max_bytes,
+                skip_projects,
+            };
+            let report = export::export(&config, &opts)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Command::Distill {
             file,
             limit,
@@ -773,12 +795,16 @@ fn confirm_purge(terminal: Option<&mut impl io::BufRead>) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn report_note(path: Option<&str>) -> String {
+    path.map_or_else(|| "no report".into(), |path| format!("report {path}"))
+}
+
 fn print_decay(report: &Report) {
     let mode = if report.dry_run { "dry run" } else { "applied" };
     println!(
-        "decay {mode}: {} moves, report {}",
+        "decay {mode}: {} moves, {}",
         report.moves.len(),
-        report.path
+        report_note(report.path.as_deref())
     );
     for next in &report.moves {
         println!(
@@ -815,5 +841,14 @@ mod tests {
             "an empty answer does not purge"
         );
         confirm_purge(Some(&mut &b"yes\n"[..])).unwrap();
+    }
+
+    #[test]
+    fn a_run_with_no_report_names_no_path() {
+        assert_eq!(report_note(None), "no report");
+        assert_eq!(
+            report_note(Some("inbox/lint-2026-10-29.md")),
+            "report inbox/lint-2026-10-29.md"
+        );
     }
 }

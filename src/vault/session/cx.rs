@@ -29,6 +29,11 @@ impl Cx<'_> {
         Ok(true)
     }
 
+    /// Sessions their agent archived, which are never read, so a later unarchive collects them
+    pub(crate) fn archived(&mut self, count: usize) {
+        self.stats.archived += count;
+    }
+
     /// A session with nothing to archive. The checkpoint keeps the next run from reading it again
     #[expect(
         clippy::unnecessary_wraps,

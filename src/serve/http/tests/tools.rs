@@ -160,6 +160,7 @@ fn mcp_lists_tools_searches_writes_and_keeps_to_the_grants() {
             "related",
             "remember",
             "search",
+            "session_review",
             "since",
             "task_add",
             "task_done",
@@ -395,13 +396,13 @@ fn the_default_lists_every_tool_to_the_owner_and_hides_the_owner_tools_from_othe
         .map(|name| (*name).to_string())
         .collect();
     server_tools.sort_unstable();
-    assert_eq!(server_tools.len(), 15, "{server_tools:?}");
+    assert_eq!(server_tools.len(), 16, "{server_tools:?}");
     assert_eq!(tool_names(&base, &owner), server_tools);
     let offered = tool_names(&base, &agent);
     for name in ["daily_append", "note_create"] {
         assert!(!offered.iter().any(|tool| tool == name), "{offered:?}");
     }
-    assert_eq!(offered.len(), 13, "{offered:?}");
+    assert_eq!(offered.len(), 14, "{offered:?}");
 
     // Hidden is not off: a call still runs and the grants refuse it
     let (failed, text) = call(
@@ -470,4 +471,55 @@ fn a_group_turned_off_is_not_listed_and_its_tools_are_unknown() {
         &serde_json::json!({ "text": "limit: 1" }),
     );
     assert!(!failed, "{text}");
+}
+
+#[test]
+fn task_add_creates_only_a_project_todo_and_only_under_a_grant() {
+    let tree = Tree::new();
+    let agent = token::add(&tree.config, "agent").unwrap();
+    let writer = Writer::open(&tree.config).unwrap();
+    let server = spawn(
+        tree.config.clone(),
+        writer,
+        &tree.acl,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let base = server.base();
+    let add = |target: &str| {
+        call(
+            &base,
+            &agent,
+            "task_add",
+            &serde_json::json!({ "target": target, "text": "firstword" }),
+        )
+    };
+
+    let (failed, text) = add("vault/projects/shop/todo.md");
+    assert!(!failed, "{text}");
+    for (tool, args) in [
+        ("tasks", serde_json::json!({ "project": "shop" })),
+        ("search", serde_json::json!({ "query": "firstword" })),
+        (
+            "since",
+            serde_json::json!({ "since": "2000-01-01T00:00:00Z", "project": "shop" }),
+        ),
+    ] {
+        let (failed, text) = call(&base, &agent, tool, &args);
+        assert!(!failed, "{tool}: {text}");
+        assert!(
+            text.contains("vault/projects/shop/todo.md"),
+            "{tool}: {text}"
+        );
+    }
+
+    let (failed, text) = add("vault/projects/shop/tood.md");
+    assert!(failed, "{text}");
+    assert_eq!(
+        text,
+        "not found: no doc vault/projects/shop/tood.md, a missing note is created only at vault/projects/shop/todo.md"
+    );
+    let (failed, text) = add("vault/projects/no-grant/todo.md");
+    assert!(failed, "{text}");
+    assert_eq!(text, "forbidden: outside this token's grants");
 }

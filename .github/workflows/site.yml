@@ -28,7 +28,8 @@ jobs:
       - uses: actions/checkout@v4
       # The site has its own templates, so the action's theme is installed and unused
       - id: deployment
-        uses: gabrielkoerich/zola-docs-action@e1ec41316383ce777846abbdb0c9ba9ab6109b0a # v1
+        # Past v1: this commit deploys by the artifact ID the upload returns, which a lagging artifact list cannot miss
+        uses: gabrielkoerich/zola-docs-action@f8195f3d45d2d919b0dcf5d0c515d1eb7856eaec
         with:
           path: docs/site
           zola-version: "0.23.6"

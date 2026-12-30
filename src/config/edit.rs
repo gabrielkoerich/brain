@@ -35,6 +35,7 @@ impl NewSource {
             url_template: self.url_template.clone(),
             read_only: true,
             ui_writable: self.ui_writable,
+            forced_scopes: Vec::new(),
         }
     }
 
@@ -545,6 +546,7 @@ mod tests {
     fn set_daily_adds_the_table_once_and_keeps_the_owners() {
         let daily = Daily {
             folder: "notes/Journal".into(),
+            extra_folders: Vec::new(),
             format: "YYYY-MM-DD.md".into(),
             template: Some("notes/Templates/Daily.md".into()),
         };

@@ -35,6 +35,8 @@ struct Row {
     parent: Option<String>,
     created: i64,
     updated: i64,
+    /// Set by `opencode run --archived`, which a script uses to keep a one-off job out of the lists
+    archived: bool,
 }
 
 pub(crate) fn collect(cx: &mut Cx<'_>, db: &Path) -> Result<()> {
@@ -42,7 +44,10 @@ pub(crate) fn collect(cx: &mut Cx<'_>, db: &Path) -> Result<()> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open {}", db.display()))?;
 
-    for (seen, row) in sessions(&conn)?.into_iter().enumerate() {
+    let (archived, rows): (Vec<Row>, Vec<Row>) =
+        sessions(&conn)?.into_iter().partition(|row| row.archived);
+    cx.archived(archived.len());
+    for (seen, row) in rows.into_iter().enumerate() {
         if cx.at_limit(seen) {
             return Ok(());
         }
@@ -73,19 +78,12 @@ fn has_table(conn: &Connection, name: &str) -> Result<bool> {
 fn sessions(conn: &Connection) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     if has_table(conn, "session_v2")? {
-        rows = session_rows(conn, "session_v2", "parent_id")?;
+        rows = session_rows(conn, "session_v2")?;
     }
     if has_table(conn, "session")? {
-        // An older database may lack the column, and its sessions then name no parent
-        let parent: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('session') WHERE name = 'parent_id')",
-            [],
-            |row| row.get(0),
-        )?;
-        let parent = if parent { "parent_id" } else { "NULL" };
         let known: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
         rows.extend(
-            session_rows(conn, "session", parent)?
+            session_rows(conn, "session")?
                 .into_iter()
                 .filter(|row| !known.contains(&row.id)),
         );
@@ -94,9 +92,28 @@ fn sessions(conn: &Connection) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-fn session_rows(conn: &Connection, table: &str, parent: &str) -> Result<Vec<Row>> {
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )?)
+}
+
+fn session_rows(conn: &Connection, table: &str) -> Result<Vec<Row>> {
+    // An older database may lack these columns, and its sessions then name no parent and are not archived
+    let parent = if has_column(conn, table, "parent_id")? {
+        "parent_id"
+    } else {
+        "NULL"
+    };
+    let archived = if has_column(conn, table, "time_archived")? {
+        "time_archived IS NOT NULL"
+    } else {
+        "0"
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT id, title, directory, model, time_created, time_updated, {parent}
+        "SELECT id, title, directory, model, time_created, time_updated, {parent}, {archived}
          FROM {table} ORDER BY time_created"
     ))?;
     let rows = stmt.query_map([], |row| {
@@ -108,6 +125,7 @@ fn session_rows(conn: &Connection, table: &str, parent: &str) -> Result<Vec<Row>
             created: row.get(4)?,
             updated: row.get(5)?,
             parent: row.get(6)?,
+            archived: row.get(7)?,
         })
     })?;
     Ok(rows.filter_map(Result::ok).collect())
@@ -345,7 +363,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::vault::session::{self, Turn};
+    use crate::vault::session::tests::{Scripted, Tree};
+    use crate::vault::session::{self, Turn, collect_into};
 
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -401,6 +420,37 @@ mod tests {
             })
             .collect();
         assert_eq!(failed, [("bash", false), ("read", true)]);
+    }
+
+    #[test]
+    fn an_archived_session_is_counted_and_left_out_until_it_is_unarchived() {
+        let tree = Tree::new();
+        let db = tree.opts.opencode.clone().unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE session ADD COLUMN time_archived INTEGER;
+             UPDATE session SET time_archived = 1793236000000
+             WHERE id = 'ses_0a1b2c3d4e5fAbCdEfGhIjKl01';",
+        )
+        .unwrap();
+        let id = "opencode/ses_0a1b2c3d4e5fAbCdEfGhIjKl01".to_string();
+
+        let sink = Scripted::default();
+        let stats = collect_into(&tree.opts, &sink, None).unwrap();
+        assert_eq!(stats.archived, 1, "{stats:?}");
+        assert!(!sink.ids().contains(&id), "{:?}", sink.ids());
+        assert!(
+            sink.ids()
+                .iter()
+                .any(|pushed| pushed.starts_with("opencode/"))
+        );
+
+        conn.execute_batch("UPDATE session SET time_archived = NULL;")
+            .unwrap();
+        let sink = Scripted::default();
+        let stats = collect_into(&tree.opts, &sink, None).unwrap();
+        assert_eq!(stats.archived, 0, "{stats:?}");
+        assert!(sink.ids().contains(&id), "{:?}", sink.ids());
     }
 
     #[test]

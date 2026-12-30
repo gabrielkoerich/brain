@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,14 +10,12 @@ use serde::{Deserialize, Serialize};
 use super::{Fact, Move, vault_file};
 use crate::clock::{format_day, today};
 use crate::config::Config;
-use crate::store::db::{self, ApplyCx, INSERT_LINK, Written};
+use crate::store::db::{ApplyCx, Written};
 use crate::store::errors::BadQuery;
-use crate::store::index::{db_chunks, sha256_hex};
-use crate::store::jobs::Run;
+use crate::store::index::{index_paths, sha256_hex};
 use crate::store::sqlite::Db;
 use crate::text::frontmatter::{split_raw, upsert_fields};
-use crate::text::props::Props;
-use crate::{LinkKind, parse, text::props, vault::purge};
+use crate::vault::purge;
 
 #[derive(Serialize, Deserialize)]
 struct LedgerMove {
@@ -109,14 +106,18 @@ pub(super) fn apply_moves(
     Ok(applied)
 }
 
-/// The row and the file are the ones the plan read
+/// The row and the file are the ones the plan read, and the row was made from that file. A prune would
+/// delete a hand edit the index has not seen, and any other move would hide it from the next ingest
 fn as_planned(conn: &Connection, fact: &Fact, file: &Path) -> Result<bool> {
-    let rev: Option<i64> = conn
-        .query_row("SELECT rev FROM docs WHERE id = ?1", [fact.doc_id], |row| {
-            row.get(0)
-        })
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT rev, hash FROM docs WHERE id = ?1",
+            [fact.doc_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()?;
-    Ok(rev == Some(fact.rev) && fs::read_to_string(file).is_ok_and(|raw| raw == fact.raw))
+    Ok(row == Some((fact.rev, sha256_hex(fact.raw.as_bytes())))
+        && fs::read_to_string(file).is_ok_and(|raw| raw == fact.raw))
 }
 
 fn retarget(tx: &Transaction<'_>, from: &str, to: &str) -> Result<()> {
@@ -146,7 +147,8 @@ fn ledger_json(next: &Move) -> Result<String> {
     })?)
 }
 
-pub(super) fn restore_in(cx: &ApplyCx<'_>, id: &str) -> Result<Written> {
+/// The restored note and the docs to embed
+pub(super) fn restore_in(cx: &ApplyCx<'_>, id: &str) -> Result<(Written, Vec<(Db, i64)>)> {
     let config = cx.config.context("writer has no vault")?;
     let (db, doc_id) = parse_doc_id(id)?;
     let conn = match db {
@@ -161,9 +163,9 @@ pub(super) fn restore_in(cx: &ApplyCx<'_>, id: &str) -> Result<Written> {
             && file.is_file()
         {
             if row.status == "active" {
-                return Ok(written_row(db, &row));
+                return Ok((written_row(db, &row), Vec::new()));
             }
-            return reactivate(cx, db, &row, &file);
+            return Ok((reactivate(cx, db, &row, &file)?, Vec::new()));
         }
         return restore_git(cx, config, id, &row.path);
     }
@@ -262,94 +264,78 @@ fn reactivate(cx: &ApplyCx<'_>, db: Db, row: &RestoreRow, file: &Path) -> Result
     Ok(written)
 }
 
-fn restore_git(cx: &ApplyCx<'_>, config: &Config, id: &str, path: &str) -> Result<Written> {
-    let rel = path.split_once('/').context("doc path has no source")?.1;
+/// Writes the file back and indexes it as an ingest does, so it gets the scope the ingest gives it
+fn restore_git(
+    cx: &ApplyCx<'_>,
+    config: &Config,
+    id: &str,
+    path: &str,
+) -> Result<(Written, Vec<(Db, i64)>)> {
+    let (name, rel) = path.split_once('/').context("doc path has no source")?;
     let text =
         git_file(&config.vault, rel).with_context(|| format!("git has no copy of {path}"))?;
-    let content = rewrite_note(&text, "active", &format_day(today()));
-    let parsed = parse(Path::new(path), &content);
-    let bytes = content.into_bytes();
-    let hash = sha256_hex(&bytes);
+    let bytes = rewrite_note(&text, "active", &format_day(today())).into_bytes();
     let file = vault_file(config, path).with_context(|| format!("{path} is not in the vault"))?;
-    let scope = parsed.scope.clone().unwrap_or_else(|| "global".into());
-    let db = match scope.as_str() {
-        "personal" | "finance" => Db::Personal,
-        _ => Db::Index,
-    };
-    let (tx, other): (_, &Connection) = match db {
-        Db::Index => (cx.index.unchecked_transaction()?, cx.personal),
-        Db::Personal => (cx.personal.unchecked_transaction()?, cx.index),
-    };
-    let existing: Option<i64> = tx
-        .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    let title = parsed.title.clone();
-    let doc_type = parsed.doc_type.clone().unwrap_or_else(|| "doc".into());
-    let project = parsed.project.clone();
-    let name = parsed.name;
-    let now = format_day(today());
-    let doc_id = if let Some(doc_id) = existing {
-        let rev: i64 = tx.query_row("SELECT rev FROM docs WHERE id = ?1", [doc_id], |row| {
-            row.get(0)
-        })?;
-        tx.execute(
-            "UPDATE docs SET hash = ?1, rev = ?2, title = ?3, type = ?4, scope = ?5, project = ?6,
-             status = 'active', updated = ?7, name = ?8 WHERE id = ?9",
-            params![
-                hash,
-                rev + 1,
-                title,
-                doc_type,
-                scope,
-                project,
-                now,
-                name,
-                doc_id
-            ],
-        )?;
-        doc_id
-    } else {
-        tx.execute(
-            "INSERT INTO docs (path, hash, rev, title, type, scope, project, status, created, updated, name, always)
-             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, 'active', ?7, ?7, ?8, 0)",
-            params![path, hash, title, doc_type, scope, project, now, name],
-        )?;
-        tx.last_insert_rowid()
-    };
-    replace_body(&tx, other, db, doc_id, &bytes)?;
-    let written = Written {
-        id: format!("{}:{doc_id}", db.as_str()),
-        path: path.to_string(),
-        rev: 1,
-        status: "active".into(),
-        scope,
-        project,
-        superseded: Vec::new(),
-    };
-    log_ledger(
-        &tx,
-        "restore",
-        path,
-        &serde_json::json!({
-            "id": id,
-            "path": path,
-            "from": "pruned",
-            "to": "active",
-            "reason": "restore from git",
-        })
-        .to_string(),
-    )?;
+    if file.try_exists()? {
+        bail!("{path} holds another note now, move it first");
+    }
+
+    let source = config.source(name).context("unknown source")?;
+    let index = cx.index.unchecked_transaction()?;
+    let personal = cx.personal.unchecked_transaction()?;
     let saved = write_files(&[Planned {
-        path: file,
+        path: file.clone(),
         bytes: Some(bytes),
     }])?;
-    if let Err(err) = tx.commit() {
+    let restored = index_paths(&index, &personal, config, source, &[file]).and_then(|embeds| {
+        // A row that never saw the file go matches it again, so there is nothing to embed
+        let (db, doc_id) = match embeds.first() {
+            Some(&fresh) => fresh,
+            None => row_at(&index, &personal, path)?.context("the note has no row")?,
+        };
+        let tx = match db {
+            Db::Index => &index,
+            Db::Personal => &personal,
+        };
+        let row = load_restore_row(tx, doc_id)?.context("the note has no row")?;
+        log_ledger(
+            tx,
+            "restore",
+            path,
+            &serde_json::json!({
+                "id": id,
+                "path": path,
+                "from": "pruned",
+                "to": "active",
+                "reason": "restore from git",
+            })
+            .to_string(),
+        )?;
+        Ok((written_row(db, &row), embeds))
+    });
+    let restored = restored.and_then(|done| {
+        personal.commit()?;
+        index.commit()?;
+        Ok(done)
+    });
+    if restored.is_err() {
         restore_files(&saved);
-        return Err(err.into());
     }
-    Ok(written)
+    restored
+}
+
+fn row_at(index: &Connection, personal: &Connection, path: &str) -> Result<Option<(Db, i64)>> {
+    for (db, conn) in [(Db::Index, index), (Db::Personal, personal)] {
+        let id = conn
+            .query_row("SELECT id FROM docs WHERE path = ?1", [path], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(id) = id {
+            return Ok(Some((db, id)));
+        }
+    }
+    Ok(None)
 }
 
 /// The path of the newest prune of `id`. A purge after it means the owner wanted it gone for good
@@ -377,109 +363,6 @@ fn ledger_path(conn: &Connection, id: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
-}
-
-fn replace_body(
-    tx: &Transaction<'_>,
-    other: &Connection,
-    db: Db,
-    doc_id: i64,
-    bytes: &[u8],
-) -> Result<()> {
-    let content = String::from_utf8_lossy(bytes);
-    let parsed = parse("note.md", &content);
-    props::store(tx, doc_id, &Props::of(&parsed))?;
-    tx.execute("DELETE FROM links WHERE src = ?1", [doc_id])?;
-    db::replace_chunks(tx, doc_id, &db_chunks(&parsed))?;
-    for link in &parsed.links {
-        if link.kind != LinkKind::Wiki && link.target.contains("://") {
-            continue;
-        }
-        let dst = resolve_link(tx, other, db, &link.target);
-        tx.execute(INSERT_LINK, params![doc_id, dst, link.stored_kind()])?;
-    }
-    Ok(())
-}
-
-fn resolve_link(tx: &Transaction<'_>, other: &Connection, db: Db, target: &str) -> String {
-    let target = target.trim().trim_end_matches(".md");
-    if target.is_empty() {
-        return "broken:".into();
-    }
-    if let Some(id) = lookup_name(tx, target) {
-        return format!("{}:{id}", db.as_str());
-    }
-    let tail = target.rsplit('/').next().unwrap_or(target);
-    if tail != target
-        && let Some(id) = lookup_name(tx, tail)
-    {
-        return format!("{}:{id}", db.as_str());
-    }
-    let other_db = match db {
-        Db::Index => Db::Personal,
-        Db::Personal => Db::Index,
-    };
-    if let Some(id) = lookup_name_conn(other, target).or_else(|| lookup_name_conn(other, tail)) {
-        return format!("{}:{id}", other_db.as_str());
-    }
-    format!("broken:{target}")
-}
-
-fn lookup_name(tx: &Transaction<'_>, name: &str) -> Option<i64> {
-    tx.query_row(
-        "SELECT id FROM docs WHERE name = ?1 AND status IN ('active', 'stale') ORDER BY id LIMIT 1",
-        [name],
-        |row| row.get(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-}
-
-fn lookup_name_conn(conn: &Connection, name: &str) -> Option<i64> {
-    conn.query_row(
-        "SELECT id FROM docs WHERE name = ?1 AND status IN ('active', 'stale') ORDER BY id LIMIT 1",
-        [name],
-        |row| row.get(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-}
-
-pub(super) fn write_report(
-    config: &Config,
-    date: &str,
-    run: Run,
-    moves: &[Move],
-) -> Result<String> {
-    let path = config.vault.join("inbox").join(format!("decay-{date}.md"));
-    let bytes = report_markdown(date, run, moves).into_bytes();
-    atomic_write(&path, &bytes)?;
-    Ok(path.display().to_string())
-}
-
-fn report_markdown(date: &str, run: Run, moves: &[Move]) -> String {
-    let mut body = format!("# Decay {date}\n\n");
-    match run {
-        Run::DryRun => body.push_str("Dry run. No note was changed.\n"),
-        Run::Apply => body.push_str("Applied.\n"),
-    }
-    body.push('\n');
-    if moves.is_empty() {
-        body.push_str("No moves.\n");
-    } else {
-        for next in moves {
-            let _ = writeln!(
-                body,
-                "- `{}` `{}` {} -> {}: {}",
-                next.id, next.path, next.from, next.to, next.reason
-            );
-        }
-    }
-    format!(
-        "---\nname: decay-{date}\ntitle: Decay {date}\ntype: doc\nscope: global\nstatus: active\n---\n\n{body}"
-    )
 }
 
 pub(super) fn rewrite_note(content: &str, to: &str, day: &str) -> String {

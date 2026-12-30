@@ -441,6 +441,8 @@ fn read_here<T>(
 impl From<FilterArgs> for Filters {
     fn from(args: FilterArgs) -> Self {
         Self {
+            hide_agents: Vec::new(),
+            reviews: false,
             scope: args.scope,
             project: args.project,
             source: args.source,

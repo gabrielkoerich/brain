@@ -12,6 +12,7 @@ use crate::read::since::Change;
 use crate::read::tree::Node;
 use crate::serve::browse::{self, Facets, Inbox, Item, Project, Row, TagCount, Tagged};
 use crate::serve::render::{self, Links, encode};
+use crate::text::marks::REVIEW_TYPE;
 use crate::text::props::Types;
 use crate::vault::task::{Filter, Groups};
 use crate::{
@@ -607,19 +608,22 @@ pub(crate) fn inbox(inbox: &Inbox, uploaded: &[String], side: &Side) -> Html<Str
     layout(&Page::new("Inbox", main), side)
 }
 
-/// `writable` names the sources the viewer may create notes in, and an open folder there links to a new note
-pub(crate) fn tree(roots: &[Node], writable: &[String], side: &Side) -> Html<String> {
-    let main = if roots.is_empty() {
+/// The same tree as the left column, which hides its copy here except in the phone's drawer
+pub(crate) fn tree(side: &Side) -> Html<String> {
+    let main = if side.tree.is_empty() {
         "<h1>Notes</h1><p class=\"empty\">No notes to show.</p>".to_string()
     } else {
         format!(
             "<h1>Notes</h1><ul class=\"tree\">{}</ul>",
-            tree_items(roots, writable, None)
+            tree_items(&side.tree, &side.writable, None)
         )
     };
-    layout(&Page::new("Notes", main), side)
+    let mut page = Page::new("Notes", main);
+    page.class = "tree-page";
+    layout(&page, side)
 }
 
+/// `writable` names the sources the viewer may create notes in, and an open folder there links to a new note
 pub(super) fn tree_items(nodes: &[Node], writable: &[String], current: Option<&str>) -> String {
     let mut out = String::new();
     for node in nodes {
@@ -654,8 +658,10 @@ pub(super) fn tree_items(nodes: &[Node], writable: &[String], current: Option<&s
         };
         let _ = write!(
             out,
-            "<li><a href=\"{}\">{} {}<span class=\"count\">{}</span></a>",
+            "<li><a href=\"{}\" data-dir=\"{}\" aria-expanded=\"{}\">{} {}<span class=\"count\">{}</span></a>",
             href,
+            esc(&node.path),
+            node.children.is_some(),
             mark,
             esc(&node.name),
             node.count
@@ -749,6 +755,50 @@ fn change_list(changes: &[Change]) -> String {
     }
     out.push_str("</ol>");
     out
+}
+
+/// Every session review as a diary: one heading per day, the newest first
+pub(crate) fn reviews(
+    (items, older): &(Vec<Item>, bool),
+    project: Option<&str>,
+    skip: usize,
+    facets: &Facets,
+    links: &dyn Links,
+    side: &Side,
+) -> Html<String> {
+    let mut main = format!(
+        "<h1>Session reviews</h1>\
+<form class=\"filters\" action=\"/ui/reviews\" method=\"get\">{}<button type=\"submit\">Filter</button></form>\
+<form class=\"find-page\" action=\"/ui\" method=\"get\" role=\"search\"><input type=\"hidden\" name=\"type\" value=\"{REVIEW_TYPE}\">\
+<input type=\"search\" name=\"q\" placeholder=\"Search reviews\" aria-label=\"Search reviews\"><button type=\"submit\">Search</button></form>",
+        select("project", "any project", &facets.projects, project)
+    );
+    if items.is_empty() {
+        main.push_str("<p class=\"empty\">No session reviews.</p>");
+    }
+
+    let mut open = String::new();
+    for item in items {
+        let day: String = item
+            .updated
+            .iter()
+            .flat_map(|at| at.chars().take(10))
+            .collect();
+        if day != open {
+            let _ = write!(main, "<h2>{}</h2>", esc(&day));
+            open = day;
+        }
+        main.push_str(&item_block(item, links));
+    }
+    if *older {
+        let _ = write!(
+            main,
+            "<p><a rel=\"next\" href=\"/ui/reviews?project={}&amp;skip={}\">Older</a></p>",
+            url_enc(project.unwrap_or_default()),
+            skip.saturating_add(browse::REVIEWS_PAGE)
+        );
+    }
+    layout(&Page::new("Session reviews", main), side)
 }
 
 fn session_list(sessions: &[Recent]) -> String {

@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use super::PushConflict;
+use super::receive::check;
 use crate::config::Source;
+use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{self, Written};
 use crate::store::index::{Grew, Tail, index_tail};
 use crate::store::sqlite::Db;
@@ -16,14 +18,16 @@ use crate::vault::compaction;
 
 /**
  * Grows a session archive and indexes the new tail in one writer job. With `append` the job first
- * checks the file still ends where the collector last left it, then appends and fsyncs. Without it
- * the job only indexes what a file watcher saw past `from`
+ * checks the file still ends where the collector last left it and that the caller may write the
+ * session with and without the new text, then appends and fsyncs. The recorded end is only the last
+ * bytes, so another session can have it too. Without `append` the job only indexes what a file
+ * watcher saw past `from`
  **/
 pub struct TailJob {
     pub source: Source,
     pub file: PathBuf,
     pub from: u64,
-    pub append: Option<(Tail, String)>,
+    pub append: Option<(Tail, String, Access)>,
     /// Write the project's handoff when the indexed tail holds a compaction summary, which only a
     /// watcher pass and a session append ask for
     pub handoff: bool,
@@ -33,7 +37,7 @@ impl TailJob {
     /// Whether the part this job indexes holds a compaction summary heading
     fn summarizes(&self) -> bool {
         match &self.append {
-            Some((_, text)) => !summary_ranges(text).is_empty(),
+            Some((_, text, _)) => !summary_ranges(text).is_empty(),
             None => tail_summarizes(&self.file, self.from),
         }
     }
@@ -41,7 +45,7 @@ impl TailJob {
     fn run(&self, cx: &db::ApplyCx<'_>) -> Result<Vec<(Db, i64)>> {
         let config = cx.config.context("writer has no config")?;
         let from = match &self.append {
-            Some((prev, text)) => {
+            Some((prev, text, access)) => {
                 let mut handle = fs::OpenOptions::new()
                     .read(true)
                     .append(true)
@@ -49,6 +53,14 @@ impl TailJob {
                     .map_err(|_| PushConflict)?;
                 if prev.check(&mut handle)? != Some(Grew::Same) {
                     return Err(PushConflict.into());
+                }
+                if !access.is_owner() {
+                    let mut old = String::new();
+                    handle.rewind()?;
+                    handle.read_to_string(&mut old).map_err(|_| AclDeny)?;
+                    check(config, access, &self.file, &old)?;
+                    old.push_str(text);
+                    check(config, access, &self.file, &old)?;
                 }
                 if text.is_empty() {
                     return Ok(Vec::new());

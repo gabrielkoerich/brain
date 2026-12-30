@@ -193,7 +193,7 @@ fn every_page_uses_the_shared_layout() {
             recent(&[], &UiFilters::default(), &facets, &side).0,
         ),
         ("inbox", inbox(&Inbox::default(), &[], &side).0),
-        ("tree", tree(&[], &[], &side).0),
+        ("tree", tree(&side).0),
         ("editor", editor(&loaded, &side).0),
         ("new", new_note("notes/work", "fresh", &[], &side).0),
         ("eval", eval(None, &[], &side).0),

@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::Duration;
 
-use super::{Tree, call, post, post_with, request, request_with, writable_tree, write};
+use super::{Tree, call, post, post_with, request, request_with, writable_tree, write, write_acl};
 use crate::config::Config;
 use crate::serve::http::remote::http_agent;
 use crate::serve::http::spawn;
@@ -133,6 +133,51 @@ fn relative_links_in_a_memory_index_lead_to_their_notes_on_the_project_and_note_
     check(&body);
 }
 
+/// The diary lists the reviews of the caller's projects, each under its day with its session link
+fn assert_reviews(base: &str, agent: &str, owner: &[(&str, &str)]) {
+    let (status, body) = request_with(base, None, "/ui/reviews", owner);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("No session reviews."), "{body}");
+    for (project, session, went) in [
+        ("shop", "sess-ui", "shopreview <b>went</b> wrong"),
+        ("tenor", "t1", "tenorreview"),
+    ] {
+        let (failed, text) = call(
+            base,
+            agent,
+            "session_review",
+            &serde_json::json!({
+                "project": project, "session": session, "agent": "claude", "model": "m", "went": went
+            }),
+        );
+        // This token writes to shop only
+        assert_eq!(failed, project != "shop", "{text}");
+    }
+
+    let (_, body) = request_with(base, None, "/ui/reviews", owner);
+    let day = clock::today_date();
+    for want in [
+        format!("<h2>{day}</h2>"),
+        format!("Session review {day}, shop"),
+        "shopreview".into(),
+        "claude, <code>m</code>".into(),
+        "/ui/docs/index:".into(),
+    ] {
+        assert!(body.contains(&want), "{want}: {body}");
+    }
+    assert!(!body.contains("<b>went</b>"), "{body}");
+    assert!(!body.contains("tenorreview"), "{body}");
+    let (_, body) = request_with(base, None, "/ui/reviews?project=tenor", owner);
+    assert!(body.contains("No session reviews."), "{body}");
+    let (_, body) = request_with(base, None, "/ui/reviews?project=shop&skip=1", owner);
+    assert!(body.contains("No session reviews."), "{body}");
+    let (_, body) = request_with(base, None, "/ui?q=shopreview&type=session-review", owner);
+    assert!(
+        ui_paths(&body)[0].ends_with("reviews/claude.sess-ui.md"),
+        "{body}"
+    );
+}
+
 #[test]
 fn the_ui_filters_search_shows_a_project_recent_changes_a_session_and_takes_an_upload() {
     let tree = Tree::new();
@@ -206,6 +251,8 @@ fn the_ui_filters_search_shows_a_project_recent_changes_a_session_and_takes_an_u
     assert!(body.contains("<option value=\"shop\" selected>"), "{body}");
     assert!(body.contains("<option value=\"vault\" selected>"), "{body}");
     assert!(body.contains("/ui/projects/shop"), "{body}");
+
+    assert_reviews(&base, &agent, &owner);
 
     let (status, body) = request_with(&base, None, "/ui/projects", &owner);
     assert_eq!(status, 200, "{body}");
@@ -643,7 +690,21 @@ fn the_ui_tree_lists_sources_by_grant_and_notes_show_their_folders() {
     assert!(!body.contains("open=notes"), "{body}");
     let (status, body) = request(&base, Some(&owner), "/ui/tree?open=notes/journal");
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("Hidden ledger"), "{body}");
+    // The page and the phone's drawer each hold the tree, open at the same folder
+    let (drawer, page) = body.split_once("</nav><main").unwrap();
+    for part in [drawer, page] {
+        assert!(part.contains("Hidden ledger"), "{body}");
+        assert!(
+            part.contains("data-dir=\"notes/journal\" aria-expanded=\"true\""),
+            "{body}"
+        );
+    }
+    assert!(
+        drawer.contains("<a href=\"/ui/tree\">Notes</a><button type=\"button\" aria-expanded=\"true\" aria-controls=\"side-tree\">Notes</button>"),
+        "{body}"
+    );
+    assert_eq!(body.matches("id=\"side-tree\"").count(), 1, "{body}");
+    assert!(body.contains("<body class=\"tree-page\">"), "{body}");
     assert!(body.contains("open=notes\""), "{body}");
     let (status, body) = request(&base, Some(&agent), "/ui/tree?open=notes/journal");
     assert_eq!(status, 200, "{body}");
@@ -1065,6 +1126,9 @@ fn the_search_box_completes_titles_and_a_note_shows_who_links_to_it() {
     let (status, body) = request(&base, None, "/ui/assets/app.js");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("/ui/api/complete"), "{body}");
+    // A folder opens in place only at the width where the stylesheet makes the left column a drawer
+    let phone = "(max-width: 719px)";
+    assert!(body.contains(&format!("matchMedia(\"{phone}\")")), "{body}");
     // The client gunzips the module, so the body is wasm only when the server sent the encoding
     let mut wasm = http_agent()
         .get(format!("{base}/ui/assets/calc.wasm"))
@@ -1076,6 +1140,7 @@ fn the_search_box_completes_titles_and_a_note_shows_who_links_to_it() {
 
     // The stylesheet names each font by hash, and the server serves exactly those names
     let (_, css) = request(&base, None, "/ui/assets/app.css");
+    assert!(css.contains(&format!("@media {phone} {{")), "{css}");
     for (name, _) in ui::fonts() {
         assert!(css.contains(&format!("/ui/assets/fonts/{name}")), "{css}");
         let mut font = http_agent()
@@ -1518,4 +1583,109 @@ fn an_agent_token_and_a_source_without_ui_writable_cannot_write_from_the_ui() {
     assert!(fs::read_to_string(&rule).unwrap().contains("vaultword"));
     let (status, body) = post_with(&base, "/ui/api/save", &with_owner, &save);
     assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn an_extra_daily_folder_shows_only_to_its_readers_and_is_never_written() {
+    let (dir, mut config, acl) = writable_tree();
+    let (vault, notes) = (dir.path().join("vault"), dir.path().join("notes"));
+    for source in &mut config.sources {
+        source.ui_writable = source.name == "vault";
+    }
+    config.daily.folder = "vault/journal".into();
+    config.daily.extra_folders = vec!["notes/journal".into()];
+    let date = daily::today();
+    let extra = notes.join(format!("journal/{date}-diary.md"));
+    write(&extra, "# Diary of today\n");
+    write(
+        &notes.join("journal/2026-10-05-secret.md"),
+        "# Hidden diary\n",
+    );
+    write(
+        &notes.join("journal/2026-10-07-secret.md"),
+        "# Hidden wednesday\n",
+    );
+    write(&vault.join("journal/2026-10-07-daily.md"), "# Open day\n");
+    ingest::run(&config).unwrap();
+    write_acl(
+        &acl,
+        r#"
+        [client.owner]
+        grants = [{ scope = "*", perm = "admin" }]
+        [client.guest]
+        grants = [{ scope = "global", perm = "read" }]
+        "#,
+    );
+    let owner_token = token::add(&config, "owner").unwrap();
+    let writer = Writer::open(&config).unwrap();
+    let server = spawn(config.clone(), writer, &acl, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let base = server.base();
+    let owner = [("remote-user", "owner")];
+
+    let day = daily::find(&config, &Access::all(), "2026-10-07")
+        .unwrap()
+        .unwrap();
+    let page = format!("/ui/docs/{}", day.id);
+    let (status, body) = request_with(&base, None, &page, &owner);
+    assert_eq!(status, 200, "{body}");
+    let nav = daily::nav(&config, &Access::all(), &day.path)
+        .unwrap()
+        .unwrap();
+    let hidden = &nav.same_day[1].id;
+    let monday = &nav.prev.unwrap().id;
+    for want in [
+        format!(
+            "<a href=\"/ui/docs/{}\" aria-current=\"page\">Open day</a>",
+            day.id
+        ),
+        format!("<a href=\"/ui/docs/{hidden}\">Hidden wednesday</a>"),
+        format!("<td class=\"has\"><a href=\"/ui/docs/{monday}\">5</a></td>"),
+        format!("<a rel=\"prev\" href=\"/ui/docs/{monday}\">"),
+    ] {
+        assert!(body.contains(&want), "{want}: {body}");
+    }
+    let (status, body) = request_with(&base, None, &format!("/ui/docs/{hidden}"), &owner);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<h2>October 2026</h2>"), "{body}");
+
+    let guest = [("remote-user", "guest")];
+    let (status, body) = request_with(&base, None, &page, &guest);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<h2>October 2026</h2>"), "{body}");
+    assert!(body.contains("<td><span>5</span></td>"), "{body}");
+    for leak in ["Hidden", "secret", "rel=\"prev\"", "day-notes", "personal:"] {
+        assert!(!body.contains(leak), "{leak}: {body}");
+    }
+    let (status, _) = request_with(&base, None, &format!("/ui/docs/{hidden}"), &guest);
+    assert_eq!(status, 403);
+
+    // Today has a note only in the extra folder, so every write makes one in the daily folder
+    let own = vault.join(format!("journal/{date}-daily.md"));
+    let (status, body) = request_with(&base, None, "/ui/tree/today", &owner);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&format!("No note for {date} yet")), "{body}");
+    let (status, body) = post_with(&base, "/ui/tree/today", &owner, &serde_json::json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&format!("/ui/edit/vault/journal/{date}-daily.md")),
+        "{body}"
+    );
+    let capture = serde_json::json!({ "text": "buy milk", "target": "daily" });
+    let (status, body) = post(&base, Some(&owner_token), "/api/capture", &capture);
+    assert_eq!(status, 200, "{body}");
+    for (tool, args) in [
+        ("daily_append", serde_json::json!({ "text": "- appended" })),
+        (
+            "task_add",
+            serde_json::json!({ "target": "daily", "text": "a task" }),
+        ),
+    ] {
+        let (failed, text) = call(&base, &owner_token, tool, &args);
+        assert!(!failed, "{text}");
+    }
+    let text = fs::read_to_string(&own).unwrap();
+    for want in ["buy milk", "- appended", "- [ ] a task"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert_eq!(fs::read_to_string(&extra).unwrap(), "# Diary of today\n");
 }

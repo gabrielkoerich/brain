@@ -25,7 +25,8 @@ pub(crate) use self::eval::eval;
 pub(crate) use self::lists::project;
 use self::lists::tree_items;
 pub(crate) use self::lists::{
-    Lines, Vectors, complete, home, inbox, project_page, projects, recent, tag, tags, tasks, tree,
+    Lines, Vectors, complete, home, inbox, project_page, projects, recent, reviews, tag, tags,
+    tasks, tree,
 };
 pub(crate) use self::note::{CaptureForm, capture, editor, new_note, note};
 
@@ -274,16 +275,21 @@ fn side_html(side: &Side) -> String {
 <li><a href=\"/ui/tasks\">Tasks</a></li>\
 <li><a href=\"/ui/capture\">Capture</a></li>\
 <li><a href=\"/ui/recent\">Recent</a></li>\
+<li><a href=\"/ui/reviews\">Reviews</a></li>\
 <li><a href=\"/ui/inbox\">Inbox</a></li>\
 <li><a href=\"/ui/tags\">Tags</a></li>\
 <li><a href=\"/ui/eval\">Eval</a></li>\
-<li><a href=\"/ui/status\">Status</a></li></ul>\
-<h2><a href=\"/ui/tree\">Notes</a></h2>",
+<li><a href=\"/ui/status\">Status</a></li></ul>",
     );
-    if !side.tree.is_empty() {
+    if side.tree.is_empty() {
+        out.push_str("<h2><a href=\"/ui/tree\">Notes</a></h2>");
+    } else {
+        // The stylesheet shows the button on a phone with scripts on, and the link everywhere else
         let _ = write!(
             out,
-            "<ul class=\"tree\">{}</ul>",
+            "<h2 class=\"notes\"><a href=\"/ui/tree\">Notes</a>\
+<button type=\"button\" aria-expanded=\"true\" aria-controls=\"side-tree\">Notes</button></h2>\
+<ul id=\"side-tree\" class=\"tree\">{}</ul>",
             tree_items(&side.tree, &side.writable, side.current.as_deref())
         );
     }

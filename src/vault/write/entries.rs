@@ -1,25 +1,29 @@
-use std::fs;
+use std::path::{Path, PathBuf};
+use std::{fs, slice};
 
 use anyhow::{Context, Result};
 use rusqlite::{Transaction, params};
 
+use super::edit::{Parked, conflict_note};
 use super::files::{
-    NewRow, NoteText, body_of, check_token, commit_files, config, db_for, doc_id,
-    ensure_trailing_nl, ensure_writable, file_of, insert_doc, load_by_path, load_row, log_event,
-    log_redactions, other, parse_doc_id, parse_scope, pick, provenance, render_note, replace_body,
-    rewrite, sha256_hex, vault_source, written_from,
+    NoteText, body_of, caught_up, check_token, commit_files, commit_indexed, config, db_for,
+    ensure_trailing_nl, ensure_writable, file_of, gate, load_by_path, load_row, log_event,
+    log_redactions, other, parse_doc_id, parse_scope, pick, provenance, read_note, render_note,
+    restore, rewrite, sha256_hex, vault_source, write_files, written_from,
 };
 use super::keys::{Grant, cached, replay_out, store_key};
-use super::{AppendEntries, Approve, Planned, WriteDeny};
-use crate::config::Config;
+use super::{AppendEntries, Approve, Planned, Remember, Row, WriteDeny};
+use crate::config::{Config, Scope};
 use crate::store::acl::{Access, AclDeny};
-use crate::store::db::{ApplyCx, ApplyOut, Written};
+use crate::store::db::{ApplyCx, ApplyOut};
 use crate::store::errors::{BadQuery, DocMissing, check_slug};
+use crate::store::index::{index_paths, project_for, row_scope};
 use crate::store::sqlite::Db;
 use crate::text::entries::{
     Entry, MERGE_SIMILARITY, entry_id, parse_entries, render_entry, render_repeat, similarity,
     tokens,
 };
+use crate::text::frontmatter::split_and_parse;
 use crate::{clock, text::redact};
 
 pub(super) fn entries_in(
@@ -50,6 +54,19 @@ pub(super) fn entries_in(
     let source = vault_source(config)?;
     let path = format!("{}/{rel}", source.name);
     ensure_writable(config, &path)?;
+    caught_up(cx, slice::from_ref(&path), || {
+        append_to(cx, req, access, scope, &path)
+    })
+}
+
+fn append_to(
+    cx: &ApplyCx<'_>,
+    req: &AppendEntries,
+    access: &Access,
+    scope: &str,
+    path: &str,
+) -> Result<ApplyOut> {
+    let config = config(cx)?;
     let db = db_for(scope);
     let tx = pick(cx, db).unchecked_transaction()?;
     if let Some(written) = cached(&tx, &req.idempotency_key, access, Grant::Write)? {
@@ -58,14 +75,35 @@ pub(super) fn entries_in(
 
     let now = clock::now_utc();
     let date = now.get(..10).unwrap_or(&now).to_string();
-    let existing = load_by_path(&tx, &path)?;
-    let file = file_of(config, &path)?;
-    let mut body = match &existing {
+    let existing = load_by_path(&tx, path)?;
+    let file = file_of(config, path)?;
+    gate(access, existing.as_ref(), &file)?;
+    let old = match &existing {
         Some(_) => {
-            body_of(&fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?)
+            Some(fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?)
         }
-        None => format!("# {} entries\n", req.topic),
+        None => None,
     };
+    let kept = split_and_parse(old.as_deref().unwrap_or_default()).0;
+    if let Some(row) = &existing {
+        let project = row.project.as_deref();
+        // The row gives a file that names no scope the one of its folder, which the owner may not mean
+        let ours = kept.scope.as_deref() == Some(scope)
+            && row.scope == scope
+            && (scope != "project" || project == req.project.as_deref());
+        if !ours {
+            return Err(AclDeny.into());
+        }
+
+        // The distiller appends with every grant, and an entry must not become part of a rule
+        if row.always {
+            return Err(WriteDeny("always-rule").into());
+        }
+    }
+
+    let mut body = old
+        .as_deref()
+        .map_or_else(|| format!("# {} entries\n", req.topic), body_of);
     let mut known = parse_entries(&body);
     let self_id = existing.as_ref().map_or(-1, |row| row.id);
     let mut appended = 0;
@@ -126,84 +164,47 @@ pub(super) fn entries_in(
     let name = format!("{owner}-{}-entries", req.topic);
     let title = format!("{} entries", req.topic);
     let source_ref = provenance(&req.agent, &req.session);
-    let created = existing
-        .as_ref()
-        .and_then(|row| row.created.clone())
-        .unwrap_or_else(|| now.clone());
-    let rev = existing.as_ref().map_or(1, |row| row.rev + 1);
-    let content = render_note(&NoteText {
-        name: &name,
-        title: &title,
-        doc_type: "learning-entry",
-        scope,
-        project: req.project.as_deref(),
-        status: "active",
-        always: false,
-        supersedes: &[],
-        source: Some(&source_ref),
-        agent: Some(&req.agent),
-        created: Some(&created),
-        updated: Some(&now),
-        body: &body,
-    });
-    let redacted = redact::redact(&content);
-    let bytes = redacted.text.as_bytes().to_vec();
-    let hash = sha256_hex(&bytes);
-    let id = if let Some(row) = &existing {
-        tx.execute(
-            "UPDATE docs SET hash = ?1, rev = ?2, title = ?3, type = 'learning-entry', scope = ?4,
-             project = ?5, status = 'active', updated = ?6, agent = ?7, source = ?8, name = ?9, always = 0
-             WHERE id = ?10",
-            params![hash, rev, title, scope, req.project, now, req.agent, source_ref, name, row.id],
-        )?;
-        row.id
-    } else {
-        insert_doc(
-            &tx,
-            &NewRow {
-                path: &path,
-                hash: &hash,
-                rev,
-                title: &title,
-                doc_type: "learning-entry",
-                scope,
-                project: req.project.as_deref(),
-                status: "active",
-                created: Some(&created),
-                updated: Some(&now),
-                agent: Some(&req.agent),
-                source: Some(&source_ref),
-                name: Some(&name),
-                always: false,
-            },
-        )?
+    let content = match &old {
+        Some(old) => {
+            let mut sets = vec![
+                ("type", "learning-entry".into()),
+                ("status", "active".into()),
+                ("updated", now.clone()),
+                ("agent", req.agent.clone()),
+                ("source", source_ref),
+            ];
+            // A file the owner started by hand can lack these, and one they set stays
+            for (key, value) in [("name", name), ("title", title), ("created", now)] {
+                if !kept.mapping.contains_key(key) {
+                    sets.push((key, value));
+                }
+            }
+            rewrite(old, &sets, Some(&body))
+        }
+        None => render_note(&NoteText {
+            name: &name,
+            title: &title,
+            doc_type: "learning-entry",
+            scope,
+            project: req.project.as_deref(),
+            status: "active",
+            always: false,
+            supersedes: &[],
+            source: Some(&source_ref),
+            agent: Some(&req.agent),
+            created: Some(&now),
+            updated: Some(&now),
+            body: &body,
+        }),
     };
-    replace_body(&tx, other(cx, db), db, id, &bytes)?;
-    let written = Written {
-        id: doc_id(db, id),
+    commit_indexed(
+        cx,
+        (db, tx),
+        vault_source(config)?,
         path,
-        rev,
-        status: "active".into(),
-        scope: scope.to_string(),
-        project: req.project.clone(),
-        superseded: Vec::new(),
-    };
-    store_key(&tx, &req.idempotency_key, "entries", &written)?;
-    log_redactions(&tx, &written.path, &redacted)?;
-    log_event(&tx, "entries", &serde_json::to_string(&written)?)?;
-    commit_files(
-        tx,
-        None,
-        &[Planned {
-            path: file,
-            bytes: Some(bytes),
-        }],
-    )?;
-    Ok(ApplyOut {
-        result: Ok(written),
-        embeds: vec![(db, id)],
-        changed: true,
-    })
+        &redact::redact(&content),
+        (&req.idempotency_key, "entries"),
+    )
 }
 
 /// Up to three named notes whose chunks hold at least half the learning's words
@@ -227,7 +228,7 @@ fn related_names(tx: &Transaction<'_>, text: &str, self_id: i64) -> Result<Vec<S
          JOIN chunks c ON c.id = f.rowid
          JOIN docs d ON d.id = c.doc_id
          WHERE chunks_fts MATCH ?1 AND d.name IS NOT NULL AND d.status = 'active'
-           AND d.type NOT IN ('session', 'learning-entry') AND d.id != ?2
+           AND d.type NOT IN ('session', 'learning-entry', 'session-review') AND d.id != ?2
          ORDER BY bm25(chunks_fts) LIMIT 50",
     )?;
     let rows = stmt.query_map(params![query, self_id], |row| {
@@ -271,7 +272,7 @@ pub(super) fn approve_in(cx: &ApplyCx<'_>, req: &Approve, access: &Access) -> Re
         return Err(WriteDeny("always-rule").into());
     }
     let file = file_of(config, &row.path)?;
-    let old = fs::read_to_string(&file).unwrap_or_default();
+    let old = read_note(&file)?.unwrap_or_default();
     let now = clock::now_utc();
     let source_ref = provenance(&req.agent, &req.session);
     let content = rewrite(
@@ -296,144 +297,195 @@ pub(super) fn approve_in(cx: &ApplyCx<'_>, req: &Approve, access: &Access) -> Re
         path: file,
         bytes: Some(bytes),
     }];
-    if db == Db::Index {
-        let _ = remove_proposal(&tx, config, &written.id, &mut planned)?;
-    }
+    let listed = unlist(&tx, config, access, &written.id, &mut planned)?;
     store_key(&tx, &key, "approve", &written)?;
     log_event(&tx, "approve", &serde_json::to_string(&written)?)?;
-    commit_files(tx, None, &planned)?;
-    if db != Db::Index {
-        let _ = remove_proposal_later(cx, config, &written.id);
-    }
+    let embeds = if listed {
+        commit_with_list(cx, (db, tx), &planned)?
+    } else {
+        commit_files(tx, &planned)?;
+        Vec::new()
+    };
     Ok(ApplyOut {
         result: Ok(written),
-        embeds: Vec::new(),
+        embeds,
         changed: true,
     })
 }
 
-fn remove_proposal(
+/// The proposal list, its path in the index and its file
+fn proposal_list(config: &Config) -> Result<(String, PathBuf)> {
+    let path = format!("{}/inbox/proposed-always.md", vault_source(config)?.name);
+    let file = file_of(config, &path)?;
+    Ok((path, file))
+}
+
+/**
+ * The text of the proposal list for a caller that may change it, a new one when there is no
+ * file. A write to the default list, global and of no project, needs only the grant on the
+ * note it is about. A list the owner gave another place needs `write` there, or `admin` when it is
+ * a rule. Nobody changes one whose place cannot be read, since the owner may mean a narrower one
+ **/
+fn open_list(config: &Config, access: &Access, file: &Path) -> Result<Option<String>> {
+    let old = match read_note(file) {
+        Ok(Some(old)) => old,
+        Ok(None) => return Ok(Some(new_list())),
+        Err(err) => {
+            eprintln!("the proposal list is left as it is: {err:#}");
+            return Ok(None);
+        }
+    };
+    let fields = split_and_parse(&old).0;
+    let named = fields.scope.as_deref();
+    let unread = match named {
+        Some(scope) => Scope::parse_name(scope).is_none(),
+        None => fields.mapping.contains_key("scope"),
+    };
+    if fields.warning.is_some() || unread {
+        return Ok(None);
+    }
+
+    let source = vault_source(config)?;
+    let scope = row_scope(source, file, named);
+    let project = project_for(source, &source.rel(file), fields.project);
+    let project = project.as_deref();
+    let may = if fields.always == Some(true) {
+        access.allows_admin(scope.as_str(), project)
+    } else {
+        (scope == Scope::Global && project.is_none())
+            || access.allows_write(scope.as_str(), project)
+    };
+    Ok(may.then_some(old))
+}
+
+/// Takes the line `propose` wrote for a note out of the list. True when that changes the list
+fn unlist(
     tx: &Transaction<'_>,
     config: &Config,
+    access: &Access,
     id: &str,
     planned: &mut Vec<Planned>,
-) -> Result<Option<i64>> {
-    let source = vault_source(config)?;
-    let path = format!("{}/inbox/proposed-always.md", source.name);
-    let file = file_of(config, &path)?;
-    let old = fs::read_to_string(&file).unwrap_or_default();
-    if old.is_empty() {
-        return Ok(None);
-    }
-    let kept: Vec<_> = proposal_lines(&old)
-        .into_iter()
-        .filter(|line| !line_has_id(line, id))
+) -> Result<bool> {
+    let (path, file) = proposal_list(config)?;
+    let Some(old) = open_list(config, access, &file)? else {
+        return Ok(false);
+    };
+    let body = body_of(&old);
+    let kept: String = body
+        .split_inclusive('\n')
+        .filter(|line| !is_line_of(line, id))
         .collect();
-    let bytes = proposal_file(&kept).into_bytes();
-    let hash = sha256_hex(&bytes);
-    let existing = load_by_path(tx, &path)?;
-    let Some(row) = existing else {
-        planned.push(Planned {
-            path: file,
-            bytes: Some(bytes),
-        });
-        return Ok(None);
-    };
-    let rev = row.rev + 1;
-    let now = clock::now_utc();
-    tx.execute(
-        "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3 WHERE id = ?4",
-        params![hash, rev, now, row.id],
-    )?;
-    // Chunks are replaced after the bytes are final. The personal connection is unused for links
-    replace_body(tx, tx, Db::Index, row.id, &bytes)?;
-    planned.push(Planned {
-        path: file,
-        bytes: Some(bytes),
-    });
-    Ok(Some(row.id))
+    if kept == body {
+        return Ok(false);
+    }
+
+    let text = rewrite(&old, &[("updated", clock::now_utc())], Some(&kept));
+    plan_list(tx, (&path, file), &text, planned)?;
+    Ok(true)
 }
 
-fn remove_proposal_later(cx: &ApplyCx<'_>, config: &Config, id: &str) -> Result<()> {
-    let mut planned = Vec::new();
-    let tx = cx.index.unchecked_transaction()?;
-    let _ = remove_proposal(&tx, config, id, &mut planned)?;
-    commit_files(tx, None, &planned)
-}
-
-pub(super) fn upsert_proposal(
+/**
+ * Adds the note `req` wrote to the list of proposed always-rules, under the text the list holds.
+ * True when that changes the list. The line waits in a private inbox note instead when the caller
+ * may not change the list. The list is wider than a private note, so it gets no name of one
+ **/
+pub(super) fn propose(
     tx: &Transaction<'_>,
-    other: &rusqlite::Connection,
     config: &Config,
-    line: &str,
+    access: &Access,
+    (id, req): (&str, &Remember),
     planned: &mut Vec<Planned>,
-) -> Result<i64> {
-    let source = vault_source(config)?;
-    let path = format!("{}/inbox/proposed-always.md", source.name);
-    let file = file_of(config, &path)?;
-    let old = fs::read_to_string(&file).unwrap_or_default();
-    let mut lines = proposal_lines(&old);
-    if !lines.iter().any(|existing| existing == line) {
-        lines.push(line.to_string());
-    }
-    let bytes = proposal_file(&lines).into_bytes();
-    let hash = sha256_hex(&bytes);
-    let now = clock::now_utc();
-    let id = if let Some(row) = load_by_path(tx, &path)? {
-        let rev = row.rev + 1;
-        tx.execute(
-            "UPDATE docs SET hash = ?1, rev = ?2, updated = ?3 WHERE id = ?4",
-            params![hash, rev, now, row.id],
-        )?;
-        row.id
+) -> Result<bool> {
+    let line = if db_for(&req.scope) == Db::Personal {
+        format!("- {id}\n")
     } else {
-        insert_doc(
-            tx,
-            &NewRow {
-                path: &path,
-                hash: &hash,
-                rev: 1,
-                title: "Proposed always-rules",
-                doc_type: "reference",
-                scope: "global",
-                project: None,
-                status: "active",
-                created: Some(&now),
-                updated: Some(&now),
-                agent: Some("brain"),
-                source: None,
-                name: Some("proposed-always"),
-                always: false,
-            },
-        )?
+        format!("- {id} {}\n", req.name)
     };
-    replace_body(tx, other, Db::Index, id, &bytes)?;
+    let (path, file) = proposal_list(config)?;
+    let Some(old) = open_list(config, access, &file)? else {
+        let row = Row {
+            id: 0,
+            path: path.clone(),
+            rev: load_by_path(tx, &path)?.map_or(0, |row| row.rev),
+            scope: "personal".into(),
+            project: None,
+            status: String::new(),
+            created: None,
+            always: false,
+        };
+        let parked = Parked {
+            key: &format!("{}:proposal", req.idempotency_key),
+            kind: "proposal",
+            agent: &req.agent,
+            session: &req.session,
+            why: format!("A proposed always-rule could not go in [[{path}]]."),
+            body: &line,
+        };
+        planned.push(conflict_note(config, &row, &parked).1);
+        return Ok(false);
+    };
+    let text = rewrite(
+        &old,
+        &[("status", "active".into()), ("updated", clock::now_utc())],
+        Some(&format!("{}{line}", ensure_trailing_nl(&body_of(&old)))),
+    );
+    plan_list(tx, (&path, file), &text, planned)?;
+    Ok(true)
+}
+
+fn plan_list(
+    tx: &Transaction<'_>,
+    (path, file): (&str, PathBuf),
+    text: &str,
+    planned: &mut Vec<Planned>,
+) -> Result<()> {
+    let redacted = redact::redact(text);
+    log_redactions(tx, path, &redacted)?;
     planned.push(Planned {
         path: file,
-        bytes: Some(bytes),
+        bytes: Some(redacted.text.into_bytes()),
     });
-    Ok(id)
+    Ok(())
 }
 
-fn proposal_lines(content: &str) -> Vec<String> {
-    content
-        .lines()
-        .filter(|line| line.starts_with("- "))
-        .map(str::to_string)
-        .collect()
-}
-
-fn line_has_id(line: &str, id: &str) -> bool {
-    let rest = line.trim_start_matches("- ").trim_start();
-    rest == id || rest.starts_with(&format!("{id} "))
-}
-
-fn proposal_file(lines: &[String]) -> String {
-    let mut body = String::from("Proposed always-rules.\n");
-    for line in lines {
-        body.push_str(line);
-        body.push('\n');
+/// Commits a write that also changes the proposal list, which gets the row an ingest gives its file.
+/// `tx` is open on `db`. Returns the docs of the list to embed
+pub(super) fn commit_with_list(
+    cx: &ApplyCx<'_>,
+    (db, tx): (Db, Transaction<'_>),
+    planned: &[Planned],
+) -> Result<Vec<(Db, i64)>> {
+    let config = config(cx)?;
+    let file = proposal_list(config)?.1;
+    let list = other(cx, db).unchecked_transaction()?;
+    let (index, personal) = match db {
+        Db::Index => (&tx, &list),
+        Db::Personal => (&list, &tx),
+    };
+    let saved = write_files(planned)?;
+    let embeds = match index_paths(index, personal, config, vault_source(config)?, &[file]) {
+        Ok(embeds) => embeds,
+        Err(err) => {
+            restore(&saved);
+            return Err(err);
+        }
+    };
+    if let Err(err) = tx.commit() {
+        restore(&saved);
+        return Err(err.into());
     }
+    // The note is committed and the list's file is written, so an ingest rebuilds a lost row
+    list.commit()?;
+    Ok(embeds)
+}
+
+/// The whole line is what `propose` writes, `- <id> <name>`. One with more words is the owner's
+fn is_line_of(line: &str, id: &str) -> bool {
+    let mut words = line.split_whitespace();
+    words.next() == Some("-") && words.next() == Some(id) && words.nth(1).is_none()
+}
+
+fn new_list() -> String {
     let updated = clock::now_utc();
     render_note(&NoteText {
         name: "proposed-always",
@@ -446,8 +498,8 @@ fn proposal_file(lines: &[String]) -> String {
         supersedes: &[],
         source: None,
         agent: Some("brain"),
-        created: None,
+        created: Some(&updated),
         updated: Some(&updated),
-        body: &body,
+        body: "Proposed always-rules.\n",
     })
 }

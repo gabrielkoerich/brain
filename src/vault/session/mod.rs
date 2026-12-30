@@ -27,14 +27,14 @@ pub use self::job::{INTERVAL_SECS, LABEL, Launchd, agent_path, install, plist, u
 pub use self::push::{
     flush, flush_writes, push, push_transcript, push_with, remote_distill, send_now, write_through,
 };
-pub use self::receive::{list_one, list_state, receive};
+pub use self::receive::{check_stored, list_one, list_state, receive, receive_as};
 use self::render::month_of;
 pub use self::render::render;
 pub(crate) use self::spool::messages;
 pub use self::spool::{
     BRAIN_HEADER, Fate, NoConnection, Parked, Rejected, Spool, SpooledWrite, Status as SpoolStatus,
     Through, UNREACHABLE, Unreachable, WriteStats, no_connection, queued_line, saved_line, send,
-    send_read, unreachable,
+    send_read, unreachable, valid_protocol,
 };
 pub use self::tail::TailJob;
 use crate::config::Config;
@@ -129,6 +129,8 @@ pub struct Stats {
     pub written: usize,
     pub skipped: usize,
     pub ignored: usize,
+    /// opencode sessions archived on purpose, left out until they are unarchived
+    pub archived: usize,
     pub unknown: usize,
     pub dropped: usize,
     pub truncated: usize,
@@ -389,11 +391,17 @@ pub(crate) fn external_id(agent: &str, id: &str) -> String {
 /// The month dir comes from the session's own start time, and a reparse can move it, so an existing
 /// file is looked up across months rather than at one guessed path
 pub(crate) fn find_in_raw(config: &Config, agent: &str, id: &str) -> Option<PathBuf> {
-    let months = fs::read_dir(config.raw_dir().join(agent)).ok()?;
-    months
+    all_in_raw(config, agent, id).next()
+}
+
+fn all_in_raw(config: &Config, agent: &str, id: &str) -> impl Iterator<Item = PathBuf> {
+    let file = format!("{id}.md");
+    fs::read_dir(config.raw_dir().join(agent))
+        .into_iter()
         .flatten()
-        .map(|month| month.path().join(format!("{id}.md")))
-        .find(|candidate| candidate.is_file())
+        .flatten()
+        .map(move |month| month.path().join(&file))
+        .filter(|candidate| candidate.is_file())
 }
 
 pub(crate) fn archive_path(

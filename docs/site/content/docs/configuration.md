@@ -60,6 +60,7 @@ Daily notes, which capture appends to and `/ui/tree/today` opens.
 | Key | Default | What it does |
 |---|---|---|
 | `folder` | `notes/journal` | `<source>/<folder>`. The notes directly inside it are the daily notes |
+| `extra_folders` | `[]` | More `<source>/<folder>` entries whose dated notes the calendar also shows, such as `["notes/journal"]`. They use the same `format`. Capture, `daily_append`, `task_add` and `/ui/tree/today` use only `folder`. `brain export` leaves out the notes of both |
 | `format` | `YYYY-MM-DD-*.md` | The file name. It must hold `YYYY`, `MM` and `DD`, at most one `*`, no `/`, and end in `.md`. A new note fills `*` with `daily` |
 | `template` | unset | `<source>/<path>` of the note a new daily note starts from |
 
@@ -67,7 +68,7 @@ Daily notes, which capture appends to and `/ui/tree/today` opens.
 
 ### `[nightly]`
 
-What `brain serve` runs once a day. Each job is `off`, `dry-run` or `apply`. A dry run writes its report and changes no note.
+What `brain serve` runs once a day. Each job is `off`, `dry-run` or `apply`. A dry run writes its report and changes no note. A run with nothing to report writes no file, see [upkeep](@/docs/cli.md#upkeep).
 
 | Key | Default | What it does |
 |---|---|---|
@@ -133,7 +134,7 @@ Which optional tool groups the MCP server lists. The core tools are always on. S
 
 | Key | Default | What it does |
 |---|---|---|
-| `tools` | every group | The groups to turn on: `tasks`, `query`, `owner` and `code`. `[]` lists the core tools alone. An unknown name fails the load |
+| `tools` | every group | The groups to turn on: `tasks`, `query`, `owner`, `code` and `reviews`. `[]` lists the core tools alone. An unknown name fails the load |
 
 | Group | Tools |
 |---|---|
@@ -141,8 +142,9 @@ Which optional tool groups the MCP server lists. The core tools are always on. S
 | `query` | `query` |
 | `owner` | `daily_append`, `note_create`, listed to the owner's token only |
 | `code` | `code_map`, `code_where`, `code_refs`, `code_related`, which the bridge answers |
+| `reviews` | `session_review` |
 
-A tool of a group that is off is not listed, and a call to it answers `tool not found`.
+A tool of a group that is off is not listed, and a call to it answers `tool not found`. A release from before the `reviews` group refuses a config that names it, so take the name out before a rollback.
 
 ### `[context]`
 
@@ -151,6 +153,24 @@ What a session gets at its start. See [MCP](@/docs/mcp.md#the-start-context).
 | Key | Default | What it does |
 |---|---|---|
 | `budget_tokens` | unset | The tokens the profile notes and the entries of the memory index share. The newest entries print whole until the budget is spent, each older one prints as one short line, and one last line counts what does not fit. Always-rules, the handoff and recent sessions keep their own caps outside it. Unset prints the profile and the index whole. Commented out in the example |
+
+### `[[session_agents]]`
+
+brain collects the sessions of four agents itself. A table here lets one more program push sessions of its own through `POST /api/sessions`, under its name. Not in the example.
+
+| Key | Default | What it does |
+|---|---|---|
+| `name` | required | The agent name a push carries, and its folder under `raw/`. Lower case letters, digits, `-` and `_`. A name brain uses itself, such as `claude`, is an error |
+| `scope` | required | The scope of every session it pushes |
+| `search` | `false` | Whether its sessions take part in a search that does not name the agent |
+
+The server writes the whole frontmatter of such a session: name, title (the first heading of the text), `type: session`, the configured scope, the agent and the start time. Frontmatter the program sends is dropped, and the index takes the scope of the agent's folder from this table, so the program cannot choose another scope. The text is redacted and indexed like any other session, and it is never distilled into learnings or a handoff.
+
+The program sends each session whole: a push with `append` gets 400, and so does a push under a name that is not listed.
+
+With `search` off, the agent's sessions stay out of search, of the jump box in the web UI, of a note's similar list and of the changes list. A query brings them in by naming the agent: `[agent:screen]`, or `path:sessions/screen/`. A config with no such agent adds nothing to a search's SQL.
+
+A wiki link in such a session is kept as text and makes no link, so a note that was on screen gets no backlink from it.
 
 ### `[extract]`
 

@@ -505,6 +505,23 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_never_replaces_a_handoff_the_owner_gave_to_others() {
+        let tree = Tree::new();
+        agent_handoff(&tree, "2026-11-10T08:00:00Z", "The owner's plan.");
+        let moved = tree
+            .handoff()
+            .unwrap()
+            .replace("scope: project\nproject: webapp\n", "scope: global\n");
+        fs::write(tree.handoff_file(), &moved).unwrap();
+        tree.push(&archived(
+            CLAUDE,
+            "s1",
+            vec![summary("2026-11-10T11:00:00Z", "A newer state.")],
+        ));
+        assert_eq!(tree.handoff().unwrap(), moved);
+    }
+
+    #[test]
     fn an_agent_handoff_newer_than_the_summary_stays_and_an_older_one_is_replaced() {
         let tree = Tree::new();
         agent_handoff(&tree, "2026-11-10T12:00:00Z", "Goal: the agent wrote this.");
@@ -644,6 +661,34 @@ mod tests {
             "\n## summary at 2026-11-10T11:00:00Z\n\nSummary:\n1. Primary Request and Intent: A later state.\n",
         );
         assert_eq!(tree.handoff().unwrap(), edited);
+    }
+
+    #[test]
+    fn a_summary_weighs_and_keeps_a_hand_edit_the_index_has_not_seen() {
+        let tree = Tree::new();
+        tree.push(&archived(
+            CLAUDE,
+            "s1",
+            vec![summary("2026-11-10T10:00:00Z", "Run just sync under bash.")],
+        ));
+        let newer = "\n## summary at 2026-11-10T11:00:00Z\n\nSummary:\n1. Primary Request and Intent: A later state.\n";
+        let edited = format!("{}The owner added this.\n", tree.handoff().unwrap());
+        let moved = edited.replace("T10:00:00Z", "T12:00:00Z");
+        fs::write(tree.handoff_file(), &moved).unwrap();
+        tree.append(CLAUDE, "s1", newer);
+        assert_eq!(tree.handoff().unwrap(), moved);
+
+        // An edit that left `updated` alone loses to the summary, and the inbox keeps its text
+        fs::write(tree.handoff_file(), &edited).unwrap();
+        tree.append(CLAUDE, "s1", &newer.replace("T11:", "T13:"));
+        let text = tree.handoff().unwrap();
+        assert!(text.contains("A later state."), "{text}");
+        let copies: Vec<String> = fs::read_dir(tree.config.vault.join("inbox"))
+            .unwrap()
+            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert!(copies[0].contains("The owner added this."), "{copies:?}");
     }
 
     #[test]
