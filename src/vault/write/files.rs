@@ -830,9 +830,21 @@ pub(super) fn put_section(body: &str, section: &str, text: &str) -> Result<Strin
         );
     }
 
-    let found = headings(body);
-    if let Some(index) = named_heading(body, &found, section) {
-        return Ok(replace_section(body, &found, index, text));
+    // The parser says what is a heading, since a `#` line in a listed code block or in HTML is none
+    let named = section::headings(body)
+        .into_iter()
+        .filter_map(|heading| {
+            let offset = line_start(body, heading.range.start);
+            let (level, text) = parse_atx_heading(body[offset..].lines().next()?)?;
+            Some(Heading {
+                offset,
+                level,
+                text: text.to_string(),
+            })
+        })
+        .collect::<Vec<_>>();
+    if let Some(index) = named_heading(body, &named, section) {
+        return Ok(replace_section(body, &named[index], text));
     }
 
     // Underlined, or in a quote or a list, where the end of its text is not clear
@@ -926,22 +938,26 @@ fn parsed_end(body: &str, after: usize, level: u8) -> usize {
         .into_iter()
         .filter(|next| next.level <= level && next.range.start >= after)
         .map(|next| {
-            let line = body[..next.range.start].rfind('\n').map_or(0, |at| at + 1);
+            let line = line_start(body, next.range.start);
             (line, &body[line..next.range.start])
         })
         .find(|(_, before)| before.trim().is_empty())
         .map_or(body.len(), |(line, _)| line)
 }
 
-fn replace_section(body: &str, found: &[Heading], index: usize, replacement: &str) -> String {
-    let heading = &found[index];
+fn line_start(body: &str, at: usize) -> usize {
+    body[..at].rfind('\n').map_or(0, |before| before + 1)
+}
+
+fn replace_section(body: &str, heading: &Heading, replacement: &str) -> String {
     let after_heading = body[heading.offset..]
         .find('\n')
         .map_or(body.len(), |i| heading.offset + i + 1);
-    let end = found
-        .iter()
-        .skip(index + 1)
-        .find(|next| next.level <= heading.level)
+    // An indented `#` line can be a comment in a listed code block, so only the parser can end on one
+    let end = headings(body)
+        .into_iter()
+        .filter(|next| next.offset > heading.offset && next.level <= heading.level)
+        .find(|next| !body[next.offset..].starts_with(' '))
         .map_or(body.len(), |next| next.offset)
         .min(parsed_end(body, after_heading, heading.level));
     let middle = replacement.trim_matches('\n');
@@ -1019,6 +1035,12 @@ mod tests {
         for (old, after) in [
             ("1. ```sh\n   run\n   ```\n2. done", "## Next\n\nprecious\n"),
             ("old", "Other\n=====\n\nprecious\n"),
+            ("old", "  ## Indented\n\nprecious\n"),
+            // A comment in a listed code block ended the section and left a stray fence
+            (
+                "1. ```sh\n   # install\n   run\n   ```",
+                "## Next\n\nprecious\n",
+            ),
         ] {
             let body = format!("## Steps\n\n{old}\n\n{after}");
             assert_eq!(
@@ -1026,6 +1048,14 @@ mod tests {
                 format!("## Steps\n\nnew text\n\n{after}")
             );
         }
+        // The parser hides a heading in HTML, and its text stays
+        assert_eq!(
+            put(
+                "## Steps\n\n<div>\n## Hidden\n</div>\n\nprecious\n",
+                "Steps"
+            ),
+            "## Steps\n\nnew text\n\n## Hidden\n</div>\n\nprecious\n"
+        );
         // A heading in a quote or a list is text of the section
         for inner in ["> ## Quoted\n> said", "- ## Item\n  more"] {
             let body = format!("## Steps\n\nold\n\n{inner}\n\ntail\n\n## Next\n\nstay\n");
@@ -1051,6 +1081,25 @@ mod tests {
             for word in ["one", "two", "three"] {
                 assert_eq!(next.contains(word), word != gone, "{section}: {next}");
             }
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_no_heading_is_never_edited_as_one() {
+        for hidden in [
+            "1. ```sh\n   # build\n   make\n   ```\n2. precious\n",
+            "<!--\n## Build\nold\n-->\n\nprecious\n",
+        ] {
+            let body = format!("## Steps\n\n{hidden}\n## Next\n\nkeep\n");
+            assert_eq!(
+                put(&body, "build"),
+                format!("{body}\n## build\n\nnew text\n")
+            );
+            // The real heading of that name is the one replaced
+            assert_eq!(
+                put(&format!("{body}\n## Build\n\nold\n"), "build"),
+                format!("{body}\n## Build\n\nnew text\n")
+            );
         }
     }
 
