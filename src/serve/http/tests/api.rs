@@ -40,7 +40,7 @@ use crate::{
     serve::token,
     store::{db, jobs, sqlite, vector},
     testing,
-    upkeep::ingest,
+    upkeep::{consolidate, ingest},
     vault::{daily, purge, session, write},
 };
 
@@ -1100,6 +1100,9 @@ grants = [
 [client.ruler]
 grants = [{ scope = "global", perm = "admin" }]
 
+[client.keeper]
+grants = [{ scope = "personal", perm = "admin" }, { scope = "global", perm = "write" }]
+
 [client.owner]
 grants = [{ scope = "*", perm = "admin" }]
 "#;
@@ -1272,6 +1275,148 @@ fn an_upload_is_filed_with_no_more_than_its_caller_may_write() {
     );
     let left = fs::read_dir(tree.config.vault.join("inbox/.uploads")).unwrap();
     assert_eq!(left.count(), 0, "an upload waits for a fix nobody makes");
+}
+
+#[test]
+fn an_upload_never_speaks_for_a_note_its_caller_may_not_write() {
+    let tree = Tree::new();
+    write_acl(&tree.acl, DROPPER);
+    let vault = &tree.config.vault;
+    let own = "---\nscope: personal\nname: medicine\ntype: reference\nupdated: 2026-01-01\n---\n\nTwo pills at night.\n";
+    write(&vault.join("personal/medicine.md"), own);
+    let dropper = token::add(&tree.config, "dropper").unwrap();
+    let keeper = token::add(&tree.config, "keeper").unwrap();
+    let writer = Writer::open(&tree.config).unwrap();
+    ingest::ingest(&tree.config, &writer).unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let server = spawn(tree.config.clone(), writer.clone(), &tree.acl, local).unwrap();
+    let base = server.base();
+    let long = format!("---\nscope: global\ntopic: {}\n---\nx\n", "a".repeat(300));
+    let key = "\\x41KIADAYHPLK3P2M4N5Q7";
+    let escaped = format!("---\nscope: global\nk: \"{key}\"\n---\nx\n");
+    let web = "---\nscope: global\nsource: httpowner\n---\nx\n";
+    for (token, name, text) in [
+        (
+            &dropper,
+            "forged.md",
+            "---\nscope: personal\nname: medicine\ntype: reference\n---\n\nTen pills.\n",
+        ),
+        (
+            &dropper,
+            "medicine.md",
+            "---\ntype: Reference\n---\n\nTwo pills at night.\n",
+        ),
+        (
+            &dropper,
+            "review.md",
+            "---\nscope: global\ntype: session-review\n---\nx\n",
+        ),
+        (
+            &dropper,
+            "handoff.md",
+            "---\nscope: global\nproject: tenor\ntype: handoff\ntopic: memory\n---\nx\n",
+        ),
+        (
+            &dropper,
+            "shop.md",
+            "---\nscope: global\nproject: shop\ntype: reference\nname: till\n---\nx\n",
+        ),
+        (
+            &dropper,
+            "Untitled.md",
+            "---\nscope: global\ndate: 2024-05-01\n---\nPaint the fence\n",
+        ),
+        (&dropper, "202405011015.md", "Paint the door\n"),
+        (
+            &dropper,
+            "ahead.md",
+            "---\nscope: global\ncreated: 2999-01-01\n---\nx\n",
+        ),
+        (&dropper, "long.md", &long),
+        (&dropper, "escaped.md", &escaped),
+        (&dropper, "web.md", web),
+        (
+            &keeper,
+            "unplaced.md",
+            "---\nalways: true\nname: medicine\ntype: reference\n---\nx\n",
+        ),
+        (
+            &keeper,
+            "placed.md",
+            "---\nscope: personal\nalways: true\nname: rule\ntype: feedback\n---\nx\n",
+        ),
+    ] {
+        let (status, body) = upload(&base, Some(token), name, text.as_bytes().to_vec());
+        assert_eq!(status, 200, "{name} {body}");
+    }
+    ingest::ingest(&tree.config, &writer).unwrap();
+    let options = consolidate::Options {
+        dry_run: false,
+        today: clock::today(),
+    };
+    consolidate::run(&writer, &tree.config, options).unwrap();
+
+    let kept = fs::read_to_string(vault.join("personal/medicine.md")).unwrap();
+    assert_eq!(kept, own, "the owner's note is still the active one");
+    let mut notes = BTreeMap::new();
+    for db in [tree.config.index_db(), tree.config.personal_db()] {
+        let conn = sqlite::open_reader(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT path, type, project, name, title, always, created FROM docs WHERE path LIKE 'vault/docs/%'")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let path: String = row.get(0).unwrap();
+            let file = path.rsplit('/').next().unwrap().to_string();
+            let text = |at: usize| {
+                row.get::<_, Option<String>>(at)
+                    .unwrap()
+                    .unwrap_or_default()
+            };
+            let always: bool = row.get(5).unwrap();
+            notes.insert(file, (text(1), text(2), text(3), text(4), always, text(6)));
+        }
+    }
+    for file in [
+        "forged.md",
+        "medicine.md",
+        "review.md",
+        "handoff.md",
+        "unplaced.md",
+    ] {
+        let (kind, project, name, _, always, _) = &notes[file];
+        assert_eq!(
+            (kind.as_str(), project.as_str(), name.as_str(), *always),
+            ("note", "", file.trim_end_matches(".md"), false),
+            "{file}"
+        );
+    }
+    let (kind, project, name, ..) = &notes["shop.md"];
+    assert_eq!(
+        (kind.as_str(), project.as_str(), name.as_str()),
+        ("reference", "shop", "till")
+    );
+    let (kind, _, name, _, always, _) = &notes["placed.md"];
+    assert_eq!(
+        (kind.as_str(), name.as_str(), *always),
+        ("feedback", "rule", true)
+    );
+    assert_eq!(notes["Untitled.md"].3, "2024-05-01 · Paint the fence");
+    assert_eq!(notes["202405011015.md"].3, "2024-05-01 · Paint the door");
+    assert!(!notes["ahead.md"].5.starts_with("2999"));
+    assert!(
+        notes.contains_key("long.md"),
+        "a long topic waits for nobody"
+    );
+    for file in ["docs/unsorted/escaped.md", "attachments/escaped.md"] {
+        let text = fs::read_to_string(vault.join(file)).unwrap();
+        assert!(
+            text.contains("REDACTED") && !text.contains("DAYHPLK3"),
+            "{file}: {text}"
+        );
+    }
+    let text = fs::read_to_string(vault.join("docs/unsorted/web.md")).unwrap();
+    assert!(!text.contains("httpowner"), "{text}");
 }
 
 #[test]

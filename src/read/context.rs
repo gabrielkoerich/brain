@@ -635,8 +635,9 @@ fn handoff_rows(
     project: &str,
     grant: &(String, Vec<String>),
 ) -> Result<Vec<DocRow>> {
+    // A global note takes a write on `global` alone, so it never stands in for the project's own
     let sql = format!(
-        "d.always = 0 AND d.status IN ('active', 'stale') AND d.project = ?
+        "d.always = 0 AND d.status IN ('active', 'stale') AND d.project = ? AND d.scope != 'global'
          AND (d.type = 'handoff' OR d.path LIKE '%/handoff.md'){}",
         grant.0
     );
@@ -1478,6 +1479,13 @@ mod tests {
         let none = handoff(&config, &writer, "nothing-here", &Access::all()).unwrap();
         assert!(none.is_none(), "{none:?}");
         // A name the write refuses is refused by the read too, where `context` takes it
+        write(
+            &config.vault.join("docs/a/handoff.md"),
+            "---\ntype: handoff\nscope: global\nproject: nothing-here\n---\n\nNot its own.\n",
+        );
+        ingest::ingest(&config, &writer).unwrap();
+        let none = handoff(&config, &writer, "nothing-here", &Access::all()).unwrap();
+        assert!(none.is_none(), "a global note is no handoff");
         let dotted = handoff(&config, &writer, "shop.v2", &Access::all());
         assert!(
             dotted.is_err_and(|err| err.downcast_ref::<BadQuery>().is_some()),

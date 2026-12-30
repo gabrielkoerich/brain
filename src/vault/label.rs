@@ -44,6 +44,8 @@ pub(crate) const TOPIC_SHARE: f64 = 0.5;
 pub(crate) const FINANCE_SHARE: f64 = 0.3;
 const TAG_SHARE: f64 = 0.5;
 const MAX_TAGS: usize = 5;
+/// Bytes of a topic
+const MAX_TOPIC: usize = 100;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Neighbor {
@@ -148,7 +150,8 @@ pub(crate) fn vote(neighbors: &[Neighbor]) -> Labels {
     }
 }
 
-/// A topic becomes a folder name under `docs/`, so only word characters and `-` stay
+/// A topic becomes a folder name under `docs/`, so only word characters and `-` stay, and a file
+/// system takes no name over 255 bytes
 pub(crate) fn slug(raw: &str) -> Option<String> {
     let out: String = raw
         .trim()
@@ -162,6 +165,7 @@ pub(crate) fn slug(raw: &str) -> Option<String> {
         })
         .collect();
     let out = out.trim_matches('-');
+    let out = out[..out.floor_char_boundary(MAX_TOPIC)].trim_end_matches('-');
     (!out.is_empty()).then(|| out.to_string())
 }
 
@@ -523,6 +527,7 @@ mod tests {
         assert_eq!(slug("../etc").as_deref(), Some("etc"));
         assert_eq!(slug("my topic").as_deref(), Some("my-topic"));
         assert_eq!(slug("/"), None);
+        assert_eq!(slug(&"é".repeat(300)), Some("é".repeat(50)));
     }
 
     /// Holds every query embed for `hold`, or until the test ends

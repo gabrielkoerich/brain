@@ -16,6 +16,9 @@ use crate::store::index::keep_in_inbox;
 use crate::text::frontmatter::{
     Frontmatter, split_and_parse, split_raw, upsert_fields, upsert_rendered, yaml_list, yaml_scalar,
 };
+use crate::text::marks::REVIEW_TYPE;
+use crate::text::title::{day_of, is_placeholder};
+use crate::upkeep::consolidate::MERGE_TYPES;
 use crate::vault::label::{self, NEIGHBORS, UNSORTED};
 use crate::{
     clock,
@@ -35,6 +38,8 @@ const WITHHELD: [&str; 7] = [
     "status",
     "supersedes",
 ];
+/// Types that brain reads as its own records, so an upload gets its type from its text instead
+const RESERVED_TYPES: [&str; 4] = ["handoff", "learning-entry", "session", REVIEW_TYPE];
 /// The folders of `inbox/` that hold what clients other than the owner sent. An older brain leaves them alone
 pub(crate) const UPLOADS: [(&str, Sender); 2] = [
     (".uploads", Sender::Client),
@@ -249,23 +254,46 @@ fn clean(access: &Access, text: &str) -> String {
     }
 
     let mut map = fm.mapping;
-    let web = |value: &Value| value.as_str().is_some_and(|url| url.starts_with("http"));
+    let web = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
+    };
     map.retain(|key, value| !WITHHELD.contains(&key.as_str()) || (key == "source" && web(value)));
     // Read again as it is written, since a key with a YAML tag is a plain one from here on
     let fm = split_and_parse(&render(&map, "")).0;
     let named = fm.scope.as_deref().and_then(Scope::parse_name);
-    let scope = named.unwrap_or(Scope::Personal);
-    let project = fm.project.as_deref();
-    if !access.allows_write(scope.as_str(), project) {
+    let mut scope = named.unwrap_or(Scope::Personal);
+    let mut project = fm.project.as_deref();
+    let allowed = access.allows_write(scope.as_str(), project);
+    // The context of a project shows global notes that name it, so those need its grant too
+    if !allowed || (scope == Scope::Global && !access.allows_write("project", project)) {
         map.remove("project");
-        if matches!(scope, Scope::Global | Scope::Project) {
-            map.insert("scope".into(), Scope::Personal.as_str().into());
-        }
+        project = None;
+    }
+    if !allowed && matches!(scope, Scope::Global | Scope::Project) {
+        scope = Scope::Personal;
+        map.insert("scope".into(), scope.as_str().into());
     }
     if named.is_none() || !access.allows_admin(scope.as_str(), project) {
         map.remove("always");
     }
-    render(&map, &body)
+
+    // The labels choose between the two private scopes when the note names none
+    let writes = |scope: Scope| access.allows_write(scope.as_str(), project);
+    let own_place = writes(scope) && (named.is_some() || writes(Scope::Finance));
+    if !own_place {
+        map.remove("name");
+    }
+    let kind = fm.doc_type.unwrap_or_default().trim().to_lowercase();
+    // A merge keeps the newest note, so an upload never joins one where its sender may not write
+    if RESERVED_TYPES.contains(&kind.as_str())
+        || (!own_place && MERGE_TYPES.contains(&kind.as_str()))
+    {
+        map.remove("type");
+    }
+    // Again, since a value written with YAML escapes is plain text from here on
+    redact::redact(&render(&map, &body)).text
 }
 
 /// One line for each field, so a later write that replaces a line leaves no rest of the old value
@@ -463,7 +491,16 @@ fn file_doc(
     let mut fields: Vec<(&str, String)> = Vec::new();
     if from != Sender::Owner {
         // A date from the text could be in the future, and decay would never reach the note
-        fields.extend(["created", "updated"].map(|key| (key, yaml_scalar(today))));
+        let stem = title_of(rel);
+        let stem = is_placeholder(&stem).then_some(stem);
+        let created = [&fm.created, &fm.date, &stem]
+            .into_iter()
+            .flatten()
+            .find_map(|day| day_of(day))
+            .filter(|day| day.as_str() < today)
+            .unwrap_or_else(|| today.to_string());
+        fields.push(("created", yaml_scalar(&created)));
+        fields.push(("updated", yaml_scalar(today)));
     }
     if !owned(fm.doc_type.is_some()) {
         fields.push(("type", label::kind(rel, &body).to_string()));

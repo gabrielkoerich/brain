@@ -30,7 +30,7 @@ use crate::{clock, text::redact};
 /// A core index keeps at most this many body lines
 pub const INDEX_LINE_CAP: usize = 200;
 const RULE_TYPES: [&str; 2] = ["user", "feedback"];
-const MERGE_TYPES: [&str; 4] = ["user", "feedback", "project", "reference"];
+pub(crate) const MERGE_TYPES: [&str; 4] = ["user", "feedback", "project", "reference"];
 const MIN_WORDS: usize = 3;
 const AGENT: &str = "brain";
 /// Notes per writer command, so a write queued behind consolidate waits for one batch only
