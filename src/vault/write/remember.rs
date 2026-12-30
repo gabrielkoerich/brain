@@ -32,20 +32,25 @@ struct RememberJob {
 }
 
 /// Any name becomes a file name. One made from the text ends in its hash, so it never supersedes
-/// another note that starts with the same words
+/// another note that starts with the same words. Secrets go first, a cut or lowered one is not found
 fn named(mut req: Remember) -> Remember {
-    if check_slug(&req.name, "name").is_ok() {
+    let asked = redact::redact(req.name.trim()).text;
+    if asked == req.name && check_slug(&asked, "name").is_ok() {
         return req;
     }
 
-    let given = req.title.take().filter(|title| !title.trim().is_empty());
-    let asked = req.name.trim().to_string();
+    let body = redact::redact(&req.body).text;
+    let given = req
+        .title
+        .take()
+        .map(|title| redact::redact(&title).text)
+        .filter(|title| !title.trim().is_empty());
     let slug = file_slug(&asked);
     if slug.is_empty() {
         let title = given
             .or((!asked.is_empty()).then_some(asked))
-            .unwrap_or_else(|| title::dated(&clock::today_date(), &title::first_words(&req.body)));
-        let hash = sha256_hex(req.body.as_bytes());
+            .unwrap_or_else(|| title::dated(&clock::today_date(), &title::first_words(&body)));
+        let hash = sha256_hex(body.as_bytes());
         req.name = [file_slug(&title).as_str(), &hash[..8]]
             .into_iter()
             .filter(|part| !part.is_empty())
@@ -225,7 +230,7 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
         canonical
     };
 
-    let title = req.title.clone().unwrap_or_else(|| req.name.clone());
+    let title = redact::redact(req.title.as_deref().unwrap_or(&req.name)).text;
     let stored_always = wants_always && !proposed;
     let content = render_note(&NoteText {
         name: &req.name,
@@ -457,6 +462,40 @@ mod tests {
         let (file, title, _) = titled("日本", None, "five six", "k5");
         assert_eq!(title, "日本");
         assert_eq!(file.len(), "12345678.md".len(), "{file}");
+    }
+
+    #[test]
+    fn a_secret_never_reaches_the_title_or_the_file_name() {
+        let tree = Tree::new();
+        let secret = redact::github_token();
+        let tail = secret[8..20].to_lowercase();
+        let body = format!("{secret} opens the shop repo");
+        for (at, (name, title, body)) in [
+            ("", None, body.as_str()),
+            ("", Some(secret.as_str()), "one"),
+            ("titled", Some(secret.as_str()), "two"),
+            (&format!("key {secret}"), None, "three"),
+            (&secret, None, "four"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut req = remember_req(name, body, &format!("k{at}"));
+            req.title = title.map(str::to_string);
+            let written = remember(&tree.writer, &Access::all(), req).unwrap();
+            let row: String = sqlite::open_reader(&tree.config.index_db())
+                .unwrap()
+                .query_row(
+                    "SELECT path || ' ' || title || ' ' || name FROM docs WHERE path = ?1",
+                    [&written.path],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let text = fs::read_to_string(file_of(&tree.config, &written.path).unwrap()).unwrap();
+            for held in [row, text] {
+                assert!(!held.to_lowercase().contains(&tail), "{at}: {held}");
+            }
+        }
     }
 
     #[test]
