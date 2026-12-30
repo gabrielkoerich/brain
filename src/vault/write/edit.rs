@@ -17,7 +17,7 @@ use crate::config::{Config, is_note_name};
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{ApplyCx, ApplyOut, Written};
 use crate::store::errors::{BadQuery, DocMissing, check_slug};
-use crate::store::index::title_of;
+use crate::store::index::{file_day, title_of};
 use crate::store::sqlite::Db;
 use crate::text::frontmatter::upsert_fields;
 use crate::{
@@ -84,15 +84,24 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
     };
     let now = clock::now_utc();
     let source_ref = provenance(&req.agent, &req.session);
-    let content = rewrite(
-        &old,
-        &[
-            ("updated", now.clone()),
-            ("agent", req.agent.clone()),
-            ("source", source_ref.clone()),
-        ],
-        Some(&new_body),
-    );
+    let mut fields = vec![
+        ("updated", now.clone()),
+        ("agent", req.agent.clone()),
+        ("source", source_ref.clone()),
+    ];
+    // The write makes the file anew, so a title that shows the file's day would lose it
+    let kept = parse(&file, &old);
+    if kept.undated
+        && let Some(day) = file_day(&file)
+    {
+        let key = if kept.created.is_none() {
+            "created"
+        } else {
+            "date"
+        };
+        fields.push((key, day));
+    }
+    let content = rewrite(&old, &fields, Some(&new_body));
     let mut redacted = redact::redact(&content);
     redacted.text = mark::restamp(&old, redacted.text);
     let title = title_of(&file, &parse(&file, &redacted.text));
@@ -448,11 +457,14 @@ pub(super) fn forget_in(cx: &ApplyCx<'_>, req: &Forget, access: &Access) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, File};
     use std::sync::mpsc;
-    use std::time::Duration;
-    use std::{fs, thread};
+    use std::thread;
+    use std::time::{Duration, UNIX_EPOCH};
 
+    use crate::parse;
     use crate::store::acl::Access;
+    use crate::store::index::title_of;
     use crate::store::sqlite;
     use crate::text::frontmatter;
     use crate::upkeep::ingest::ingest;
@@ -524,6 +536,25 @@ mod tests {
         req.section = None;
         edit(&tree.writer, &Access::all(), req).unwrap();
         assert_eq!(row().1, "2026-10-01 · other words now");
+
+        // With no day in the note the file's own is kept, which the write would move to today
+        fs::write(&file, "loose words here\n").unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        ingest(&tree.config, &tree.writer).unwrap();
+        let (id, title, rev) = row();
+        assert_eq!(title, "2020-09-13 · loose words here");
+        let mut req = edit_req(&format!("index:{id}"), rev, "", "tight words here", "k2");
+        req.section = None;
+        edit(&tree.writer, &Access::all(), req).unwrap();
+        assert_eq!(row().1, "2020-09-13 · tight words here");
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(title_of(&file, &parse(&file, &text)), row().1);
     }
 
     #[test]

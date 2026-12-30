@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Mutex, PoisonError};
@@ -22,11 +23,10 @@ use crate::text::frontmatter::{carried, split_and_parse, split_raw};
 use crate::text::fsio::atomic_write;
 use crate::text::props::Props;
 use crate::text::redact::Redacted;
-use crate::text::scan::headings;
 use crate::{
     LinkKind, parse,
     store::{db, tasks},
-    text::{meta, props},
+    text::{meta, props, section},
 };
 
 pub(super) fn archive_row(
@@ -821,7 +821,8 @@ pub(crate) fn ensure_trailing_nl(body: &str) -> String {
     body
 }
 
-/// The body with the section replaced, or with a new section at its end when it has none of that name
+/// The body with the section replaced, found as `get` finds it, or with a new section at its end when
+/// it has none of that name
 pub(super) fn put_section(body: &str, section: &str, text: &str) -> String {
     if let Some(next) = replace_section(body, section, text) {
         return next;
@@ -842,30 +843,22 @@ pub(super) fn put_section(body: &str, section: &str, text: &str) -> String {
     out
 }
 
-/// A heading is found as written, else without its case and its `#` marks
 fn replace_section(body: &str, section: &str, replacement: &str) -> Option<String> {
-    let found = headings(body);
-    let bare = section.trim().trim_start_matches('#').trim().to_lowercase();
-    let index = found
-        .iter()
-        .position(|heading| heading.text == section)
-        .or_else(|| {
-            found
-                .iter()
-                .position(|heading| heading.text.to_lowercase() == bare)
-        })?;
-    let heading = &found[index];
-    let after_heading = body[heading.offset..]
-        .find('\n')
-        .map_or(body.len(), |i| heading.offset + i + 1);
-    let end = found
-        .iter()
-        .skip(index + 1)
-        .find(|next| next.level <= heading.level)
-        .map_or(body.len(), |next| next.offset);
+    if let Some(id) = section.trim().strip_prefix('^') {
+        return replace_block(body, id, replacement);
+    }
+
+    let found = section::headings(body);
+    let heading = match found.into_iter().find(|heading| heading.text == section) {
+        Some(heading) => heading,
+        None => {
+            section::heading(body, section).filter(|_| !section::slugify(section).is_empty())?
+        }
+    };
+    let range = heading.range;
+    let after_heading = heading_end(body, &range);
     let middle = replacement.trim_matches('\n');
-    let mut out = String::new();
-    out.push_str(&body[..after_heading]);
+    let mut out = body[..after_heading].to_string();
     if !middle.is_empty() {
         if !out.ends_with('\n') {
             out.push('\n');
@@ -874,16 +867,72 @@ fn replace_section(body: &str, section: &str, replacement: &str) -> Option<Strin
         out.push_str(middle);
         out.push('\n');
     }
-    if end < body.len() {
+    if range.end < body.len() {
         if !out.ends_with("\n\n") {
             out.push('\n');
         }
-        out.push_str(body[end..].trim_start_matches('\n'));
+        out.push_str(body[range.end..].trim_start_matches('\n'));
     }
     if !out.ends_with('\n') {
         out.push('\n');
     }
     Some(out)
+}
+
+/// Where the text of a section starts. A heading underlined with `=` or `-` ends after that line
+fn heading_end(body: &str, range: &Range<usize>) -> usize {
+    let mut at = range.start;
+    let atx = body[range.clone()].starts_with('#');
+    for line in body[range.clone()].split_inclusive('\n') {
+        at += line.len();
+        let line = line.trim();
+        if atx || line.chars().all(|c| c == '=') || line.chars().all(|c| c == '-') {
+            break;
+        }
+    }
+    at
+}
+
+/// The block keeps its id and, for a list item, its marker
+fn replace_block(body: &str, id: &str, replacement: &str) -> Option<String> {
+    let block = section::blocks(body)
+        .into_iter()
+        .find(|block| block.id.as_deref() == Some(id))?;
+    let old = &body[block.range.clone()];
+    let new = replacement.trim();
+    let marker = list_marker(old).filter(|_| list_marker(new).is_none());
+    let tag = format!(" ^{id}");
+    let tag = if new.lines().any(|line| line.trim_end().ends_with(&tag)) {
+        ""
+    } else {
+        &tag
+    };
+    let end = block.range.start + old.trim_end().len();
+    Some(format!(
+        "{}{}{new}{tag}{}",
+        &body[..block.range.start],
+        marker.unwrap_or_default(),
+        &body[end..]
+    ))
+}
+
+/// `- `, `* `, `+ ` or `1. ` with the checkbox of a task
+fn list_marker(text: &str) -> Option<&str> {
+    let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let rest = &text[digits..];
+    let bullet = if digits > 0 {
+        [". ", ") "].as_slice()
+    } else {
+        ["- ", "* ", "+ "].as_slice()
+    };
+    let mut end = digits + bullet.iter().find(|mark| rest.starts_with(**mark))?.len();
+    if ["[ ] ", "[x] ", "[X] "]
+        .iter()
+        .any(|task| text[end..].starts_with(task))
+    {
+        end += 4;
+    }
+    Some(&text[..end])
 }
 
 fn is_external_link(target: &str) -> bool {
@@ -917,6 +966,7 @@ pub(super) fn push_archive_and_delete(
 mod tests {
 
     use super::{put_section, replace_section};
+    use crate::text::section;
 
     #[test]
     fn replace_section_leaves_the_rest() {
@@ -941,5 +991,32 @@ mod tests {
             assert_eq!(put_section(body, section, "\nnew\n"), want);
         }
         assert_eq!(put_section("", "Steps", "new"), "## Steps\n\nnew\n");
+    }
+
+    #[test]
+    fn an_edit_finds_what_get_finds() {
+        let body = "# Plan\n\nIntro ^intro\n\n## Next steps\n\nold\n\nSetext\n------\n\nunder\n\n- [ ] one ^task\n  - child\n- two\n";
+        for (section, want) in [
+            ("next-steps", "## Next steps\n\nnew\n\nSetext\n------\n"),
+            (
+                "Plan#Next Steps",
+                "## Next steps\n\nnew\n\nSetext\n------\n",
+            ),
+            ("setext", "Setext\n------\n\nnew\n"),
+            ("^intro", "# Plan\n\nnew ^intro\n\n## Next steps\n"),
+            ("^task", "- [ ] new ^task\n- two\n"),
+        ] {
+            assert!(section::find(body, section).is_some(), "{section}");
+            let next = put_section(body, section, "new");
+            assert!(next.contains(want), "{section}: {next}");
+            assert_eq!(next.matches("new").count(), 1, "{next}");
+            assert_eq!(
+                next.contains("old"),
+                !want.contains("## Next steps\n\nnew"),
+                "{next}"
+            );
+        }
+        let kept = put_section(body, "^task", "- [x] done ^task");
+        assert!(kept.contains("\n- [x] done ^task\n- two\n"), "{kept}");
     }
 }

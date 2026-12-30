@@ -234,7 +234,7 @@ enum Command {
         #[arg(long)]
         wait: bool,
     },
-    /// Replace one section, or the whole body with --force
+    /// Replace one section, or the whole body without --section
     Edit {
         /// Doc id, such as index:12
         id: String,

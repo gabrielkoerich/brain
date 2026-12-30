@@ -549,7 +549,9 @@ impl Brain {
         .await
     }
 
-    #[tool(description = "Replace one section of a note, with the rev read from get")]
+    #[tool(
+        description = "Replace one section of a note, or its whole body when section is absent, with the rev read from get"
+    )]
     async fn edit(
         &self,
         Extension(parts): Extension<Parts>,

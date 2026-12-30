@@ -1448,21 +1448,25 @@ fn capture_fills_today_and_the_inbox_and_daily_pages_link_their_neighbors() {
         assert!(body.contains(&want), "{want}: {body}");
     }
 
-    let (status, body) = post_with(
-        &base,
-        "/ui/api/create",
-        &owner,
-        &serde_json::json!({ "dir": "notes/loose", "name": " " }),
-    );
-    assert_eq!(status, 200, "{body}");
+    for _ in 0..4 {
+        let (status, body) = post_with(
+            &base,
+            "/ui/api/create",
+            &owner,
+            &serde_json::json!({ "dir": "notes/loose", "name": " " }),
+        );
+        assert_eq!(status, 200, "{body}");
+    }
     let made: Vec<_> = fs::read_dir(notes.join("loose"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(made.len(), 1, "{made:?}");
-    let stem = made[0].file_stem().unwrap().to_str().unwrap();
-    assert!(title::is_placeholder(stem), "{stem}");
-    assert_eq!(fs::read_to_string(&made[0]).unwrap(), "");
+    assert_eq!(made.len(), 4, "{made:?}");
+    for file in made {
+        let stem = file.file_stem().unwrap().to_str().unwrap();
+        assert!(title::is_placeholder(stem), "{stem}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "");
+    }
 
     let (status, body) = request_with(&base, None, "/ui/new?dir=notes/work", &owner);
     assert_eq!(status, 200, "{body}");

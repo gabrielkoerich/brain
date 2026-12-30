@@ -728,7 +728,7 @@ pub(crate) fn title_of(file: &Path, parsed: &ParsedDoc) -> String {
 }
 
 /// The older of when the file was made and last written, since a copy or a sync makes it anew
-fn file_day(file: &Path) -> Option<String> {
+pub(crate) fn file_day(file: &Path) -> Option<String> {
     let meta = fs::metadata(file).ok()?;
     let secs = [meta.created().ok(), meta.modified().ok()]
         .into_iter()

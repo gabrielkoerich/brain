@@ -75,10 +75,10 @@ fn parse_cut(path: &Path, content: &str, cut: fn(&str) -> Vec<Range<usize>>) -> 
     let stem = title_from_path(path);
     let unnamed = is_placeholder(&stem);
     // A template fills the file name in, so a title or a heading can repeat a name that says nothing
-    let given = [fm.title.clone(), fm.name.clone(), first_heading_text(&body)]
-        .into_iter()
-        .flatten()
-        .find(|title| !(title.trim().is_empty() || unnamed && *title == stem));
+    let says = |title: &String| !(title.trim().is_empty() || unnamed && *title == stem);
+    let given = (fm.title.clone().filter(says))
+        .or_else(|| fm.name.clone().filter(says))
+        .or_else(|| first_heading_text(&body).filter(says));
     let (title, undated) = match given {
         Some(title) => (title, false),
         None if unnamed => {

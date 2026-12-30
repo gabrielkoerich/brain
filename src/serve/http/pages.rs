@@ -1,6 +1,6 @@
 use std::fs;
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::header::{
@@ -718,17 +718,27 @@ pub(super) async fn ui_create(
     Json(req): Json<CreateReq>,
 ) -> Response {
     ui_write(state, &headers, "ui create", move |state, access| {
-        let name = if req.name.trim().is_empty() {
-            edit::unnamed()
-        } else {
-            req.name
-        };
-        let path = edit::note_path(&req.dir, &name)?;
         let new = crate::vault::edit::New {
             template: req.template.as_deref().filter(|path| !path.is_empty()),
             ..Default::default()
         };
-        edit::create(&state.config, &state.writer, access, &path, &new, None)
+        let make = |name: &str| {
+            let path = edit::note_path(&req.dir, name)?;
+            edit::create(&state.config, &state.writer, access, &path, &new, None)
+        };
+        if !req.name.trim().is_empty() {
+            return make(&req.name);
+        }
+
+        let name = edit::unnamed();
+        let mut made = make(&name);
+        for n in 2..=20 {
+            if !made.as_ref().is_err_and(Error::is::<Exists>) {
+                break;
+            }
+            made = make(&format!("{name}-{n}"));
+        }
+        made
     })
     .await
 }

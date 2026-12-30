@@ -105,7 +105,7 @@ Each write body carries `agent`, `session` and `idempotency_key`. A second reque
 
 ### `POST /api/v1/remember`
 
-Write a new note. A note with the same `name` supersedes the active one. `name`, `type`, `title`, `project` and `topic` are optional. Without a `name` the file is named after the title, else the day and the first words, and it never supersedes a note by name. A `name` that is no slug becomes one, such as `Deploy order` to `deploy-order`.
+Write a new note. A note with the same `name` supersedes the active one. `name`, `type`, `title`, `project` and `topic` are optional. Without a `name` the file is named after the title, else the day and the first words, and it never supersedes a note by name. A `name` that is no slug becomes one, such as `Deploy order` to `deploy-order`, with a hash at its end when a character was lost.
 
 ```sh
 curl -H "authorization: Bearer $BRAIN_TOKEN" -H "content-type: application/json" \
