@@ -8,6 +8,7 @@ use super::apply::rewrite_note;
 use super::refs::{Search, Stop, present_text, reap, rg_present, walk_present};
 use super::*;
 use crate::clock::today;
+use crate::config::{Scope, ScopeRule};
 use crate::read::search::{get_with, search_with};
 use crate::store::acl::Access;
 use crate::store::filters::Filters;
@@ -48,6 +49,7 @@ fn sample(doc_type: &str, status: &str, updated_age: i64) -> Fact {
         file: Some(PathBuf::from("note.md")),
         raw: String::new(),
         text: String::new(),
+        private: false,
     }
 }
 
@@ -174,6 +176,11 @@ struct Tree {
 
 impl Tree {
     fn new() -> Self {
+        Self::with(Vec::new())
+    }
+
+    /// With scope rules on the vault source
+    fn with(rules: Vec<ScopeRule>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("vault");
         let notes = dir.path().join("webapp").join("md");
@@ -188,7 +195,7 @@ impl Tree {
             "fn kept() {\n    // --dry-run\n}\n",
         )
         .unwrap();
-        let config = config::parse(&format!(
+        let mut config = config::parse(&format!(
             r#"
                 vault = "{vault}"
                 data_dir = "{data}"
@@ -212,6 +219,7 @@ impl Tree {
             repos = repos.display(),
         ))
         .unwrap();
+        config.sources[0].scope_rules = rules;
         let writer = Writer::spawn_configured(&config, None, None, None).unwrap();
         Self {
             writer,
@@ -937,6 +945,85 @@ fn restore_reads_a_pruned_file_from_git() {
 }
 
 #[test]
+fn a_note_git_restores_gets_the_scope_an_ingest_gives_it() {
+    let tree = Tree::with(vec![ScopeRule {
+        glob: "diary/**".into(),
+        scope: Scope::Personal,
+    }]);
+    let today = today();
+    let day = format_day(today - 100);
+    let row = |path: &str| -> Vec<(String, Option<String>, bool)> {
+        [tree.config.index_db(), tree.config.personal_db()]
+            .iter()
+            .filter_map(|db| {
+                sqlite::open_reader(db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT scope, project, always FROM docs WHERE path LIKE '%' || ?1",
+                        [path],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+                    .unwrap()
+            })
+            .collect()
+    };
+    // In the order of their paths, since SQLite gives a freed row id to the next note
+    let notes = [
+        ("diary/day.md", "", "personal"),
+        ("global/case.md", "scope: Finance\n", "finance"),
+        ("global/typo.md", "scope: Privat\n", "personal"),
+        ("global/none.md", "", "global"),
+    ];
+    for (rel, front, _) in &notes {
+        let text = format!("---\n{front}status: archived\nupdated: {day}\n---\n\nword\n");
+        write_note(&tree.vault, rel, &text);
+    }
+    ingest(&tree.config, &tree.writer).unwrap();
+    let before: Vec<_> = notes.iter().map(|(rel, ..)| row(rel)).collect();
+    let ids = notes.map(|(rel, ..)| doc_id(&tree.config, rel));
+    tree.writer.flush_git().unwrap();
+    assert_eq!(run_decay(&tree, Run::Apply, today).moves.len(), 4);
+    for (at, (rel, _, scope)) in notes.iter().enumerate() {
+        let written = restore(&tree.writer, &ids[at]).unwrap();
+        assert_eq!(&written.scope, scope, "{rel}");
+        assert_eq!(row(rel), before[at], "{rel}");
+    }
+}
+
+#[test]
+fn the_report_names_only_notes_that_are_not_private() {
+    let tree = Tree::new();
+    let today = parse_day("2026-10-29").unwrap();
+    let old = |scope: &str| {
+        note("n", "doc", "archived", "2020-01-01", "", "Old.")
+            .replace("scope: global", &format!("scope: {scope}"))
+    };
+    for (rel, scope) in [
+        ("global/open.md", "global"),
+        ("global/plum-late.md", "global"),
+        ("personal/plum-day.md", "personal"),
+        ("personal/plum-money.md", "Finance"),
+    ] {
+        write_note(&tree.vault, rel, &old(scope));
+    }
+    ingest(&tree.config, &tree.writer).unwrap();
+    // The owner made this one private, and the index has not seen it, so an applied run leaves it
+    write_note(&tree.vault, "global/plum-late.md", &old("personal"));
+
+    for (run_as, hidden) in [(Run::DryRun, 3), (Run::Apply, 2)] {
+        let report = run_decay(&tree, run_as, today);
+        // The owner's own answer still names every note
+        assert_eq!(report.moves.len(), hidden + 1, "{report:?}");
+        find(&report, "personal/plum-money.md");
+        let text = fs::read_to_string(report.path.unwrap()).unwrap();
+        assert!(text.contains("vault/global/open.md"), "{text}");
+        assert!(!text.contains("plum"), "{text}");
+        assert!(text.contains(&format!("- {hidden} about notes")), "{text}");
+    }
+}
+
+#[test]
 fn a_hand_edit_the_index_has_not_seen_is_never_pruned_or_hidden() {
     let tree = Tree::new();
     let today = today();
@@ -1028,6 +1115,27 @@ fn a_secret_in_a_pruned_file_stays_out_of_the_index_when_git_restores_it() {
         )
         .unwrap();
     assert_eq!((kept, leaked), (1, 0));
+}
+
+#[test]
+fn restore_reads_git_for_a_deleted_note_the_index_still_holds() {
+    let tree = Tree::new();
+    let day = format_day(today());
+    for scope in ["global", "personal"] {
+        let rel = format!("global/{scope}.md");
+        let text = note(scope, "doc", "active", &day, "", "Kept words.")
+            .replace("scope: global", &format!("scope: {scope}"));
+        write_note(&tree.vault, &rel, &text);
+        ingest(&tree.config, &tree.writer).unwrap();
+        let id = doc_id(&tree.config, &rel);
+        assert_eq!(id.starts_with("personal:"), scope == "personal", "{id}");
+        tree.writer.flush_git().unwrap();
+        fs::remove_file(tree.vault.join(&rel)).unwrap();
+        let written = restore(&tree.writer, &id).unwrap();
+        assert_eq!((written.id, written.status.as_str()), (id, "active"));
+        let back = fs::read_to_string(tree.vault.join(&rel)).unwrap();
+        assert!(back.contains("Kept words."), "{back}");
+    }
 }
 
 fn doc_id(config: &Config, suffix: &str) -> String {

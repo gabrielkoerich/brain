@@ -13,7 +13,7 @@ An `acl.toml` is for the cases below. Copy one file to `acl.toml` next to `brain
 
 ## What a narrow grant costs
 
-An agent with less than `admin` cannot save its own sessions: pushing a session and asking for its handoff need an `admin` grant. Its memory files of type `user` are also refused, since those are shared notes and it may only read them. A separate collector with an `admin` token then has to push the sessions, as in `private-notes.toml`.
+An agent with less than `admin` cannot save its own sessions: pushing a session and asking for its handoff need an `admin` grant, with `write` on the project of the session. Its memory files of type `user` are also refused, since those are shared notes and it may only read them. A separate collector with an `admin` token then has to push the sessions, as in `private-notes.toml`.
 
 If that is more than you want to run, use no file.
 

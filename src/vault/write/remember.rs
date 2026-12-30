@@ -4,7 +4,7 @@ use std::result;
 use anyhow::{Result, bail};
 use rusqlite::{Transaction, params};
 
-use super::entries::upsert_proposal;
+use super::entries::{commit_with_list, propose};
 use super::files::{
     NewRow, NoteText, ahead, archive_row, body_of, caught_up, check_token, commit_files, config,
     db_for, doc_id, ensure_writable, file_of, insert_doc, ledger_body, log_event, log_ledger,
@@ -17,7 +17,6 @@ use super::{Active, AppendEntries, Planned, Remember, WriteDeny, append_entries,
 use crate::store::acl::{Access, AclDeny};
 use crate::store::db::{Apply, ApplyCx, ApplyOut, Writer, Written};
 use crate::store::errors::{BadQuery, check_slug};
-use crate::store::sqlite::Db;
 use crate::text::entries::{Candidate, MERGE_SIMILARITY, similarity};
 use crate::text::frontmatter::split_and_parse;
 use crate::text::marks::REVIEW_TYPE;
@@ -145,7 +144,7 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     }
 
     let blocked = matches.iter().any(|row| row.always);
-    let propose = req.propose_always || blocked;
+    let proposed = req.propose_always || blocked;
     let mut planned = Vec::new();
     let mut superseded = Vec::new();
     let mut supersede_names = Vec::new();
@@ -180,7 +179,7 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
     };
 
     let title = req.title.clone().unwrap_or_else(|| req.name.clone());
-    let stored_always = wants_always && !propose;
+    let stored_always = wants_always && !proposed;
     let content = render_note(&NoteText {
         name: &req.name,
         title: &title,
@@ -233,26 +232,18 @@ fn remember_in(cx: &ApplyCx<'_>, job: &RememberJob) -> Result<ApplyOut> {
         path: file_of(config, &path)?,
         bytes: Some(bytes),
     });
-    let line = format!("- {} {}", written.id, req.name);
-    let extra = if !propose {
-        None
-    } else if db == Db::Index {
-        let proposal_id = upsert_proposal(&tx, other(cx, db), config, &line, &mut planned)?;
-        embeds.push((Db::Index, proposal_id));
-        None
-    } else {
-        let index_tx = cx.index.unchecked_transaction()?;
-        let proposal_id = upsert_proposal(&index_tx, cx.personal, config, &line, &mut planned)?;
-        embeds.push((Db::Index, proposal_id));
-        Some(index_tx)
-    };
+    let listed = proposed && propose(&tx, config, &job.access, (&written.id, req), &mut planned)?;
     store_key(&tx, &req.idempotency_key, "remember", &written)?;
     log_redactions(&tx, &path, &redacted)?;
     log_event(&tx, "remember", &serde_json::to_string(&written)?)?;
     if job.fail_before_commit {
         bail!("forced failure before commit");
     }
-    commit_files(tx, extra, &planned)?;
+    if listed {
+        embeds.extend(commit_with_list(cx, (db, tx), &planned)?);
+    } else {
+        commit_files(tx, &planned)?;
+    }
     Ok(ApplyOut {
         result: Ok(written),
         embeds,

@@ -79,13 +79,13 @@ Writes are queued locally and sent in the background, so they never wait for the
 
 The server runs decay and consolidate each night, see [`[nightly]`](@/docs/configuration.md#nightly). These commands run them by hand. Beside a running server they go through it.
 
-`decay`, `consolidate` and `lint` write what they found to `inbox/<command>-<date>.md` in the vault. A run with nothing to report writes no file and prints `no report`. On a server, `jobs` in [`/health`](@/docs/operating.md#health) and the Status page show when each last ran since the server started. Such a run leaves an earlier report from the same date as it is.
+`decay`, `consolidate` and `lint` write what they found to `inbox/<command>-<date>.md` in the vault. A run with nothing to report writes no file and prints `no report`. On a server, `jobs` in [`/health`](@/docs/operating.md#health) and the Status page show when each last ran since the server started. Such a run leaves an earlier report from the same date as it is. The report is a global note, so it only counts the lines that name a `personal` or `finance` note, or one that may be private since brain could not index its last change. The command prints every line for the owner. The nightly run prints none, so run `brain decay --dry-run` or `brain consolidate --dry-run` to see the private notes the next run would change.
 
 | Command | What it does | Example |
 |---|---|---|
 | `decay` | Score notes and move them through stale and archived. `--dry-run` only writes the report, if there are moves | `brain decay --dry-run` |
 | `consolidate` | Promote shared rules, merge duplicates, fix relative dates, cap indexes and compile learnings | `brain consolidate --dry-run` |
-| `lint` | Find contradictions, stale claims and orphan notes, and check the always-rules caps | `brain lint` |
+| `lint` | Find contradictions, stale claims, orphan notes and wrong scopes, and check the always-rules caps. `--scopes` lists only the notes with a [wrong scope](@/docs/concepts.md#scopes-and-projects). It reads the files alone, so it runs beside a server of another release | `brain lint --scopes` |
 | `restore` | Put an archived or pruned note back to active | `brain restore index:12` |
 | `relink` | Read the links of every note again and write them, with no chunking or embedding | `brain relink` |
 | `forget-source` | Delete the indexed notes of a source that is empty or gone on purpose | `brain forget-source blog` |

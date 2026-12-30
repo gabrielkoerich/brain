@@ -18,7 +18,7 @@ use crate::store::errors::BadQuery;
 use crate::store::index::{db_chunks, index_now, index_paths};
 use crate::store::sqlite::Db;
 use crate::store::tasks::Tasks;
-use crate::text::frontmatter::{split_and_parse, split_raw};
+use crate::text::frontmatter::{carried, split_and_parse, split_raw};
 use crate::text::fsio::atomic_write;
 use crate::text::props::Props;
 use crate::text::redact::Redacted;
@@ -55,11 +55,7 @@ pub(super) fn archive_row(
     })
 }
 
-pub(crate) fn commit_files(
-    tx: Transaction<'_>,
-    extra: Option<Transaction<'_>>,
-    planned: &[Planned],
-) -> Result<()> {
+pub(crate) fn commit_files(tx: Transaction<'_>, planned: &[Planned]) -> Result<()> {
     #[cfg(test)]
     crash_point(&CRASH_BEFORE_RENAME, planned);
     let saved = write_files(planned)?;
@@ -67,12 +63,6 @@ pub(crate) fn commit_files(
     crash_point(&CRASH_AFTER_RENAME, planned);
     if let Err(err) = tx.commit() {
         restore(&saved);
-        return Err(err.into());
-    }
-    if let Some(extra) = extra
-        && let Err(err) = extra.commit()
-    {
-        // The note is committed and the proposal file is written. Ingest rebuilds the index row
         return Err(err.into());
     }
     Ok(())
@@ -291,7 +281,11 @@ pub(super) fn gate(access: &Access, row: Option<&Row>, file: &Path) -> Result<()
         };
     };
     let project = row.project.as_deref();
-    let named = read_note(file)?.is_some_and(|old| names_scope(&old));
+    // A scope brain does not know narrowed the row, so the row says who may write
+    let named = read_note(file)?.is_some_and(|old| {
+        let named = split_and_parse(&old).0.scope;
+        named.is_some_and(|named| !named.trim().is_empty())
+    });
     if named && !access.allows_write(&row.scope, project) {
         return Err(AclDeny.into());
     }
@@ -302,8 +296,8 @@ pub(super) fn gate(access: &Access, row: Option<&Row>, file: &Path) -> Result<()
     Ok(())
 }
 
-/// Whether the note itself says who may read it. Without it the row holds the folder's scope, which
-/// can be wider than the owner meant
+/// Whether the note itself says who may read it, in a name brain takes. Without it the row holds the
+/// folder's scope or a guess, which can be wider than the owner meant
 pub(super) fn names_scope(note: &str) -> bool {
     split_and_parse(note)
         .0
@@ -746,6 +740,10 @@ pub(crate) fn rewrite(content: &str, sets: &[(&str, String)], body: Option<&str>
         None => (String::new(), content.to_string()),
     };
     let mut lines: Vec<String> = yaml.lines().map(str::to_string).collect();
+    if lines.is_empty() {
+        let kept = carried(content);
+        lines.extend(kept.iter().map(|(key, value)| format!("{key}: {value}")));
+    }
     for (key, value) in sets {
         let line = key_line(key, value);
         if let Some(slot) = lines.iter_mut().find(|line| is_yaml_key(line, key)) {

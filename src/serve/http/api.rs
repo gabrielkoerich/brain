@@ -450,7 +450,12 @@ pub(super) async fn put_session(
         let access = authed(&state, &token)?;
         collect_access(&access)?;
         let (agent, id) = (req.agent.clone(), req.id.clone());
-        let result = session::receive(&state.config, &state.writer, req).map_err(classify)?;
+        let result = session::receive_as(&state.config, &state.writer, &access, req, &|| {
+            state
+                .distill
+                .note_pusher(&state.config, &agent, &id, &access);
+        })
+        .map_err(classify)?;
         // A configured agent pushes a stream of its own, such as screen text, and no coding session.
         // Distilling it would write learnings and could replace a project's handoff
         if result.written && state.config.session_agent(&agent).is_none() {
@@ -493,6 +498,7 @@ pub(super) async fn queue_distill(
             return Ok(false);
         }
 
+        session::check_stored(&state.config, &access, &req.agent, &req.id).map_err(classify)?;
         state
             .distill
             .push_if_new(&state.writer, &req.agent, &req.id)

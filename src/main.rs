@@ -341,6 +341,9 @@ enum Command {
         /// Lint as of this day, YYYY-MM-DD
         #[arg(long)]
         on: Option<String>,
+        /// Only list the notes whose scope brain does not know, from the files and with no server
+        #[arg(long, conflicts_with = "on")]
+        scopes: bool,
     },
     /// Put an archived or pruned note back to active
     Restore {

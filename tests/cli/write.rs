@@ -35,6 +35,7 @@ fn upkeep_with_nothing_to_report_prints_no_path_and_writes_no_file() {
             "consolidate applied: 0 changes, no report\n",
         ),
         (&["lint"], "lint: 0 findings, no report\n"),
+        (&["lint", "--scopes"], "lint: 0 findings, no report\n"),
     ] {
         let out = output(&config_path, args);
         assert!(out.status.success(), "{args:?}: {out:?}");

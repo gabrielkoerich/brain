@@ -33,6 +33,16 @@ Every note has a **scope**. There are four.
 
 A source has one scope, and `scope_rules` give a folder inside it another one. `personal` and `finance` notes live in `personal.db`, a separate database file from the main index.
 
+A note can name its own scope in its frontmatter, as `scope: personal`. A note that names none has the scope of its folder. Write the name as the table has it. brain reads any other spelling with care:
+
+- A known name in another case, such as `scope: Personal`, can only narrow the scope of the folder. `scope: Global` in a private folder stays private.
+- When the frontmatter is broken, brain reads the scope only from a line that holds one known name, with another key or the end of the frontmatter after it. Such a name can only narrow too.
+- Any other scope, such as `scope: Privat`, a list, or a value on the lines below the key, makes the note `personal`, or `finance` when the frontmatter holds that word. When the closing fence is missing, brain reads the whole note this way, so a line of text that starts with the word `scope` makes it private too. A line that starts with `#`, a comment or a heading, does not count.
+- A note in a private folder keeps the scope of its folder in all these cases, since `personal` and `finance` are separate grants.
+- In the docs of a repository, a read-only source with a `project`, a word or a list like these belongs to the repository. brain cannot tell it from a private scope, so the note keeps the scope of its folder.
+
+`always: true` in broken frontmatter still makes the note an always-rule, so nobody but an admin can edit it. `brain lint` prints every note with such a scope for the owner, and its report in the inbox holds only their number, since agents can read it. `brain lint --scopes` prints them alone, and `wrong_scopes` in [`/health`](@/docs/operating.md#health) counts them.
+
 A `project` note also names its **project**. Agents work in a repository, and the MCP bridge adds the project from the git remote of the folder the agent runs in. Search can keep only one project's notes, or rank one project higher without dropping the rest.
 
 Each client's token carries **grants** that say which scopes and projects it may read or write. brain applies them inside the database on every query. A prompt or a tool argument can never widen them. See [Access](@/docs/access.md).
@@ -51,11 +61,15 @@ To tell your text from an agent's, brain writes a hash of the note into the fron
 
 `handoff`, a learning and a saved Claude memory file are refused as forbidden in these cases:
 
-- You moved the file to the `personal` or `finance` scope, or the file is not UTF-8 text.
+- You moved the file to the `personal` or `finance` scope, the file names a scope brain does not know, or it is not UTF-8 text.
 - You gave the note to a project or scope the caller may not write.
 - You set `always: true` and the caller is no admin of the note. Nobody adds a learning to an always-rule, and a handoff brain takes from a session or a compaction summary leaves the rule as it is.
 
-A learning is also refused when its `entries.md` does not name the scope it belongs to. `remember` never replaces a file it does not know, and writes `<name>--proposal.md` beside it. `inbox/proposed-always.md` is a generated list that brain rewrites, so do not write in it.
+A Claude memory file that says `always: true` lands as a plain note when the caller is no admin of it. A learning is also refused when its `entries.md` does not name the scope it belongs to. `remember` never replaces a file it does not know, and writes `<name>--proposal.md` beside it.
+
+`inbox/proposed-always.md` lists the notes an agent proposed as always-rules. brain adds one line for each, `- <id> <name>`, and takes the line out when you approve the rule. It keeps the rest of the file, and a line you added words to stays. A private note is listed by its id alone.
+
+Any client that may write the note may add its line to the default list, which is global. When you change the `scope` or `project` of the list, or make it an always-rule, brain keeps that. A caller with no `write` there, or no `admin` for a rule, then leaves the list as it is, and its line waits in a private `inbox/conflict-*.md` note. The same happens for every caller when the frontmatter of the list is broken or names a scope brain does not know.
 
 Some notes have a special role.
 

@@ -15,6 +15,7 @@ use crate::store::catalog::{
 use crate::store::db::{self, ApplyCx, Doc};
 use crate::store::sqlite::Db;
 use crate::store::tasks::Tasks;
+use crate::text::frontmatter::{UNREAD_FINANCE, split_and_parse};
 use crate::text::marks::{Unmarked, marked_updated, strip_marks};
 use crate::text::meta::{self, Meta};
 use crate::text::props::Props;
@@ -28,6 +29,7 @@ pub(crate) struct Indexed {
     pub(crate) hash: String,
     pub(crate) rev: i64,
     pub(crate) scope: String,
+    pub(crate) always: bool,
 }
 
 pub(crate) struct Prepared {
@@ -74,9 +76,15 @@ pub fn index_paths(
         };
         let prep = prepare(source, file, path.clone(), hash, &text, &existing);
         let rows = existing.get(&path).map(Vec::as_slice).unwrap_or_default();
-        if rows.iter().any(|row| {
-            row.db == prep.db && row.hash == prep.doc.hash && row.scope == prep.doc.scope
-        }) {
+        // Two rows are what a crash between the commits of the two databases leaves
+        if rows.len() == 1
+            && rows.iter().all(|row| {
+                row.db == prep.db
+                    && row.hash == prep.doc.hash
+                    && row.scope == prep.doc.scope
+                    && row.always == prep.doc.always
+            })
+        {
             continue;
         }
 
@@ -447,7 +455,7 @@ fn existing_rows(
     for (db, conn) in [(Db::Index, index), (Db::Personal, personal)] {
         let row = conn
             .query_row(
-                "SELECT hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id)
+                "SELECT hash, rev, scope, id, EXISTS (SELECT 1 FROM links WHERE src = docs.id), always
                  FROM docs WHERE path = ?1",
                 [path],
                 |row| {
@@ -458,6 +466,7 @@ fn existing_rows(
                         scope: row.get(2)?,
                         id: row.get(3)?,
                         linked: row.get(4)?,
+                        always: row.get(5)?,
                     })
                 },
             )
@@ -482,15 +491,64 @@ fn drop_doc(
     Ok(())
 }
 
-/// A scope the server forces for the file wins. Then the file's own frontmatter, then the source's rules
+/**
+ * A scope the server forces for the file wins. Then the file's own frontmatter, then the source's
+ * rules. A name brain does not take as it is can only narrow the scope of the folder. One that is no
+ * scope, or that cannot be read, is private. In a repository it can be a word or a list of its own,
+ * so there it leaves the scope of the folder
+ **/
 pub(crate) fn row_scope(source: &Source, file: &Path, named: Option<&str>) -> Scope {
     if let Some(forced) = source.forced_scope(file) {
         return forced;
     }
 
-    named
-        .and_then(Scope::parse_name)
-        .unwrap_or_else(|| source.scope_for(file))
+    let folder = source.scope_for(file);
+    let named = named.unwrap_or_default();
+    if named.trim().is_empty() {
+        return folder;
+    }
+
+    if let Some(exact) = Scope::parse_name(named) {
+        return exact;
+    }
+
+    folder.narrower(match Scope::parse_loose(named) {
+        Some(known) => known,
+        None if source.is_repo() => folder,
+        None if named == UNREAD_FINANCE => Scope::Finance,
+        None => Scope::Personal,
+    })
+}
+
+/// What the owner has to mend in the frontmatter of a note, when it names a scope brain does not
+/// take as it is, or hides an always-rule. The text quotes nothing of the note
+pub(crate) fn wrong_scope(source: &Source, file: &Path, text: &str) -> Option<String> {
+    let fields = split_and_parse(text).0;
+    let named = fields.scope.as_deref().unwrap_or_default();
+    let broken = fields.warning.is_some();
+    let wrong = Scope::parse_name(named).is_none() && !named.trim().is_empty();
+    if !wrong {
+        return (broken && fields.always == Some(true))
+            .then(|| "the frontmatter is broken, and the note is still an always-rule".into());
+    }
+
+    let folder = source.scope_for(file).as_str();
+    let scope = row_scope(source, file, Some(named)).as_str();
+    let what = if broken {
+        "the frontmatter is broken"
+    } else {
+        "the scope is not spelled as brain takes it"
+    };
+    Some(if scope == folder {
+        format!("{what}, so the note has the scope of its folder, {folder}")
+    } else {
+        format!("{what}, so the note is {scope} and not {folder} as its folder")
+    })
+}
+
+/// A session is a transcript, so its frontmatter never makes it an always-rule
+pub(crate) fn row_always(source: &Source, named: Option<bool>) -> bool {
+    source.name != config::SESSIONS && named.unwrap_or(false)
 }
 
 pub(crate) fn prepare(
@@ -559,8 +617,7 @@ pub(crate) fn prepare(
             agent: parsed.agent.clone(),
             source: parsed.source.clone(),
             name: parsed.name.clone().or_else(|| file_stem(file)),
-            // A session is a transcript, so its frontmatter never makes it an always-rule
-            always: source.name != config::SESSIONS && parsed.always.unwrap_or(false),
+            always: row_always(source, parsed.always),
             props: Props::of(&parsed),
         },
         chunks,
@@ -579,6 +636,20 @@ pub(crate) fn prepare(
         },
         redacted: scanned.rules,
     }
+}
+
+/**
+ * The scope and the project a session file gets from an ingest, read from the whole text the way
+ * `prepare` reads it. A redaction or a stripped mark can move the frontmatter fence, so a shorter
+ * read could name another project than the index does
+ **/
+pub(crate) fn session_place(source: &Source, file: &Path, text: &str) -> (Scope, Option<String>) {
+    let scanned = redact::redact(text);
+    let fields = split_and_parse(&strip_marks(&scanned.text).text).0;
+    (
+        row_scope(source, file, fields.scope.as_deref()),
+        project_for(source, &source.rel(file), fields.project),
+    )
 }
 
 pub(crate) fn project_for(source: &Source, rel: &str, named: Option<String>) -> Option<String> {

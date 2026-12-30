@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use self::apply::{apply_moves, restore_in, write_report};
+use self::apply::{apply_moves, restore_in};
 use self::refs::{broken_refs, reap};
 use crate::clock::{format_day, parse_day};
 use crate::config::Config;
@@ -27,7 +27,7 @@ use crate::store::db::{Apply, ApplyCx, ApplyOut, Readers, Writer, Written};
 use crate::store::jobs::{Findings, Run};
 use crate::store::sqlite::Db;
 use crate::text::marks::REVIEW_TYPE;
-use crate::upkeep::report::{deserialize_path, serialize_path};
+use crate::upkeep::report::{Line, deserialize_path, is_private, serialize_path, write_report};
 use crate::vault::write::{caught_up_doc, finish};
 
 const STALE_SCORE: f64 = 0.3;
@@ -61,6 +61,15 @@ pub struct Move {
     pub reason: String,
 }
 
+impl Move {
+    fn line(&self) -> String {
+        format!(
+            "`{}` `{}` {} -> {}: {}",
+            self.id, self.path, self.from, self.to, self.reason
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub date: String,
@@ -89,7 +98,7 @@ struct MoveBatch {
 struct ReportJob {
     date: String,
     run: Run,
-    moves: Vec<Move>,
+    lines: Vec<Line>,
 }
 
 struct RestoreJob {
@@ -115,6 +124,7 @@ struct Fact {
     file: Option<PathBuf>,
     raw: String,
     text: String,
+    private: bool,
 }
 
 #[derive(Clone)]
@@ -162,6 +172,11 @@ fn run_job(writer: &Writer, config: &Config, options: &Options) -> Result<Report
     );
     writer.check_open()?;
     let report = report_path(config, &date);
+    let open: HashSet<String> = planned
+        .iter()
+        .filter(|(fact, _)| !fact.private)
+        .map(|(fact, _)| fact.path.clone())
+        .collect();
     let mut moves = Vec::new();
     if options.dry_run {
         moves = planned.into_iter().map(|(_, next)| next).collect();
@@ -186,7 +201,10 @@ fn run_job(writer: &Writer, config: &Config, options: &Options) -> Result<Report
         } else {
             Run::Apply
         },
-        moves: moves.clone(),
+        lines: moves
+            .iter()
+            .map(|next| open.contains(&next.path).then(|| next.line()))
+            .collect(),
     }))?;
     Ok(Report {
         date,
@@ -248,7 +266,7 @@ impl Apply for ReportJob {
         let result = cx
             .config
             .context("writer has no vault")
-            .and_then(|config| write_report(config, &self.date, self.run, &self.moves))
+            .and_then(|config| write_report(config, ("Decay", &self.date), self.run, &self.lines))
             .map(|path| job_written(path, self.run));
         ApplyOut {
             result,
@@ -262,9 +280,10 @@ impl Apply for RestoreJob {
     fn apply(self: Box<Self>, cx: &ApplyCx<'_>) -> ApplyOut {
         // A restore rewrites the status and the hash only, so an edit the index missed would stay unindexed
         finish(caught_up_doc(cx, (&self.id, &Access::all()), || {
+            let (written, embeds) = restore_in(cx, &self.id)?;
             Ok(ApplyOut {
-                result: Ok(restore_in(cx, &self.id)?),
-                embeds: Vec::new(),
+                result: Ok(written),
+                embeds,
                 changed: true,
             })
         }))
@@ -577,6 +596,7 @@ fn fact_from(db: Db, row: Row, config: &Config) -> Fact {
         })
         .unwrap_or(row.status);
     Fact {
+        private: is_private(config, db, &row.path, parsed.scope.as_deref()),
         id: format!("{}:{}", db.as_str(), row.id),
         db,
         doc_id: row.id,

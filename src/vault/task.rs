@@ -687,7 +687,6 @@ fn land(
         tasks::store(&tx, id, &Tasks::scan(new, &tags))?;
         write::commit_files(
             tx,
-            None,
             &[Planned {
                 path: file,
                 bytes: Some(new.as_bytes().to_vec()),

@@ -564,7 +564,14 @@ pub(crate) fn run(config_path: &Path, command: Command) -> anyhow::Result<()> {
                 println!("{} {}: {}", change.kind, change.path, change.detail);
             }
         }
-        Command::Lint { on } => {
+        Command::Lint { scopes: true, .. } => {
+            let findings = lint::scopes(&config);
+            println!("lint: {} findings, no report", findings.len());
+            for finding in &findings {
+                println!("scope {}: {}", finding.path, finding.detail);
+            }
+        }
+        Command::Lint { on, .. } => {
             let today = match on {
                 Some(text) => clock::parse_day(&text)
                     .with_context(|| format!("--on {text} is not YYYY-MM-DD"))?,
