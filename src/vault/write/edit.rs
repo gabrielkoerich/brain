@@ -79,29 +79,17 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
         .as_deref()
         .filter(|section| !section.trim().is_empty() && !req.force);
     let new_body = match section {
-        Some(section) => put_section(&body, section, &req.body),
+        Some(section) => put_section(&body, section, &req.body)?,
         None => ensure_trailing_nl(&req.body),
     };
     let now = clock::now_utc();
     let source_ref = provenance(&req.agent, &req.session);
-    let mut fields = vec![
+    let fields = [
         ("updated", now.clone()),
         ("agent", req.agent.clone()),
         ("source", source_ref.clone()),
     ];
-    // The write makes the file anew, so a title that shows the file's day would lose it
-    let kept = parse(&file, &old);
-    if kept.undated
-        && let Some(day) = file_day(&file)
-    {
-        let key = if kept.created.is_none() {
-            "created"
-        } else {
-            "date"
-        };
-        fields.push((key, day));
-    }
-    let content = rewrite(&old, &fields, Some(&new_body));
+    let content = keep_day(&file, rewrite(&old, &fields, Some(&new_body)));
     let mut redacted = redact::redact(&content);
     redacted.text = mark::restamp(&old, redacted.text);
     let title = title_of(&file, &parse(&file, &redacted.text));
@@ -129,6 +117,21 @@ pub(super) fn edit_in(cx: &ApplyCx<'_>, req: &Edit, access: &Access) -> Result<A
         embeds: vec![(db, row.id)],
         changed: true,
     })
+}
+
+/// A write makes the file anew, so a title that shows the file's day would move to today. The day goes
+/// into `created`, unless the frontmatter is broken or holds some `created` already
+fn keep_day(file: &Path, content: String) -> String {
+    let note = parse(file, &content);
+    let holds = frontmatter::split_raw(&content).is_some_and(|(yaml, _)| yaml.contains("created"));
+    if !note.undated || holds || !note.warnings.is_empty() {
+        return content;
+    }
+
+    match file_day(file) {
+        Some(day) => upsert_fields(&content, &[("created", &day)]),
+        None => content,
+    }
 }
 
 /**
@@ -420,7 +423,7 @@ pub(super) fn forget_in(cx: &ApplyCx<'_>, req: &Forget, access: &Access) -> Resu
         ],
         None,
     );
-    let bytes = content.into_bytes();
+    let bytes = keep_day(&file, content).into_bytes();
     let hash = sha256_hex(&bytes);
     let rev = row.rev + 1;
     tx.execute(
@@ -555,6 +558,53 @@ mod tests {
         assert_eq!(row().1, "2020-09-13 · tight words here");
         let text = fs::read_to_string(&file).unwrap();
         assert_eq!(title_of(&file, &parse(&file, &text)), row().1);
+
+        // Also when the edit takes the heading away, and when the note is retired
+        for (at, retire) in [false, true].into_iter().enumerate() {
+            fs::write(&file, "# Named\n\nwords\n").unwrap();
+            if retire {
+                fs::write(&file, "words\n").unwrap();
+            }
+            File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            ingest(&tree.config, &tree.writer).unwrap();
+            let (id, _, rev) = row();
+            let id = format!("index:{id}");
+            if retire {
+                let req = Forget {
+                    id,
+                    rev,
+                    reason: "old".into(),
+                    agent: "claude".into(),
+                    session: "sess-1".into(),
+                    idempotency_key: "f1".into(),
+                };
+                forget(&tree.writer, &Access::all(), req).unwrap();
+            } else {
+                let mut req = edit_req(&id, rev, "", "plain words", &format!("e{at}"));
+                req.section = None;
+                edit(&tree.writer, &Access::all(), req).unwrap();
+            }
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(row().1.starts_with("2020-09-13"), "{}", row().1);
+            assert_eq!(title_of(&file, &parse(&file, &text)), row().1);
+        }
+        // A `created` of another shape is the owner's, and stays
+        fs::write(&file, "---\nmeta:\n  created: long ago\n---\n\nwords\n").unwrap();
+        ingest(&tree.config, &tree.writer).unwrap();
+        let (id, _, rev) = row();
+        let mut req = edit_req(&format!("index:{id}"), rev, "", "plain words", "e9");
+        req.section = None;
+        edit(&tree.writer, &Access::all(), req).unwrap();
+        assert!(
+            fs::read_to_string(&file)
+                .unwrap()
+                .contains("meta:\n  created: long ago\n")
+        );
     }
 
     #[test]

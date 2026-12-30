@@ -63,8 +63,11 @@ fn is_time(packed: &str) -> bool {
             .get(from..from + 2)
             .is_none_or(|part| part.parse::<u32>().is_ok_and(|n| n < limit))
     };
-    // Two dates are a range
-    let range = digits.get(8..16).and_then(day_of).is_some();
+    // Two dates are a range, and a time read as one gives a year long past
+    let range = digits
+        .get(8..16)
+        .and_then(day_of)
+        .is_some_and(|day| day.as_str() > "1900");
     !range && day_of(&digits).is_some() && below(8, 24) && below(10, 60) && below(12, 60)
 }
 
@@ -168,6 +171,7 @@ mod tests {
             "New note",
             "2026-12-30 101500",
             "2026-12-30T10-15-00Z",
+            "2026-12-30T10-15-12-123Z",
             "202612301015",
             "3f2b8c1e-9a4d-4c55-8e21-0b7d9a6c1f10",
         ] {

@@ -169,16 +169,12 @@ pub fn find<'a>(body: &'a str, fragment: &str) -> Option<&'a str> {
         return Some(body[block.range].trim_end());
     }
 
-    Some(body[heading(body, fragment)?.range].trim_end())
-}
-
-/// The heading `fragment` names, by its text or its slug
-pub(crate) fn heading(body: &str, fragment: &str) -> Option<Heading> {
     let last = fragment.rsplit('#').next().unwrap_or(fragment).trim();
     let slug = slugify(last);
-    headings(body)
-        .into_iter()
-        .find(|heading| heading.text.eq_ignore_ascii_case(last) || slugify(&heading.text) == slug)
+    let heading = headings(body).into_iter().find(|heading| {
+        heading.text.eq_ignore_ascii_case(last) || slugify(&heading.text) == slug
+    })?;
+    Some(body[heading.range].trim_end())
 }
 
 /// GitHub's heading ids: lowercase, spaces become dashes, punctuation goes
