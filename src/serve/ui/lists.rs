@@ -572,7 +572,9 @@ pub(crate) fn inbox(inbox: &Inbox, uploaded: &[String], side: &Side) -> Html<Str
             let prefix = format!("{name}: ");
             let state = match inbox.filed.iter().find(|line| line.starts_with(&prefix)) {
                 Some(line) => format!("filed: {}", esc(&line[prefix.len()..])),
-                None if inbox.waiting.contains(name) => "waiting for the labeler".into(),
+                None if inbox.waiting.iter().flatten().any(|at| at == name) => {
+                    "waiting for the labeler".into()
+                }
                 None => "stored".into(),
             };
             let _ = write!(
@@ -584,17 +586,20 @@ pub(crate) fn inbox(inbox: &Inbox, uploaded: &[String], side: &Side) -> Html<Str
         main.push_str("</ul></section>");
     }
 
-    main.push_str("<section><h2>Waiting</h2>");
-    if inbox.waiting.is_empty() {
-        main.push_str("<p class=\"empty\">Nothing waits in the inbox.</p>");
-    } else {
-        main.push_str("<ul class=\"list\">");
-        for name in &inbox.waiting {
-            let _ = write!(main, "<li class=\"path\">{}</li>", esc(name));
+    if let Some(waiting) = &inbox.waiting {
+        main.push_str("<section><h2>Waiting</h2>");
+        if waiting.is_empty() {
+            main.push_str("<p class=\"empty\">Nothing waits in the inbox.</p>");
+        } else {
+            main.push_str("<ul class=\"list\">");
+            for name in waiting {
+                let _ = write!(main, "<li class=\"path\">{}</li>", esc(name));
+            }
+            main.push_str("</ul>");
         }
-        main.push_str("</ul>");
+        main.push_str("</section>");
     }
-    main.push_str("</section><section><h2>Filed</h2>");
+    main.push_str("<section><h2>Filed</h2>");
     if inbox.filed.is_empty() {
         main.push_str("<p class=\"empty\">The labeler has filed nothing yet.</p>");
     } else {

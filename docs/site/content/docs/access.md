@@ -157,6 +157,22 @@ A grant like `{ scope = "project", project = "shop", perm = "admin" }` pushes th
 
 A request outside a client's grants gets `403`, and the server logs it on one line with the client and the method and route, or the MCP tool: `auth: 403 client=agents POST /api/sessions`, `auth: 403 client=agents mcp remember`. The line never holds the token, the query, the body or a tool argument. A valid token whose client has no grant at all, such as one `acl.toml` does not list, gets `401` on the API and MCP.
 
+### Uploads to the inbox
+
+`POST /api/v1/inbox` and the upload on `/ui/inbox` need `write` on `global`. The filing runs later as brain, so the grants the client has at the upload decide what the note may say:
+
+- `always: true` stays only for a client with `admin` on the scope and project the note names. brain removes it from any other upload.
+- A note that names a `global` or `project` place the client may not write is filed as `personal`. A `project` the client may not write is removed, whatever the scope of the note. `personal` and `finance` stay, since they only narrow who reads the note.
+- `agent`, `labeled_by`, `metadata`, `pinned`, `status` and `supersedes` are removed, and `source` too unless it is an `http://` or `https://` link. `updated` is the day of the filing. `created` is the day the note or a file name such as `202405011015.md` gives, or the day of the filing when there is none or it is in the future. Other fields stay.
+- `name`, and the types that `brain consolidate` merges (`user`, `feedback`, `project` and `reference`), stay only where the client may write. The types `handoff`, `learning-entry`, `session` and `session-review` are always removed. brain picks a type from the text for a note that lost its own.
+- A note with broken frontmatter, or one whose frontmatter would read differently once filed, is filed as a private note with all of its text as the body.
+- Frontmatter that brain finds in the text of another file, such as a Word document, sets no field. It can only make the note `finance` instead of `personal`.
+- brain picks the topic and tags from `global` notes. It uses all notes only when the client reads no private note and the new note is private.
+
+An upload waits in `inbox/.uploads`, or in `inbox/.uploads-reader` when the client can read some private notes. An owner's upload, and a file you put in the inbox folder by hand, are filed as they are. If you move a file out of the hidden folder into `inbox/`, brain files it as yours.
+
+Only the owner sees the names of the files that wait on `/ui/inbox`. Search does not index `inbox/labeled-<date>.md`, and the page shows a client only the lines whose scope it may read. A name that is taken gets a `-2` suffix, so the answer to an upload, or the `source` of the filed note, tells the client that a file of that name is there. A file of a type brain cannot read waits in its folder until the owner removes it.
+
 ## The web UI login
 
 Open `/ui` and paste a token. brain checks it as it checks a bearer token and keeps it in a cookie for 30 days. **Log out**, in the account menu at the right of the top bar, clears the cookie. Revoking the token ends every login made with it.

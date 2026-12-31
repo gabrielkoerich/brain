@@ -703,7 +703,8 @@ pub(crate) fn keep_in_inbox(rel: &str) -> bool {
         && config::is_note_name(rel)
 }
 
-// A drop waiting in inbox is indexed once it is filed under docs/, never in place
+// A drop waiting in inbox is indexed once it is filed under docs/, never in place. The report of
+// the filing names private drops, so only the inbox page reads it, line by line
 pub(crate) fn skip_vault_path(vault: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(vault) else {
         return false;
@@ -714,7 +715,16 @@ pub(crate) fn skip_vault_path(vault: &Path, path: &Path) -> bool {
     }
 
     rel.strip_prefix("inbox/")
-        .is_some_and(|inside| path.is_file() && !keep_in_inbox(inside))
+        .is_some_and(|inside| path.is_file() && (is_label_report(inside) || !keep_in_inbox(inside)))
+}
+
+/// `labeled-<date>.md`, which the filing writes. The owner may have a note with a name like it
+pub(crate) fn is_label_report(name: &str) -> bool {
+    name.strip_prefix("labeled-")
+        .and_then(|rest| rest.strip_suffix(".md"))
+        .is_some_and(|date| {
+            date.len() == 10 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// The title of a note. One nobody named and that holds no day gets the file's own

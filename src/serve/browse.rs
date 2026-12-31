@@ -5,7 +5,7 @@ use std::{fs, slice};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::read::context::{Recent, check_project, note_body, recent_sessions};
 use crate::read::search::{Hit, Note, hidden_agents};
 use crate::read::since::{Change, recent};
@@ -15,6 +15,7 @@ use crate::store::sqlite::{Db, open_granted};
 use crate::text::marks::REVIEW_TYPE;
 use crate::text::operators::DocFilter;
 use crate::text::props::{PropType, Schema};
+use crate::vault::inbox::UPLOADS;
 use crate::{
     read::tree,
     store::index,
@@ -67,7 +68,8 @@ pub(crate) struct Project {
 
 #[derive(Debug, Default)]
 pub(crate) struct Inbox {
-    pub waiting: Vec<String>,
+    /// `None` for a client, since a file that waits has no scope yet
+    pub waiting: Option<Vec<String>>,
     /// Lines of the `labeled-<date>.md` reports, newest report first
     pub filed: Vec<String>,
 }
@@ -224,15 +226,18 @@ pub(crate) fn reviews(
     Ok((items, older))
 }
 
-/// Files that wait in the vault inbox and where the labeler filed the recent ones
+/// Files that wait in the vault inbox, and where the labeler filed the recent ones
 pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
     let dir = config.vault.join("inbox");
+    let mut out = Inbox {
+        waiting: access.is_owner().then(Vec::new),
+        filed: Vec::new(),
+    };
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Inbox::default()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(out),
         Err(err) => return Err(err).with_context(|| format!("read {}", dir.display())),
     };
-    let mut out = Inbox::default();
     let mut reports = Vec::new();
     for entry in entries {
         let entry = entry?;
@@ -245,20 +250,33 @@ pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
             continue;
         }
 
-        if name.starts_with("labeled-") && config::is_note_name(&name) {
+        if index::is_label_report(&name) {
             reports.push(name);
-        } else if !index::keep_in_inbox(&name) {
-            out.waiting.push(name);
+        } else if let Some(waiting) = &mut out.waiting
+            && !index::keep_in_inbox(&name)
+        {
+            waiting.push(name);
         }
     }
-    out.waiting.sort();
+    if let Some(waiting) = &mut out.waiting {
+        for (folder, _) in UPLOADS {
+            for entry in fs::read_dir(dir.join(folder)).into_iter().flatten() {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') {
+                    waiting.push(name);
+                }
+            }
+        }
+        waiting.sort();
+    }
     reports.sort();
     for name in reports.iter().rev().take(LABEL_REPORTS) {
         let text = fs::read_to_string(dir.join(name))?;
         let mut lines: Vec<_> = text
             .lines()
             .filter_map(|line| line.strip_prefix("- "))
-            .filter(|line| access.allows_row(label_scope(line), None))
+            .filter(|line| access.is_owner() || line.contains(", scope "))
+            .filter(|line| label_scopes(line).all(|scope| access.allows_row(scope, None)))
             .map(str::to_string)
             .collect();
         lines.reverse();
@@ -267,12 +285,12 @@ pub(crate) fn inbox(config: &Config, access: &Access) -> Result<Inbox> {
     Ok(out)
 }
 
-/// A report line reads `<file>: topic <t>, scope <s>, ...`
-fn label_scope(line: &str) -> &str {
+/// A report line reads `<file>: topic <t>, scope <s>, ...`. A file name can hold the same words, so
+/// every scope the line names counts
+fn label_scopes(line: &str) -> impl Iterator<Item = &str> {
     line.split(", scope ")
-        .nth(1)
-        .and_then(|rest| rest.split(',').next())
-        .unwrap_or("")
+        .skip(1)
+        .map(|rest| rest.split(',').next().unwrap_or_default())
 }
 
 fn project_rows(

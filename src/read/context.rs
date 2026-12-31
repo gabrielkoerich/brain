@@ -635,15 +635,21 @@ fn handoff_rows(
     project: &str,
     grant: &(String, Vec<String>),
 ) -> Result<Vec<DocRow>> {
+    // A global note takes a write on `global` alone, so only one in the folder of the project counts,
+    // where a file written by hand names no scope
     let sql = format!(
         "d.always = 0 AND d.status IN ('active', 'stale') AND d.project = ?
+         AND (d.scope != 'global' OR d.path LIKE '%/projects/' || ? || '/handoff.md')
          AND (d.type = 'handoff' OR d.path LIKE '%/handoff.md'){}",
         grant.0
     );
-    let mut args = vec![project.to_string()];
+    let mut args = vec![project.to_string(); 2];
     args.extend(grant.1.clone());
     let mut rows = docs_where(conns, &sql, &args)?;
-    rows.sort_by(|left, right| left.path.cmp(&right.path));
+    rows.sort_by(|left, right| {
+        let key = |row: &DocRow| (row.scope != "project", row.path.clone());
+        key(left).cmp(&key(right))
+    });
     Ok(rows)
 }
 
@@ -1478,6 +1484,27 @@ mod tests {
         let none = handoff(&config, &writer, "nothing-here", &Access::all()).unwrap();
         assert!(none.is_none(), "{none:?}");
         // A name the write refuses is refused by the read too, where `context` takes it
+        write(
+            &config.vault.join("docs/a/handoff.md"),
+            "---\ntype: handoff\nscope: global\nproject: nothing-here\n---\n\nNot its own.\n",
+        );
+        ingest::ingest(&config, &writer).unwrap();
+        let none = handoff(&config, &writer, "nothing-here", &Access::all()).unwrap();
+        assert!(none.is_none(), "a global note is no handoff");
+        write(
+            &config.vault.join("docs/a/shop.md"),
+            "---\ntype: handoff\nscope: personal\nproject: shop\n---\n\nNot its own.\n",
+        );
+        ingest::ingest(&config, &writer).unwrap();
+        let first = handoff(&config, &writer, "shop", &Access::all()).unwrap();
+        assert!(!first.unwrap().body.contains("Not its own"));
+        write(
+            &config.vault.join("projects/plain/handoff.md"),
+            "# Handoff\n\nWritten by hand.\n",
+        );
+        ingest::ingest(&config, &writer).unwrap();
+        let plain = handoff(&config, &writer, "plain", &Access::all()).unwrap();
+        assert!(plain.unwrap().body.contains("Written by hand"));
         let dotted = handoff(&config, &writer, "shop.v2", &Access::all());
         assert!(
             dotted.is_err_and(|err| err.downcast_ref::<BadQuery>().is_some()),

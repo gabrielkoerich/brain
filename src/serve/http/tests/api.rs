@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,12 +6,13 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::Result;
+use rusqlite::Connection;
 
 use super::{
     Tree, call, paths_of, post, request, request_with, upload, writable_tree, write, write_acl,
     written,
 };
-use crate::config::{RerankModel, Source};
+use crate::config::{Config, RerankModel, Source};
 use crate::ml::device::{Device, gpu_present};
 use crate::ml::embed::{Embedder, GemmaEmbedder};
 use crate::ml::gpu::Probe;
@@ -26,6 +28,8 @@ use crate::store::index::Tail;
 use crate::store::sqlite::Db;
 use crate::store::vector::hold;
 use crate::testing::{BLOCKED, NO_WAIT};
+use crate::text::redact::private_key;
+use crate::vault::inbox::tests::docx_of;
 use crate::vault::session::{PushResult, Seen, Spool, SpooledWrite};
 use crate::vault::write::{Handoff, Remember};
 use crate::{
@@ -36,7 +40,7 @@ use crate::{
     serve::token,
     store::{db, jobs, sqlite, vector},
     testing,
-    upkeep::ingest,
+    upkeep::{consolidate, ingest},
     vault::{daily, purge, session, write},
 };
 
@@ -1078,6 +1082,517 @@ fn an_upload_lands_in_the_inbox_for_a_write_token_only() {
     let (status, body) = upload(&base, Some(&owner), "big.bin", vec![0; 1001]);
     assert_eq!(status, 413, "{body}");
     assert!(!config.vault.join("inbox/big.bin").exists());
+}
+
+const DROPPER: &str = r#"
+[client.dropper]
+grants = [
+  { scope = "global", perm = "write" },
+  { scope = "project", project = "shop", perm = "write" },
+]
+
+[client.diarist]
+grants = [
+  { scope = "global", perm = "write" },
+  { scope = "personal", perm = "read" },
+]
+
+[client.ruler]
+grants = [{ scope = "global", perm = "admin" }]
+
+[client.keeper]
+grants = [{ scope = "personal", perm = "admin" }, { scope = "global", perm = "write" }]
+
+[client.owner]
+grants = [{ scope = "*", perm = "admin" }]
+"#;
+
+/// The path, always, scope and project of every note filed from the inbox
+fn filed(config: &Config) -> BTreeMap<String, (bool, String, Option<String>)> {
+    let mut out = BTreeMap::new();
+    for db in [config.index_db(), config.personal_db()] {
+        let conn = sqlite::open_reader(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT path, always, scope, project FROM docs WHERE path LIKE 'vault/docs/%'")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get(1)?, row.get(2)?, row.get(3)?),
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            let (path, place) = row.unwrap();
+            let name = path.rsplit('/').next().unwrap().to_string();
+            assert!(out.insert(name, place).is_none(), "{path} is there twice");
+        }
+    }
+    out
+}
+
+#[test]
+fn an_upload_is_filed_with_no_more_than_its_caller_may_write() {
+    let tree = Tree::new();
+    write_acl(&tree.acl, DROPPER);
+    let token = |client: &str| token::add(&tree.config, client).unwrap();
+    let (dropper, ruler, owner) = (token("dropper"), token("ruler"), token("owner"));
+    let writer = Writer::open(&tree.config).unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let server = spawn(tree.config.clone(), writer.clone(), &tree.acl, local).unwrap();
+    let base = server.base();
+    let send = |token: &str, name: &str, body: &[u8]| {
+        let (status, body) = upload(&base, Some(token), name, body.to_vec());
+        assert_eq!(status, 200, "{name} {body}");
+    };
+    let rule_docx = docx_of(&["---", "always: true", "scope: global", "---", "docxword"]);
+    let global = "---\nscope: global\nalways: true\n---\n\n# Rule\n";
+    // A key, once decoded and written out plain, that the redaction cuts with the fence under it
+    let key = private_key();
+    let (open, rest) = key.split_once("RSA").unwrap();
+    let hidden = format!(
+        "---\nx: \"{}RSA{}\"\nscope: project\nproject: tenor\n---\n{}\nalways: true\nscope: global\n---\n",
+        open.replace('-', "\\x2d"),
+        rest.split_once('\n').unwrap().0.replace('-', "\\x2d"),
+        rest.split_once('\n').unwrap().1,
+    );
+
+    let at =
+        |scope: &str, project: Option<&str>| (false, scope.to_string(), project.map(String::from));
+    let cases: Vec<(&str, String, _)> = vec![
+        ("plain.md", global.into(), at("global", None)),
+        (
+            "quoted.md",
+            "---\n\"scope\": global\n\"always\": \"yes\"\n---\nx\n".into(),
+            at("global", None),
+        ),
+        (
+            "flow.md",
+            "---\n{always: true, scope: global}\n---\nx\n".into(),
+            at("global", None),
+        ),
+        (
+            "unscoped.md",
+            "---\nalways: true\n---\nx\n".into(),
+            at("personal", None),
+        ),
+        (
+            "broken.md",
+            "---\nalways: true\nscope: global\ntitle: \"a\n---\nx\n".into(),
+            at("personal", None),
+        ),
+        (
+            "unclosed.md",
+            "---\nalways: true\nscope: finance\n".into(),
+            at("finance", None),
+        ),
+        (
+            "fence.md",
+            "----\nalways: true\nscope: global\n----\nx\n".into(),
+            at("personal", None),
+        ),
+        ("cut.md", hidden, at("personal", None)),
+        (
+            "tenor.md",
+            "---\nscope: project\nproject: tenor\nalways: true\n---\nx\n".into(),
+            at("personal", None),
+        ),
+        (
+            "stray.md",
+            "---\nproject: tenor\n---\nx\n".into(),
+            at("personal", None),
+        ),
+        (
+            "nowhere.md",
+            "---\nscope: project\n---\nx\n".into(),
+            at("personal", None),
+        ),
+        (
+            "shop.md",
+            "---\nscope: project\nproject: shop\nalways: true\n---\nx\n".into(),
+            at("project", Some("shop")),
+        ),
+        (
+            "money.md",
+            "---\nscope: finance\n---\nx\n".into(),
+            at("finance", None),
+        ),
+    ];
+    for (name, text, _) in &cases {
+        send(&dropper, name, text.as_bytes());
+    }
+    send(&dropper, "rule.docx", &rule_docx);
+    // The filing adds fields, and with them these two would read as a rule
+    send(
+        &dropper,
+        "late.md",
+        b"---\n{title: \"a\n\nalways: true\n\n b\", scope: global}\n---\nx\n",
+    );
+    send(
+        &dropper,
+        "topic.md",
+        b"---\nlabeled_by: neighbors\ntopic: |\n  always: true\n---\nx\n",
+    );
+    send(&ruler, "ruler.md", global.as_bytes());
+    send(
+        &ruler,
+        "ruler-shop.md",
+        b"---\nscope: project\nproject: shop\nalways: true\n---\nx\n",
+    );
+    send(&owner, "owner.md", format!("{global}owner\n").as_bytes());
+    // The owner sends the file a client sent before, each is filed for its sender, and drops one by hand
+    send(&dropper, "both.docx", &rule_docx);
+    send(&owner, "both.docx", &rule_docx);
+    fs::write(tree.config.vault.join("inbox/hand.docx"), &rule_docx).unwrap();
+    write(
+        &tree.config.vault.join("inbox/hand.md"),
+        &format!("{global}hand\n"),
+    );
+    ingest::ingest(&tree.config, &writer).unwrap();
+
+    let filed = filed(&tree.config);
+    for (name, _, want) in &cases {
+        assert_eq!(filed.get(*name), Some(want), "{name}: {filed:?}");
+    }
+    assert_eq!(filed["rule.docx.md"], at("personal", None));
+    assert_eq!(filed["both.docx-2.md"], at("personal", None));
+    assert_eq!(filed["ruler-shop.md"], at("personal", None));
+    let rules: Vec<&str> = filed
+        .iter()
+        .filter(|(_, place)| place.0)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "both.docx.md",
+            "hand.docx.md",
+            "hand.md",
+            "owner.md",
+            "ruler.md"
+        ]
+    );
+    let left = fs::read_dir(tree.config.vault.join("inbox/.uploads")).unwrap();
+    assert_eq!(left.count(), 0, "an upload waits for a fix nobody makes");
+}
+
+#[test]
+fn an_upload_never_speaks_for_a_note_its_caller_may_not_write() {
+    let tree = Tree::new();
+    write_acl(&tree.acl, DROPPER);
+    let vault = &tree.config.vault;
+    let own = "---\nscope: personal\nname: medicine\ntype: reference\nupdated: 2026-01-01\n---\n\nTwo pills at night.\n";
+    write(&vault.join("personal/medicine.md"), own);
+    let dropper = token::add(&tree.config, "dropper").unwrap();
+    let keeper = token::add(&tree.config, "keeper").unwrap();
+    let writer = Writer::open(&tree.config).unwrap();
+    ingest::ingest(&tree.config, &writer).unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let server = spawn(tree.config.clone(), writer.clone(), &tree.acl, local).unwrap();
+    let base = server.base();
+    let long = format!("---\nscope: global\ntopic: {}\n---\nx\n", "a".repeat(300));
+    let key = "\\x41KIADAYHPLK3P2M4N5Q7";
+    let escaped = format!("---\nscope: global\nk: \"{key}\"\n---\nx\n");
+    // The key opens in the block and ends in the body, where the text after it is a wider block
+    let key = private_key();
+    let (open, rest) = key.split_once('\n').unwrap();
+    let span = format!(
+        "---\nx: \"{}\"\nscope: personal\n---\n{}\"\nscope: global\nalways: true\nproject: tenor\n---\nx\n",
+        open.replace('-', "\\x2d"),
+        rest,
+    );
+    let web = "---\nscope: global\nsource: httpowner\n---\nx\n";
+    for (token, name, text) in [
+        (
+            &dropper,
+            "forged.md",
+            "---\nscope: personal\nname: medicine\ntype: reference\n---\n\nTen pills.\n",
+        ),
+        (
+            &dropper,
+            "medicine.md",
+            "---\ntype: Reference\n---\n\nTwo pills at night.\n",
+        ),
+        (
+            &dropper,
+            "review.md",
+            "---\nscope: global\ntype: session-review\n---\nx\n",
+        ),
+        (
+            &dropper,
+            "handoff.md",
+            "---\nscope: global\nproject: tenor\ntype: handoff\ntopic: memory\n---\nx\n",
+        ),
+        (
+            &dropper,
+            "shop.md",
+            "---\nscope: global\nproject: shop\ntype: reference\nname: till\n---\nx\n",
+        ),
+        (
+            &dropper,
+            "Untitled.md",
+            "---\nscope: global\ndate: 2024-05-01\n---\nPaint the fence\n",
+        ),
+        (&dropper, "202405011015.md", "Paint the door\n"),
+        (
+            &dropper,
+            "ahead.md",
+            "---\nscope: global\ncreated: 2999-01-01\n---\nx\n",
+        ),
+        (&dropper, "long.md", &long),
+        (&dropper, "escaped.md", &escaped),
+        (&dropper, "web.md", web),
+        (&dropper, "span.md", &span),
+        (
+            &keeper,
+            "elsewhere.md",
+            "---\nscope: personal\nproject: tenor\ntype: handoff\n---\ny\n",
+        ),
+        (
+            &keeper,
+            "unplaced.md",
+            "---\nalways: true\nname: medicine\ntype: reference\n---\nx\n",
+        ),
+        (
+            &keeper,
+            "placed.md",
+            "---\nscope: personal\nalways: true\nname: rule\ntype: feedback\n---\nx\n",
+        ),
+    ] {
+        let (status, body) = upload(&base, Some(token), name, text.as_bytes().to_vec());
+        assert_eq!(status, 200, "{name} {body}");
+    }
+    ingest::ingest(&tree.config, &writer).unwrap();
+    let options = consolidate::Options {
+        dry_run: false,
+        today: clock::today(),
+    };
+    consolidate::run(&writer, &tree.config, options).unwrap();
+
+    let kept = fs::read_to_string(vault.join("personal/medicine.md")).unwrap();
+    assert_eq!(kept, own, "the owner's note is still the active one");
+    let mut notes = BTreeMap::new();
+    for db in [tree.config.index_db(), tree.config.personal_db()] {
+        let conn = sqlite::open_reader(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT path, type, project, name, title, always, created FROM docs WHERE path LIKE 'vault/docs/%'")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let path: String = row.get(0).unwrap();
+            let file = path.rsplit('/').next().unwrap().to_string();
+            let text = |at: usize| {
+                row.get::<_, Option<String>>(at)
+                    .unwrap()
+                    .unwrap_or_default()
+            };
+            let always: bool = row.get(5).unwrap();
+            notes.insert(file, (text(1), text(2), text(3), text(4), always, text(6)));
+        }
+    }
+    for file in [
+        "forged.md",
+        "medicine.md",
+        "review.md",
+        "handoff.md",
+        "elsewhere.md",
+        "span.md",
+        "unplaced.md",
+    ] {
+        let (kind, project, name, _, always, _) = &notes[file];
+        assert_eq!(
+            (kind.as_str(), project.as_str(), name.as_str(), *always),
+            ("note", "", file.trim_end_matches(".md"), false),
+            "{file}"
+        );
+    }
+    let place = filed(&tree.config);
+    assert_eq!(place["span.md"], (false, "personal".into(), None));
+    let (kind, project, name, ..) = &notes["shop.md"];
+    assert_eq!(
+        (kind.as_str(), project.as_str(), name.as_str()),
+        ("reference", "shop", "till")
+    );
+    let (kind, _, name, _, always, _) = &notes["placed.md"];
+    assert_eq!(
+        (kind.as_str(), name.as_str(), *always),
+        ("feedback", "rule", true)
+    );
+    assert_eq!(notes["Untitled.md"].3, "2024-05-01 · Paint the fence");
+    assert_eq!(notes["202405011015.md"].3, "2024-05-01 · Paint the door");
+    assert!(!notes["ahead.md"].5.starts_with("2999"));
+    assert!(
+        notes.contains_key("long.md"),
+        "a long topic waits for nobody"
+    );
+    for file in ["docs/unsorted/escaped.md", "attachments/escaped.md"] {
+        let text = fs::read_to_string(vault.join(file)).unwrap();
+        assert!(
+            text.contains("REDACTED") && !text.contains("DAYHPLK3"),
+            "{file}: {text}"
+        );
+    }
+    let text = fs::read_to_string(vault.join("docs/unsorted/web.md")).unwrap();
+    assert!(!text.contains("httpowner"), "{text}");
+}
+
+#[test]
+fn an_upload_shows_its_caller_no_label_of_a_note_it_may_not_read() {
+    let tree = Tree::new();
+    write_acl(&tree.acl, DROPPER);
+    write(
+        &tree
+            .config
+            .source("notes")
+            .unwrap()
+            .path
+            .join("investment/lots.md"),
+        "---\nscope: finance\ntags: [lots]\n---\n\nTax lots of brokerage shares, dividends and realized gains.\n",
+    );
+    write(
+        &tree.config.vault.join("docs/baking/bread.md"),
+        "---\nscope: global\ntags: [flour]\n---\n\nSourdough bread with rye flour, water and salt.\n",
+    );
+    let dropper = token::add(&tree.config, "dropper").unwrap();
+    let diarist = token::add(&tree.config, "diarist").unwrap();
+    let owner = token::add(&tree.config, "owner").unwrap();
+    let writer = Writer::open(&tree.config).unwrap();
+    ingest::ingest(&tree.config, &writer).unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let server = spawn(tree.config.clone(), writer.clone(), &tree.acl, local).unwrap();
+    let base = server.base();
+    let words = "Tax lots of brokerage shares, dividends and realized gains";
+    let named = format!("---\nscope: global\n---\n\n{words}\n");
+    let docx = docx_of(&[words]);
+    let bread = "---\nscope: global\n---\nSourdough bread with rye flour and salt.\n";
+    for (token, name, body) in [
+        (&dropper, "named.md", named.as_bytes()),
+        (&dropper, "unnamed.md", words.as_bytes()),
+        (&diarist, "diary.md", words.as_bytes()),
+        (&diarist, "diary.docx", &docx),
+        (&dropper, "loaf.md", bread.as_bytes()),
+        (&diarist, "crust.md", bread.as_bytes()),
+        (&owner, "owner.md", named.as_bytes()),
+    ] {
+        let (status, body) = upload(&base, Some(token), name, body.to_vec());
+        assert_eq!(status, 200, "{name} {body}");
+    }
+    ingest::ingest(&tree.config, &writer).unwrap();
+
+    let docs = tree.config.vault.join("docs");
+    for (name, labeled) in [
+        ("unsorted/named.md", false),
+        ("unsorted/diary.md", false),
+        ("unsorted/diary.docx.md", false),
+        ("investment/unnamed.md", true),
+        ("investment/owner.md", true),
+    ] {
+        let text =
+            fs::read_to_string(docs.join(name)).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(
+            text.contains("investment/lots.md"),
+            labeled,
+            "{name}: {text}"
+        );
+    }
+    // A global note is no secret to a client that writes to `global`
+    for name in ["baking/loaf.md", "baking/crust.md"] {
+        let text = fs::read_to_string(docs.join(name)).unwrap();
+        assert!(text.contains("tags: [flour]"), "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_report_name_belongs_to_brain_and_the_filing_report_is_not_indexed() {
+    let tree = Tree::new();
+    write_acl(&tree.acl, DROPPER);
+    let dropper = token::add(&tree.config, "dropper").unwrap();
+    let owner = token::add(&tree.config, "owner").unwrap();
+    let writer = Writer::open(&tree.config).unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let server = spawn(tree.config.clone(), writer.clone(), &tree.acl, local).unwrap();
+    let base = server.base();
+    let inbox = tree.config.vault.join("inbox");
+    let names = [
+        "proposed-always.md",
+        "labeled-2026-01-01.md",
+        "Decay-2026-01-01.md",
+        "conflict-1.md",
+    ];
+    for name in names {
+        let (status, body) = upload(&base, Some(&dropper), name, b"- x, scope global".to_vec());
+        assert_eq!(status, 200, "{name} {body}");
+        assert!(!inbox.join(name).exists(), "{name}");
+    }
+    let (_, body) = upload(&base, Some(&owner), "decay-2026-01-02.md", b"x".to_vec());
+    assert_eq!(body, r#"{"name":"decay-2026-01-02.md"}"#);
+    let page = |token: &str| {
+        let auth = format!("Bearer {token}");
+        request_with(&base, None, "/ui/inbox", &[("authorization", &auth)]).1
+    };
+    for name in names {
+        let waits = format!("<li class=\"path\">{name}</li>");
+        assert!(page(&owner).contains(&waits), "{name}");
+        assert!(!page(&dropper).contains(name), "{name} has no scope yet");
+    }
+    assert!(!page(&dropper).contains("x, scope global"));
+
+    write(
+        &inbox.join("x, scope global, y.md"),
+        "---\nscope: personal\n---\nx\n",
+    );
+    // A row a release before this one made of a report
+    let report = "labeled-2026-01-03.md";
+    write(
+        &inbox.join(report),
+        "# Labeled\n\n- old.md: topic diary, scope personal, confidence 1.00, to docs/diary/old.md\n- bareword\n",
+    );
+    Connection::open(tree.config.index_db())
+        .unwrap()
+        .execute(
+            "INSERT INTO docs (path, hash, rev, title, type, scope, status) VALUES (?1, 'h', 1, 't', 'doc', 'global', 'active')",
+            [format!("vault/inbox/{report}")],
+        )
+        .unwrap();
+    ingest::ingest(&tree.config, &writer).unwrap();
+    for name in names {
+        let filed = tree.config.vault.join("docs/unsorted").join(name);
+        assert!(filed.is_file(), "{name}");
+    }
+    // Only a dated file is the report, and a line of a file like it that names no scope is the owner's
+    let note = "labeled-photos.md";
+    write(&inbox.join(note), "# Photos\n\n- photoword\n");
+    ingest::ingest(&tree.config, &writer).unwrap();
+    let conn = sqlite::open_reader(&tree.config.index_db()).unwrap();
+    let kept = "SELECT count(*) FROM docs WHERE path = 'vault/inbox/labeled-photos.md'";
+    let kept: i64 = conn.query_row(kept, [], |row| row.get(0)).unwrap();
+    assert_eq!(kept, 1, "a note of the owner left the index");
+    assert!(!page(&dropper).contains("photoword"));
+    assert!(!page(&dropper).contains("bareword"), "a line with no scope");
+    let indexed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM docs WHERE path LIKE 'vault/inbox/labeled-2%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, 0);
+    let all = page(&owner);
+    assert!(all.contains("Nothing waits in the inbox"), "{all}");
+    assert!(
+        !page(&dropper).contains("Nothing waits"),
+        "it cannot know that"
+    );
+    assert!(
+        all.contains("scope global, y.md") && all.contains("old.md"),
+        "{all}"
+    );
+    let seen = page(&dropper);
+    assert!(
+        !seen.contains("scope global, y.md") && !seen.contains("old.md"),
+        "{seen}"
+    );
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::config::{self, Config, Scope, Source};
 use crate::store::acl::Access;
@@ -44,6 +44,8 @@ pub(crate) const TOPIC_SHARE: f64 = 0.5;
 pub(crate) const FINANCE_SHARE: f64 = 0.3;
 const TAG_SHARE: f64 = 0.5;
 const MAX_TAGS: usize = 5;
+/// Bytes of a topic
+const MAX_TOPIC: usize = 100;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Neighbor {
@@ -65,8 +67,14 @@ pub(crate) struct Labels {
     pub neighbors: Vec<String>,
 }
 
-pub(crate) fn label(config: &Config, writer: Option<&Writer>, text: &str) -> Result<Labels> {
-    Ok(vote(&neighbors(config, writer, text)?))
+/// Labels from the notes `access` may read
+pub(crate) fn label(
+    config: &Config,
+    writer: Option<&Writer>,
+    text: &str,
+    access: &Access,
+) -> Result<Labels> {
+    Ok(vote(&neighbors(config, writer, text, access)?))
 }
 
 /// The vector pass runs when the writer has an embedder and the index has a full vector set,
@@ -75,15 +83,16 @@ pub(crate) fn neighbors(
     config: &Config,
     writer: Option<&Writer>,
     text: &str,
+    access: &Access,
 ) -> Result<Vec<Neighbor>> {
     if let Some(writer) = writer
-        && let Some(found) = by_vector(config, writer, text)?
+        && let Some(found) = by_vector(config, writer, text, access)?
         && !found.is_empty()
     {
         return Ok(found);
     }
 
-    by_keyword(config, text)
+    by_keyword(config, text, access)
 }
 
 pub(crate) fn vote(neighbors: &[Neighbor]) -> Labels {
@@ -141,7 +150,8 @@ pub(crate) fn vote(neighbors: &[Neighbor]) -> Labels {
     }
 }
 
-/// A topic becomes a folder name under `docs/`, so only word characters and `-` stay
+/// A topic becomes a folder name under `docs/`, so only word characters and `-` stay, and a file
+/// system takes no name over 255 bytes
 pub(crate) fn slug(raw: &str) -> Option<String> {
     let out: String = raw
         .trim()
@@ -155,6 +165,7 @@ pub(crate) fn slug(raw: &str) -> Option<String> {
         })
         .collect();
     let out = out.trim_matches('-');
+    let out = out[..out.floor_char_boundary(MAX_TOPIC)].trim_end_matches('-');
     (!out.is_empty()).then(|| out.to_string())
 }
 
@@ -204,7 +215,12 @@ pub(crate) fn kind(rel: &str, text: &str) -> &'static str {
     }
 }
 
-fn by_vector(config: &Config, writer: &Writer, text: &str) -> Result<Option<Vec<Neighbor>>> {
+fn by_vector(
+    config: &Config,
+    writer: &Writer,
+    text: &str,
+    access: &Access,
+) -> Result<Option<Vec<Neighbor>>> {
     let head: String = text.chars().take(EMBED_CHARS).collect();
     // The writer embeds the backlog in the same loop, so a late vector falls back to keywords
     let Ok(QueryVector::Ready(query)) = writer.embed_query_within(&head, VECTOR_WAIT) else {
@@ -221,7 +237,7 @@ fn by_vector(config: &Config, writer: &Writer, text: &str) -> Result<Option<Vec<
                 hide_agents: config.hidden_agents(),
                 ..Filters::default()
             },
-            &Access::all(),
+            access,
             CHUNK_POOL,
         )?
         else {
@@ -253,7 +269,7 @@ fn by_vector(config: &Config, writer: &Writer, text: &str) -> Result<Option<Vec<
 
 /// Term-frequency cosine against each note the keyword query finds. No idf, since the pool is
 /// too small to estimate it, so stopwords and short words are dropped instead
-fn by_keyword(config: &Config, text: &str) -> Result<Vec<Neighbor>> {
+fn by_keyword(config: &Config, text: &str, access: &Access) -> Result<Vec<Neighbor>> {
     let drop = terms(text);
     let mut top: Vec<(&String, &usize)> = drop.iter().collect();
     top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -267,18 +283,19 @@ fn by_keyword(config: &Config, text: &str) -> Result<Vec<Neighbor>> {
         return Ok(Vec::new());
     }
 
+    let (readable, args) = access.sql();
     let mut scores = HashMap::new();
     for (db, path) in dbs(config) {
         let conn = open_reader(&path)?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT c.doc_id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
-             WHERE chunks_fts MATCH ?1 ORDER BY rank LIMIT ?2",
-        )?;
+             JOIN docs d ON d.id = c.doc_id
+             WHERE chunks_fts MATCH ?{readable} ORDER BY rank LIMIT {KEYWORD_POOL}"
+        ))?;
         let ids = stmt
-            .query_map(
-                rusqlite::params![query, i64::try_from(KEYWORD_POOL)?],
-                |row| row.get::<_, i64>(0),
-            )?
+            .query_map(params_from_iter([&query].into_iter().chain(&args)), |row| {
+                row.get::<_, i64>(0)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for doc_id in ids {
             if scores.contains_key(&(db, doc_id)) {
@@ -510,6 +527,7 @@ mod tests {
         assert_eq!(slug("../etc").as_deref(), Some("etc"));
         assert_eq!(slug("my topic").as_deref(), Some("my-topic"));
         assert_eq!(slug("/"), None);
+        assert_eq!(slug(&"é".repeat(300)), Some("é".repeat(50)));
     }
 
     /// Holds every query embed for `hold`, or until the test ends
@@ -584,14 +602,69 @@ mod tests {
         .unwrap();
         let _release = Release(release);
         let started = Instant::now();
-        let found =
-            neighbors(&config, Some(&writer), "leveraged futures margin positions").unwrap();
+        let found = neighbors(
+            &config,
+            Some(&writer),
+            "leveraged futures margin positions",
+            &Access::all(),
+        )
+        .unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
         assert_eq!(found[0].path, "vault/docs/trading/futures.md");
+    }
+
+    #[test]
+    fn both_passes_read_only_the_notes_the_access_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        for (topic, scope) in [
+            ("trading", "personal"),
+            ("shop", "project"),
+            ("markets", "global"),
+        ] {
+            let folder = vault.join("docs").join(topic);
+            fs::create_dir_all(&folder).unwrap();
+            let text = format!("---\nscope: {scope}\n---\nMargin calls on leveraged futures.\n");
+            fs::write(folder.join("futures.md"), text).unwrap();
+        }
+        let config = config::parse(&format!(
+            "vault = \"{0}\"\ndata_dir = \"{1}\"\n[[sources]]\nname = \"vault\"\npath = \"{0}\"\nglob = \"**/*.md\"\nscope = \"global\"\nread_only = false\n",
+            vault.display(),
+            data.display()
+        ))
+        .unwrap();
+        let embedder = HashEmbedder::new("test-model", 16, Device::Cpu);
+        let writer = Writer::spawn_with(
+            &config.index_db(),
+            &config.personal_db(),
+            Some(Box::new(embedder)),
+            None,
+            None,
+        )
+        .unwrap();
+        ingest::ingest(&config, &writer).unwrap();
+
+        let text = "Margin calls on leveraged futures.";
+        let started = Instant::now();
+        while by_vector(&config, &writer, text, &Access::all())
+            .unwrap()
+            .is_none_or(|found| found.len() < 3)
+        {
+            assert!(started.elapsed() < NO_WAIT, "vectors never loaded");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let global = Access::global();
+        let vectors = by_vector(&config, &writer, text, &global).unwrap().unwrap();
+        for found in [vectors, by_keyword(&config, text, &global).unwrap()] {
+            let paths: Vec<&str> = found.iter().map(|near| near.path.as_str()).collect();
+            assert_eq!(paths, ["vault/docs/markets/futures.md"]);
+        }
     }
 
     #[test]
@@ -662,7 +735,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            by_vector(&config, &writer, "a slow query")
+            by_vector(&config, &writer, "a slow query", &Access::all())
                 .unwrap()
                 .is_some()
         );

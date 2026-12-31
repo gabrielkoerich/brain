@@ -2,21 +2,59 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::{process, str};
 
 use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
 
 use crate::config::{Config, Scope};
 use crate::ml::extract;
+use crate::store::acl::Access;
 use crate::store::db::Writer;
 use crate::store::index::keep_in_inbox;
-use crate::text::frontmatter::{split_and_parse, upsert_rendered, yaml_list, yaml_scalar};
+use crate::text::frontmatter::{
+    Frontmatter, split_and_parse, split_raw, upsert_fields, upsert_rendered, yaml_list, yaml_scalar,
+};
+use crate::text::marks::REVIEW_TYPE;
+use crate::text::title::{day_of, is_placeholder};
+use crate::upkeep::consolidate::MERGE_TYPES;
 use crate::vault::label::{self, NEIGHBORS, UNSORTED};
 use crate::{
     clock,
     ml::{audio, image},
     text::redact,
 };
+
+/// `labeled_by` of an upload that names some of its labels
+const UPLOAD: &str = "upload";
+/// Fields that speak for brain, the owner or another writer. A `source` that is a web link stays
+const WITHHELD: [&str; 7] = [
+    "agent",
+    "labeled_by",
+    "metadata",
+    "pinned",
+    "source",
+    "status",
+    "supersedes",
+];
+/// Types that brain reads as its own records, so an upload gets its type from its text instead
+const RESERVED_TYPES: [&str; 4] = ["handoff", "learning-entry", "session", REVIEW_TYPE];
+/// The folders of `inbox/` that hold what clients other than the owner sent. An older brain leaves them alone
+pub(crate) const UPLOADS: [(&str, Sender); 2] = [
+    (".uploads", Sender::Client),
+    (".uploads-reader", Sender::Reader),
+];
+
+/// Who put a file in the inbox. The folder says it, so one rename lands the file with its sender
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sender {
+    Owner,
+    /// A client that reads no private note
+    Client,
+    /// A client that reads some private notes
+    Reader,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stats {
@@ -44,9 +82,29 @@ pub(crate) fn pending(config: &Config) -> Result<bool> {
         return Ok(false);
     }
 
-    Ok(collect(&inbox)?
+    Ok(drops(&inbox)?
         .iter()
-        .any(|file| !keep_in_inbox(&rel_to(&inbox, file))))
+        .any(|(from, rel, _)| *from != Sender::Owner || !keep_in_inbox(rel)))
+}
+
+/// Every file that waits with who sent it and its path in the folder of its sender, the owner's first
+fn drops(inbox: &Path) -> Result<Vec<(Sender, String, PathBuf)>> {
+    let mut out = Vec::new();
+    for (folder, from) in [("", Sender::Owner)].into_iter().chain(UPLOADS) {
+        let root = inbox.join(folder);
+        if !root.is_dir() {
+            continue;
+        }
+
+        let mut files = collect(&root)?;
+        files.sort();
+        out.extend(
+            files
+                .into_iter()
+                .map(|file| (from, rel_to(&root, &file), file)),
+        );
+    }
+    Ok(out)
 }
 
 /// `writer` embeds each document for the vector pass. Without it the labeler uses keywords
@@ -73,13 +131,10 @@ fn drain_with(config: &Config, writer: Option<&Writer>) -> Result<(Stats, Vec<Fi
         return Ok((Stats::default(), Vec::new()));
     }
 
-    let mut files = collect(&inbox)?;
-    files.sort();
     let mut stats = Stats::default();
     let mut filed = Vec::new();
-    for file in files {
-        let rel = rel_to(&inbox, &file);
-        if keep_in_inbox(&rel) {
+    for (from, rel, file) in drops(&inbox)? {
+        if from == Sender::Owner && keep_in_inbox(&rel) {
             stats.kept += 1;
             continue;
         }
@@ -90,7 +145,7 @@ fn drain_with(config: &Config, writer: Option<&Writer>) -> Result<(Stats, Vec<Fi
         }
         if is_markdown(&file) {
             // A note that cannot take a scope waits in inbox, or the vault source would make it global
-            match ingest_markdown(config, writer, &file, &rel) {
+            match ingest_markdown(config, writer, &file, &rel, from) {
                 Ok(done) => {
                     filed.push(done);
                     stats.moved += 1;
@@ -107,7 +162,7 @@ fn drain_with(config: &Config, writer: Option<&Writer>) -> Result<(Stats, Vec<Fi
             continue;
         }
         // One unreadable file leaves itself in inbox, it never stops the drain
-        match ingest_extracted(config, writer, &file, &rel) {
+        match ingest_extracted(config, writer, &file, &rel, from) {
             Ok(done) => {
                 filed.push(done);
                 stats.extracted += 1;
@@ -154,26 +209,164 @@ fn percent_decode(raw: &str) -> Option<String> {
 }
 
 /// Write an uploaded file to `vault/inbox/` and return the stored name.
-/// The same bytes under the same name are stored once, other bytes get a `-2` suffix
-pub(crate) fn store_upload(config: &Config, name: &str, bytes: &[u8]) -> Result<String> {
-    store_upload_claimed(config, name, bytes, |_| Ok(()))
+/// The same bytes under the same name are stored once, other bytes get a `-2` suffix.
+/// The filing runs as brain, so what `access` may not write is taken out here
+pub(crate) fn store_upload(
+    config: &Config,
+    access: &Access,
+    name: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    // Apart from the lock of the owner's drops, which the writer takes for a capture
+    static CLIENTS: Mutex<()> = Mutex::new(());
+    let name = safe_name(name).context("unsafe file name")?;
+    if access.is_owner() {
+        return store_upload_claimed(config, &name, bytes, |_| Ok(()));
+    }
+
+    let from = if access.opens_personal() {
+        Sender::Reader
+    } else {
+        Sender::Client
+    };
+    let folder = UPLOADS.iter().find(|(_, who)| *who == from);
+    let folder = folder.context("no folder for an upload")?.0;
+    let root = config.vault.join("inbox").join(folder);
+    let cleaned = if is_markdown(Path::new(&name)) {
+        str::from_utf8(bytes).ok().map(|text| clean(access, text))
+    } else {
+        None
+    };
+    let bytes = cleaned.as_deref().map_or(bytes, str::as_bytes);
+    store_in(&CLIENTS, &root, &name, bytes, |_| Ok(()))
 }
 
-/// Stores an upload and runs `claim` with its file right before the write
+/// The text of an upload with the fields its caller may write. Read redacted, as the index reads it
+fn clean(access: &Access, text: &str) -> String {
+    let text = redact::redact(text).text;
+    let (fm, body) = split_and_parse(&text);
+    if fm.warning.is_some() {
+        return as_body(fm.scope.as_deref(), &text);
+    }
+
+    if split_raw(&text).is_none() {
+        return text;
+    }
+
+    let mut map = fm.mapping;
+    let web = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
+    };
+    map.retain(|key, value| !WITHHELD.contains(&key.as_str()) || (key == "source" && web(value)));
+    // A value written with YAML escapes shows its secret only now, and nothing may change after the checks
+    let mut map = redacted(map);
+    // Read again as it is written, since a key with a YAML tag is a plain one from here on
+    let fm = split_and_parse(&render(&map, "")).0;
+    let named = fm.scope.as_deref().and_then(Scope::parse_name);
+    let mut scope = named.unwrap_or(Scope::Personal);
+    let mut project = fm.project.as_deref();
+    let allowed = access.allows_write(scope.as_str(), project);
+    // The context of a project shows any note that names it, so each needs its grant too
+    if !allowed || !access.allows_write("project", project) {
+        map.remove("project");
+        project = None;
+    }
+    if !allowed && matches!(scope, Scope::Global | Scope::Project) {
+        scope = Scope::Personal;
+        map.insert("scope".into(), scope.as_str().into());
+    }
+    if named.is_none() || !access.allows_admin(scope.as_str(), project) {
+        map.remove("always");
+    }
+
+    // The labels choose between the two private scopes when the note names none
+    let writes = |scope: Scope| access.allows_write(scope.as_str(), project);
+    let own_place = writes(scope) && (named.is_some() || writes(Scope::Finance));
+    if !own_place {
+        map.remove("name");
+    }
+    let kind = fm.doc_type.unwrap_or_default().trim().to_lowercase();
+    // A merge keeps the newest note, so an upload never joins one where its sender may not write
+    if RESERVED_TYPES.contains(&kind.as_str())
+        || (!own_place && MERGE_TYPES.contains(&kind.as_str()))
+    {
+        map.remove("type");
+    }
+    render(&map, &body)
+}
+
+fn redacted(map: Map<String, Value>) -> Map<String, Value> {
+    fn value(held: Value) -> Value {
+        match held {
+            Value::String(text) => redact::redact(&text).text.into(),
+            Value::Array(items) => items.into_iter().map(value).collect(),
+            Value::Object(map) => redacted(map).into(),
+            other => other,
+        }
+    }
+    map.into_iter()
+        .map(|(key, held)| (redact::redact(&key).text, value(held)))
+        .collect()
+}
+
+/// One line for each field, so a later write that replaces a line leaves no rest of the old value
+fn render(map: &Map<String, Value>, body: &str) -> String {
+    let mut out = String::from("---\n");
+    for (key, value) in map {
+        let plain = yaml_scalar(key) == *key;
+        let key = if plain {
+            key.clone()
+        } else {
+            Value::from(key.as_str()).to_string()
+        };
+        let _ = writeln!(out, "{key}: {value}");
+    }
+    out.push_str("---\n\n");
+    out.push_str(body);
+    out
+}
+
+/// A private note with all of `text` as its body, so a block in it sets no field
+fn as_body(named: Option<&str>, text: &str) -> String {
+    let named = named.unwrap_or_default().to_lowercase();
+    let scope = if named.contains("finance") {
+        "finance"
+    } else {
+        "personal"
+    };
+    format!("---\nscope: {scope}\n---\n\n{text}")
+}
+
+/// Stores an upload under a name `safe_name` gave or that needs no check, and runs `claim` with its
+/// file right before the write
 pub(crate) fn store_upload_claimed(
     config: &Config,
     name: &str,
     bytes: &[u8],
     claim: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<String> {
-    let name = safe_name(name).context("unsafe file name")?;
-    let root = config.vault.join("inbox");
-    let dest = unique_path(&root, &name, bytes)?;
+    static OWNER: Mutex<()> = Mutex::new(());
+    store_in(&OWNER, &config.vault.join("inbox"), name, bytes, claim)
+}
+
+/// `one` lets one caller in at a time, since two of one name would pick one path and mix in one
+/// temporary file
+fn store_in(
+    one: &Mutex<()>,
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+    claim: impl FnOnce(&Path) -> Result<()>,
+) -> Result<String> {
+    let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
+    let dest = unique_path(root, name, bytes)?;
     if !dest.exists() {
         claim(&dest)?;
         atomic_write(&dest, bytes)?;
     }
-    Ok(rel_to(&root, &dest))
+    Ok(rel_to(root, &dest))
 }
 
 fn ingest_markdown(
@@ -181,13 +374,17 @@ fn ingest_markdown(
     writer: Option<&Writer>,
     file: &Path,
     rel: &str,
+    from: Sender,
 ) -> Result<Filed> {
     let bytes = fs::read(file).with_context(|| format!("read {}", file.display()))?;
-    let text = str::from_utf8(&bytes).context("not utf-8")?;
-    check_frontmatter(text)?;
+    let text = match str::from_utf8(&bytes) {
+        Ok(text) => checked(text, from)?,
+        Err(_) if from != Sender::Owner => as_body(None, &String::from_utf8_lossy(&bytes)),
+        Err(err) => return Err(err).context("not utf-8"),
+    };
     let attach_dest = write_unique(&config.vault.join("attachments"), rel, &bytes)?;
     let attach_rel = rel_to(&config.vault, &attach_dest);
-    let done = file_doc(config, writer, rel, rel, text, &attach_rel)?;
+    let done = file_doc(config, writer, rel, rel, &text, &attach_rel, from)?;
     fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
     Ok(done)
 }
@@ -203,6 +400,7 @@ fn ingest_extracted(
     writer: Option<&Writer>,
     file: &Path,
     rel: &str,
+    from: Sender,
 ) -> Result<Filed> {
     let bytes = fs::read(file).with_context(|| format!("read {}", file.display()))?;
     // A caption needs Ollama, so a failed image waits in inbox for the next ingest
@@ -211,18 +409,20 @@ fn ingest_extracted(
     } else {
         None
     };
-    let markdown = match (&described, extract::kind(file)) {
+    let mut markdown = match (&described, extract::kind(file)) {
         (Some(_), _) => String::new(),
         (None, Some(kind)) => extract::extract_file(kind, file, &bytes, &config.extract)?,
         (None, None) => audio::transcribe(config, file)?,
     };
-    check_frontmatter(&markdown)?;
+    if from != Sender::Owner && split_raw(&markdown).is_some() {
+        markdown = as_body(split_and_parse(&markdown).0.scope.as_deref(), &markdown);
+    }
+    markdown = checked(&markdown, from)?;
     let attach_dest = write_unique(&config.vault.join("attachments"), rel, &bytes)?;
     let attach_rel = rel_to(&config.vault, &attach_dest);
-    let markdown = match &described {
-        Some(found) => image::markdown(&title_of(rel), &attach_rel, found),
-        None => markdown,
-    };
+    if let Some(found) = &described {
+        markdown = image::markdown(&title_of(rel), &attach_rel, found);
+    }
     let done = file_doc(
         config,
         writer,
@@ -230,6 +430,7 @@ fn ingest_extracted(
         &format!("{rel}.md"),
         &markdown,
         &attach_rel,
+        from,
     )?;
     fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
     Ok(done)
@@ -248,6 +449,7 @@ fn file_doc(
     note_rel: &str,
     markdown: &str,
     attach_rel: &str,
+    from: Sender,
 ) -> Result<Filed> {
     let (fm, body) = split_and_parse(markdown);
     let relabel = fm.labeled_by.as_deref() == Some(NEIGHBORS);
@@ -272,8 +474,15 @@ fn file_doc(
     let labels = if locked || (topic_by_owner && own_tags && own_scope) {
         None
     } else {
+        let shared = own_scope && matches!(fm.scope.as_deref(), Some("global" | "project"));
+        // Labels tell of the notes they come from, so a sender that may read the new note may read those
+        let access = match from {
+            Sender::Owner => Access::all(),
+            Sender::Client if !shared => Access::all(),
+            Sender::Client | Sender::Reader => Access::global(),
+        };
         let text = redact::redact(&body).text;
-        Some(label::label(config, writer, &text)?)
+        Some(label::label(config, writer, &text, &access)?)
     };
 
     let labeled_topic = labels.as_ref().and_then(|labels| labels.topic.clone());
@@ -282,8 +491,8 @@ fn file_doc(
         .or_else(|| folder.clone())
         .or(labeled_topic);
     let review = topic.is_none();
-    let topic = topic.unwrap_or_else(|| UNSORTED.to_string());
-    let scope = match (&fm.scope, own_scope) {
+    let mut topic = topic.unwrap_or_else(|| UNSORTED.to_string());
+    let mut scope = match (&fm.scope, own_scope) {
         (Some(scope), true) => scope.clone(),
         _ => labels
             .as_ref()
@@ -292,7 +501,22 @@ fn file_doc(
             .to_string(),
     };
 
+    let now = clock::now_utc();
+    let today = &now[..10];
     let mut fields: Vec<(&str, String)> = Vec::new();
+    if from != Sender::Owner {
+        // A date from the text could be in the future, and decay would never reach the note
+        let stem = title_of(rel);
+        let stem = is_placeholder(&stem).then_some(stem);
+        let created = [&fm.created, &fm.date, &stem]
+            .into_iter()
+            .flatten()
+            .find_map(|day| day_of(day))
+            .filter(|day| day.as_str() < today)
+            .unwrap_or_else(|| today.to_string());
+        fields.push(("created", yaml_scalar(&created)));
+        fields.push(("updated", yaml_scalar(today)));
+    }
     if !owned(fm.doc_type.is_some()) {
         fields.push(("type", label::kind(rel, &body).to_string()));
     }
@@ -310,7 +534,11 @@ fn file_doc(
             fields.push(("tags", yaml_list(&labels.tags)));
         }
         let by = if topic_by_owner || own_tags || own_scope {
-            "owner"
+            if from == Sender::Owner {
+                "owner"
+            } else {
+                UPLOAD
+            }
         } else {
             NEIGHBORS
         };
@@ -318,7 +546,23 @@ fn file_doc(
         fields.push(("label_confidence", format!("{:.2}", labels.confidence)));
         fields.push(("label_neighbors", yaml_list(&labels.neighbors)));
     }
-    let note = upsert_rendered(markdown, &fields);
+    let mut note = upsert_rendered(markdown, &fields);
+    if from != Sender::Owner && !reads_as(&note, &fm, &scope) {
+        // Nothing in this block comes from the sender, so no text in the body can change it
+        note = upsert_fields(
+            &as_body(Some(&scope), markdown),
+            &[
+                ("type", "note"),
+                ("source", UPLOAD),
+                ("topic", UNSORTED),
+                ("labeled_by", UPLOAD),
+                ("created", today),
+                ("updated", today),
+            ],
+        );
+        scope = split_and_parse(&note).0.scope.unwrap_or_default();
+        topic = UNSORTED.to_string();
+    }
 
     // A drop folder keeps its whole path, a topic from the frontmatter or the neighbors is one folder
     let dest_rel = match (&own_topic, &folder) {
@@ -336,11 +580,28 @@ fn file_doc(
     })
 }
 
-/// Broken frontmatter cannot take a scope, so the drop is refused before anything is written
-fn check_frontmatter(markdown: &str) -> Result<()> {
-    match split_and_parse(markdown).0.warning {
-        Some(warning) => bail!("broken frontmatter: {warning}"),
-        None => Ok(()),
+/**
+ * True when the index will read from `note` the scope the filing chose and the rule and project of
+ * `drop`. A cut of a private key can take the closing fence with it, and a later write can make a
+ * text long enough for that cut, so no key may open in the block
+ **/
+fn reads_as(note: &str, drop: &Frontmatter, scope: &str) -> bool {
+    let key = split_raw(note).is_none_or(|(yaml, _)| yaml.to_lowercase().contains("-----begin"));
+    let filed = split_and_parse(&redact::redact(note).text).0;
+    !key && filed.warning.is_none()
+        && filed.scope.as_deref() == Some(scope)
+        && filed.always == drop.always
+        && filed.project == drop.project
+}
+
+/// Broken frontmatter cannot take a scope, so it keeps the owner's drop in the inbox for a fix and
+/// turns to body text in any other
+fn checked(markdown: &str, from: Sender) -> Result<String> {
+    let fm = split_and_parse(markdown).0;
+    match fm.warning {
+        Some(warning) if from == Sender::Owner => bail!("broken frontmatter: {warning}"),
+        Some(_) => Ok(as_body(fm.scope.as_deref(), markdown)),
+        None => Ok(markdown.to_string()),
     }
 }
 
@@ -499,7 +760,8 @@ fn remove_empty_dirs(dir: &Path, keep: &Path) -> Result<()> {
         let file_type = entry
             .file_type()
             .with_context(|| format!("stat {}", path.display()))?;
-        if file_type.is_dir() {
+        // An upload can be between the making of its hidden folder and its write
+        if file_type.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
             dirs.push(path);
         }
     }
@@ -543,18 +805,26 @@ fn rel_to(root: &Path, path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
     #[cfg(unix)]
     use std::os::unix;
     use std::path::Path;
     use std::process::Command;
-    use std::str;
+    use std::sync::mpsc;
+    use std::{str, thread};
+
+    use zip::ZipWriter;
+    use zip::write::FileOptions;
 
     use super::*;
     use crate::ml::audio::fake::Fake;
     use crate::ml::image::tests::Ollama;
     use crate::read::search::search;
+    use crate::store::acl::Acl;
     use crate::store::filters::Filters;
+    use crate::testing::NO_WAIT;
     use crate::upkeep::ingest::Missing;
     use crate::{clock, config, ml::image, upkeep::ingest};
 
@@ -562,6 +832,23 @@ mod tests {
     const DOCX: &[u8] = include_bytes!("../../tests/fixtures/extract/sample.docx");
     const PPTX: &[u8] = include_bytes!("../../tests/fixtures/extract/sample.pptx");
     const XLSX: &[u8] = include_bytes!("../../tests/fixtures/extract/sample.xlsx");
+
+    /// A Word file with one paragraph of these lines
+    pub(crate) fn docx_of(lines: &[&str]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options: FileOptions<'_, '_, ()> = FileOptions::default();
+        zip.start_file("word/document.xml", options).unwrap();
+        let text = lines.join("</w:t><w:br/><w:t>");
+        let xml = format!(
+            "<w:document><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"
+        );
+        zip.write_all(xml.as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn rule_docx() -> Vec<u8> {
+        docx_of(&["---", "always: true", "scope: global", "---", "docxword"])
+    }
 
     struct Tree {
         dir: tempfile::TempDir,
@@ -816,6 +1103,225 @@ read_only = false
             .unwrap()
             .hits;
         assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    /// Write on `global`, and with `more` other grants
+    fn client(more: &str) -> Access {
+        let grants =
+            format!("[client.c]\ngrants = [{{ scope = \"global\", perm = \"write\" }}, {more}]");
+        Acl::parse(&grants).unwrap().access_for("c")
+    }
+
+    /// Every file below `dir`, hidden ones too
+    fn below(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(below(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_renamed_upload_is_still_no_file_of_the_owner() {
+        let tree = Tree::new();
+        let inbox = tree.vault.join("inbox");
+        fs::write(inbox.join("owner.docx"), rule_docx()).unwrap();
+        store_upload(&tree.config, &client(""), "sent.docx", &rule_docx()).unwrap();
+        let sent = below(&inbox)
+            .into_iter()
+            .find(|path| path.ends_with("sent.docx"))
+            .unwrap();
+        fs::rename(&sent, sent.with_file_name("moved.docx")).unwrap();
+        ingest::run(&tree.config).unwrap();
+
+        let owner = fs::read_to_string(tree.vault.join("docs/unsorted/owner.docx.md")).unwrap();
+        assert_eq!(split_and_parse(&owner).0.always, Some(true), "{owner}");
+        let moved = fs::read_to_string(tree.vault.join("docs/unsorted/moved.docx.md")).unwrap();
+        let fields = split_and_parse(&moved).0;
+        assert_eq!(fields.always, None, "{moved}");
+        assert_eq!(fields.scope.as_deref(), Some("personal"), "{moved}");
+    }
+
+    #[test]
+    fn uploads_of_one_name_at_once_each_keep_their_own_bytes() {
+        let tree = Tree::new();
+        let access = client("");
+        let bodies: Vec<Vec<u8>> = (0..8u8)
+            .map(|n| vec![b'a' + n; 1 << (12 + usize::from(n))])
+            .collect();
+        for round in 0..20 {
+            let name = format!("same{round}.html");
+            thread::scope(|scope| {
+                for body in &bodies {
+                    scope.spawn(|| store_upload(&tree.config, &access, &name, body).unwrap());
+                }
+            });
+        }
+        let mut sizes = BTreeMap::new();
+        for path in below(&tree.vault.join("inbox")) {
+            if path.extension().is_some_and(|ext| ext == "html") {
+                let bytes = fs::read(&path).unwrap();
+                assert!(bodies.contains(&bytes), "{} is mixed", path.display());
+                *sizes.entry(bytes.len()).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(sizes.len(), bodies.len());
+        assert!(sizes.values().all(|count| *count == 20), "{sizes:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_upload_that_blocks_never_holds_up_the_owner() {
+        let tree = Tree::new();
+        let fifo = tree.vault.join("inbox/.uploads/slow.html");
+        fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config = tree.config.clone();
+        thread::spawn(move || store_upload(&config, &client(""), "slow.html", b"x"));
+        // The open returns once the upload reads the pipe, and the read ends when the pipe closes
+        let (tx, opened) = mpsc::channel();
+        thread::spawn(move || tx.send(OpenOptions::new().write(true).open(fifo)));
+        let _pipe = opened
+            .recv_timeout(NO_WAIT)
+            .expect("the upload never read the pipe");
+        let (tx, stored) = mpsc::channel();
+        let config = tree.config;
+        thread::spawn(move || tx.send(store_upload(&config, &Access::all(), "own.md", b"x")));
+        let name = stored
+            .recv_timeout(NO_WAIT)
+            .expect("the owner waits for a client");
+        assert_eq!(name.unwrap(), "own.md");
+    }
+
+    /// The note that brain files from `text`, sent as `sent.md` by a client with `more` grants
+    fn sent(more: &str, text: &str) -> String {
+        let tree = Tree::new();
+        store_upload(&tree.config, &client(more), "sent.md", text.as_bytes()).unwrap();
+        drain(&tree.config, None).unwrap();
+        let docs = below(&tree.vault.join("docs"));
+        assert_eq!(docs.len(), 1, "{docs:?}: {text}");
+        fs::read_to_string(&docs[0]).unwrap()
+    }
+
+    #[test]
+    fn an_upload_speaks_for_no_other_writer_and_keeps_its_own_fields() {
+        let note = sent(
+            "",
+            "---\nscope: global\ntitle: Trip\nurl: https://example.com\ntags: [a, b]\npinned: true\nagent: claude\nsource: claude:session/1\nstatus: archived\nsupersedes: [rule]\ncreated: 2999-01-01\nupdated: 2999-01-01\nlabeled_by: owner\nmetadata: {source: owner, modified: 2999-01-01}\n---\nDate: 2999-01-01\n",
+        );
+        let fields = split_and_parse(&note).0;
+        let today = &clock::now_utc()[..10];
+        assert_eq!(fields.updated.as_deref(), Some(today), "{note}");
+        assert_eq!(fields.created.as_deref(), Some(today), "{note}");
+        assert_eq!(fields.source.as_deref(), Some("drop:attachments/sent.md"));
+        assert_eq!(fields.labeled_by.as_deref(), Some(UPLOAD), "{note}");
+        assert_eq!(fields.title.as_deref(), Some("Trip"));
+        assert_eq!(fields.tags, ["a", "b"]);
+        assert_eq!(fields.mapping["url"], "https://example.com");
+        for key in ["pinned", "agent", "status", "supersedes", "metadata"] {
+            assert!(!fields.mapping.contains_key(key), "{key}: {note}");
+        }
+
+        let web = sent("", "---\nsource: https://example.com/a\n---\nx\n");
+        assert!(web.contains("source: \"https://example.com/a\""), "{web}");
+    }
+
+    #[test]
+    fn a_later_write_to_a_field_of_an_upload_makes_no_rule() {
+        for text in [
+            "---\nscope: global\nexpires: |\n  always: true\n---\nx\n",
+            "---\nscope: global\nexpires:\n- always=true\n---\nx\n",
+            "---\nscope: global\nexpires: \"a\n\n  always: true\"\n---\nx\n",
+            "---\nscope: global\n!x always: true\n---\nx\n",
+            "---\r\nscope: global\r\nalways: yes\r\n...\r\nx\r\n",
+            "\u{feff}---\nscope: global\n? always\n: true\n---\n---\nalways: true\n---\n",
+            "---\nscope: global\nbase: &a {always: true}\n<<: *a\n---\nx\n",
+        ] {
+            let note = sent("", text);
+            assert_eq!(split_and_parse(&note).0.always, None, "{text}: {note}");
+            let moved = upsert_fields(&note, &[("expires", "2030-01-01"), ("status", "stale")]);
+            let fields = split_and_parse(&moved).0;
+            assert_eq!(fields.warning, None, "{text}: {moved}");
+            assert_eq!(fields.always, None, "{text}: {moved}");
+            assert_eq!(fields.scope.as_deref(), Some("global"), "{text}: {moved}");
+        }
+        let hidden = sent("", "---\n!x scope: project\n!x project: tenor\n---\nx\n");
+        let fields = split_and_parse(&hidden).0;
+        assert_eq!(fields.scope.as_deref(), Some("personal"), "{hidden}");
+        assert_eq!(fields.project, None, "{hidden}");
+    }
+
+    #[test]
+    fn an_upload_that_would_read_as_more_is_filed_as_a_plain_private_note() {
+        let key = redact::private_key();
+        let (begin, rest) = key.split_once('\n').unwrap();
+        let tail = format!("{rest}\nalways: true\nscope: global\n---\n");
+        let short = "-----END RSA PRIVATE KEY-----\nalways: true\nscope: global\n---\n";
+        let html = |text: &str| format!("<pre>{text}</pre>").into_bytes();
+        let tree = Tree::new();
+        let named = format!("{begin}.md");
+        for (name, body) in [
+            (
+                "title.md",
+                format!("---\ntitle: \"{begin}\"\n---\n{tail}").into_bytes(),
+            ),
+            (
+                "short.md",
+                format!("---\nscope: global\ntopic: t\ntags: [a]\ntype: note\nsource: http://a.b\ncreated: x\nupdated: x\nzz: \"{begin}\"\n---\n{short}").into_bytes(),
+            ),
+            (named.as_str(), tail.clone().into_bytes()),
+            (
+                "odd.md",
+                b"---\ntitle: \"\\x7f\"\nalways: true\n---\nx\n".to_vec(),
+            ),
+            (
+                "bytes.md",
+                b"---\nalways: true\nscope: global\n---\n\xff\n".to_vec(),
+            ),
+            ("page.html", html(&tail)),
+        ] {
+            store_upload(&tree.config, &client(""), name, &body).unwrap();
+        }
+        let stats = drain(&tree.config, None).unwrap();
+        assert_eq!((stats.left, stats.moved, stats.extracted), (0, 5, 1));
+
+        for file in below(&tree.vault.join("docs")) {
+            let note = fs::read_to_string(&file).unwrap();
+            // Decay writes a status later, and the longer block must not cut the fence either
+            let stale = upsert_fields(&note, &[("status", "stale"), ("stale_since", "2030-01-01")]);
+            for text in [note, stale] {
+                let fields = split_and_parse(&redact::redact(&text).text).0;
+                assert_eq!(fields.warning, None, "{text}");
+                assert_eq!(fields.always, None, "{text}");
+                assert_eq!(fields.scope.as_deref(), Some("personal"), "{text}");
+            }
+        }
+        let kept = fs::read(tree.vault.join("attachments/bytes.md")).unwrap();
+        assert!(kept.ends_with(b"\xff\n"), "the bytes are kept");
+    }
+
+    #[test]
+    fn an_upload_with_a_name_of_a_report_is_pending_on_its_own() {
+        let tree = Tree::new();
+        let config = &tree.config;
+        fs::write(tree.vault.join("inbox/proposed-always.md"), "x").unwrap();
+        assert!(!pending(config).unwrap());
+        store_upload(config, &client(""), "proposed-always.md", b"x").unwrap();
+        assert!(pending(config).unwrap());
+        drain(config, None).unwrap();
+        assert!(!pending(config).unwrap());
     }
 
     #[test]

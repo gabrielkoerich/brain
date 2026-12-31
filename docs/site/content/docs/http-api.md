@@ -164,7 +164,7 @@ curl -H "authorization: Bearer $BRAIN_TOKEN" -H "content-type: application/json"
 
 ### `POST /api/v1/inbox`
 
-Upload a file to the inbox, where brain extracts its text and files it. The body is the file and `x-filename` is its percent-encoded name. It needs `write` on `global`, and `[upload] max_bytes` caps the size.
+Upload a file to the inbox, where brain extracts its text and files it. The body is the file and `x-filename` is its percent-encoded name. It needs `write` on `global`, and `[upload] max_bytes` caps the size. The client's grants limit [what the note may say](@/docs/access.md#uploads-to-the-inbox).
 
 ```sh
 curl -H "authorization: Bearer $BRAIN_TOKEN" -H "x-filename: report.pdf" \
