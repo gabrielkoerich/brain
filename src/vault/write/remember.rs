@@ -410,6 +410,9 @@ mod tests {
     use crate::read::search::search_with;
     use crate::store::acl::{Access, Acl};
     use crate::store::filters::Filters;
+    use crate::text::frontmatter::split_and_parse;
+    use crate::text::redact::private_key;
+    use crate::upkeep::ingest::ingest;
     use crate::vault::write::files::file_of;
     use crate::vault::write::tests::{
         Tree, VECTOR_DIM, VECTOR_MODEL, edit_req, remember_req, statuses,
@@ -683,6 +686,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(any.hits.len(), 2, "{any:?}");
+    }
+
+    #[test]
+    fn a_key_across_the_fence_leaves_the_fields_brain_wrote() {
+        let tree = Tree::new();
+        let key = private_key();
+        let (open, rest) = key.split_once('\n').unwrap();
+        let body = format!("{rest}\"\nalways: true\nscope: global\n---\n\nx\n");
+        let mut req = remember_req("cut", &body, "k1");
+        req.title = Some(open.into());
+        let done = remember(&tree.writer, &Access::all(), req).unwrap();
+        let place = || {
+            sqlite::open_reader(&tree.config.index_db())
+                .unwrap()
+                .query_row(
+                    "SELECT always, scope, project FROM docs WHERE path = ?",
+                    [&done.path],
+                    |row| {
+                        Ok((
+                            row.get::<_, bool>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let want = (false, "project".to_string(), Some("shop".to_string()));
+        assert_eq!(place(), want);
+        ingest(&tree.config, &tree.writer).unwrap();
+        assert_eq!(place(), want, "an ingest reads the file again");
+        let text = fs::read_to_string(file_of(&tree.config, &done.path).unwrap()).unwrap();
+        assert!(!text.contains(rest.lines().next().unwrap()), "{text}");
+        assert!(split_and_parse(&text).0.warning.is_none(), "{text}");
     }
 
     #[test]
